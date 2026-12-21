@@ -45,6 +45,8 @@ const PID_TO_PROCESS: u32 = fourcc(b"id2p");
 const PROCESS_LIST: u32 = fourcc(b"prs#");
 const PROCESS_BUNDLE_ID: u32 = fourcc(b"pbid");
 const NOMINAL_RATE: u32 = fourcc(b"nsrt");
+const UID_TO_TAP: u32 = fourcc(b"uidt");
+const AGGREGATE_TAP_LIST: u32 = fourcc(b"tap#");
 const TAP_UID: u32 = fourcc(b"tuid");
 const TAP_DESCRIPTION: u32 = fourcc(b"tdsc");
 const SCOPE_GLOBAL: u32 = fourcc(b"glob");
@@ -138,6 +140,8 @@ unsafe extern "C" {
         key_callbacks: *const c_void,
         value_callbacks: *const c_void,
     ) -> CFTypeRef;
+    fn CFArrayGetCount(array: CFTypeRef) -> isize;
+    fn CFArrayGetValueAtIndex(array: CFTypeRef, index: isize) -> CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
 }
 
@@ -484,16 +488,51 @@ pub fn process_objects_by_bundle_ids(bundle_ids: &[&str]) -> Vec<ObjectId> {
         .collect()
 }
 
-/// Destroys an aggregate left behind by a crashed run; Ok(false) when none has `uid`.
+/// 'uidt': like `device_by_uid`, the qualifier is the address of the CFStringRef.
+fn tap_by_uid(uid: &str) -> Option<ObjectId> {
+    let cf = Cf::string(uid);
+    let qualifier: CFStringRef = cf.0;
+    get_q::<ObjectId, CFStringRef>(SYSTEM_OBJECT, UID_TO_TAP, SCOPE_GLOBAL, Some(&qualifier))
+        .ok()
+        .filter(|&id| id != 0)
+}
+
+/// 'tap#': the UIDs of the taps an aggregate lists; the getter hands us a +1 CFArray of CFStrings.
+fn aggregate_tap_uids(aggregate: ObjectId) -> Vec<String> {
+    let Ok(array) = get::<CFTypeRef>(aggregate, AGGREGATE_TAP_LIST, SCOPE_GLOBAL) else {
+        return Vec::new();
+    };
+    if array.is_null() {
+        return Vec::new();
+    }
+    let owned = Cf(array);
+    // SAFETY: `owned` is a live CFArray; each index is below its count and holds a CFString
+    unsafe {
+        (0..CFArrayGetCount(owned.0))
+            .filter_map(|i| cf_to_string(CFArrayGetValueAtIndex(owned.0, i)))
+            .collect()
+    }
+}
+
+/// Destroys an aggregate left behind by a crashed run, then the taps it listed (a SIGKILL leaves those too);
+/// Ok(false) when none has `uid`.
 pub fn destroy_aggregate_by_uid(uid: &str) -> Result<bool, String> {
     let Some(id) = device_by_uid(uid) else {
         return Ok(false);
     };
+    let tap_uids = aggregate_tap_uids(id);
     // SAFETY: plain call with a device id
     check(
         unsafe { AudioHardwareDestroyAggregateDevice(id) },
         "AudioHardwareDestroyAggregateDevice",
     )?;
+    for tap in tap_uids.iter().filter_map(|u| tap_by_uid(u)) {
+        // SAFETY: plain call with a tap id looked up by a UID our aggregate listed
+        check(
+            unsafe { AudioHardwareDestroyProcessTap(tap) },
+            "AudioHardwareDestroyProcessTap",
+        )?;
+    }
     Ok(true)
 }
 
@@ -791,6 +830,12 @@ mod tests {
     #[test]
     fn ffi_layouts_match_c() {
         assert_eq!(size_of::<PropertyAddress>(), 12);
+    }
+
+    #[test]
+    fn tap_selectors_match_audio_hardware_h() {
+        assert_eq!(UID_TO_TAP, 0x7569_6474);
+        assert_eq!(AGGREGATE_TAP_LIST, 0x7461_7023);
     }
 
     #[test]
