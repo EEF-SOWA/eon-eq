@@ -1,3 +1,4 @@
+use crate::tap::{self, AggregateSpec, ObjectId, TapDescription, TapDevice, TccStatus};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use std::io::{Read, Seek, SeekFrom};
@@ -11,17 +12,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tungstenite::{Message, WebSocket};
 
-/// Websocket port; CAMILLA_EASY_PORT overrides it (e.g. when another engine owns 1234).
+/// Websocket port; CAMILLA_TAP_PORT overrides it (e.g. when another engine owns 1235).
 pub fn port() -> u16 {
-    std::env::var("CAMILLA_EASY_PORT")
+    std::env::var("CAMILLA_TAP_PORT")
         .ok()
         .and_then(|p| p.parse().ok())
-        .unwrap_or(1234)
+        .unwrap_or(1235)
 }
 
 /// Engine log in `dir`; non-default ports get their own so two instances never share a log or pidfile.
 pub fn log_path(dir: &Path, port: u16) -> PathBuf {
-    if port == 1234 {
+    if port == 1235 {
         dir.join("camilladsp.log")
     } else {
         dir.join(format!("camilladsp-{port}.log"))
@@ -37,6 +38,9 @@ fn log_level(value: Option<&str>) -> &'static str {
 
 /// The engine log line for one playback underrun (written when playback resumes).
 const UNDERRUN: &str = "Restarting playback after buffer underrun";
+const TCC_REQUIRED: &str = "Audio Capture permission is required before starting";
+const EXCLUDE_FAILED: &str =
+    "Couldn't exclude camilladsp from process tap; stopped to prevent feedback";
 
 #[derive(Debug, PartialEq)]
 pub enum Cmd {
@@ -45,6 +49,7 @@ pub enum Cmd {
     Mute(bool),
     ResetClipped,
     RefreshDevices,
+    SetExcludeCallApps(bool),
 }
 
 #[derive(Default, Clone)]
@@ -65,8 +70,9 @@ pub struct Status {
     pub error: String,
     /// Set when we attached to an engine we didn't spawn: its mute, for the UI to adopt.
     pub foreign: Option<bool>,
+    /// Our process tap exists, so system audio is captured (and muted at the source while camilladsp reads it).
+    pub tap_active: bool,
     /// Shared, so the UI's per-frame Status clone doesn't copy every device name.
-    pub capture_devices: Arc<[String]>,
     pub playback_devices: Arc<[String]>,
 }
 
@@ -74,6 +80,8 @@ pub struct Engine {
     pub tx: Sender<Cmd>,
     pub status: Arc<Mutex<Status>>,
     child: Arc<Mutex<Option<Child>>>,
+    /// Our process tap, also dropped here on quit so system audio is never left muted.
+    tap: Arc<Mutex<Option<TapDevice>>>,
     stop: Arc<AtomicBool>,
     /// Levels at ~60 Hz while the window shows a running engine; everything at ~10 Hz otherwise.
     fast_poll: Arc<AtomicBool>,
@@ -96,6 +104,7 @@ impl Drop for Engine {
             let _ = c.kill();
             let _ = c.wait();
         }
+        drop(self.tap.lock().unwrap().take());
     }
 }
 
@@ -120,7 +129,8 @@ fn find_binary() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Parent pid from `ps -o ppid=,command=` output, if that process is a camilladsp we started in wait mode.
+/// Parent pid from `ps -o ppid=,command=` output, if that process is a camilladsp we started in wait mode
+/// (`camilladsp -w -p`); the app binary `camillatap` never matches.
 fn engine_parent(ps: &str) -> Option<u32> {
     let (ppid, cmd) = ps.trim().split_once(' ')?;
     if cmd.contains("camilladsp -w -p") {
@@ -149,7 +159,7 @@ fn kill_orphan(pidfile: &Path) {
             let _ = Command::new("kill").arg(pid.to_string()).status();
             thread::sleep(Duration::from_millis(300));
         }
-        // another running CamillaDSP2 owns it (e.g. the .app while `cargo run` starts): attach instead
+        // another running CamillaTap owns it (e.g. the .app while `cargo run` starts): attach instead
         Some(_) => return,
         None => {}
     }
@@ -362,35 +372,191 @@ fn device_names(v: Value) -> Vec<String> {
         .collect()
 }
 
-impl Engine {
-    /// True while the camilladsp we spawned is alive; false when attached to someone else's engine.
-    pub fn owns_child(&self) -> bool {
-        self.child.lock().unwrap().is_some()
-    }
+/// Playback choices: every CoreAudio output except our own tap aggregate.
+fn filter_playback_devices(names: Vec<String>) -> Vec<String> {
+    names
+        .into_iter()
+        .filter(|n| n != tap::TAP_AGGREGATE_NAME)
+        .collect()
+}
 
+/// What the tap leaves out: camilladsp first, then the call apps, each once.
+fn exclusion_list(cdsp: ObjectId, call_apps: &[ObjectId]) -> Vec<ObjectId> {
+    let mut list = vec![cdsp];
+    for &p in call_apps {
+        if !list.contains(&p) {
+            list.push(p);
+        }
+    }
+    list
+}
+
+// shortcut: call apps are looked up when the tap is created or the toggle changes, so one launched later stays
+// in the EQ until the next Start or toggle; watch 'prs#' if that matters.
+fn call_apps(exclude: bool) -> Vec<ObjectId> {
+    if exclude {
+        tap::process_objects_by_bundle_ids(tap::CALL_APP_BUNDLE_IDS)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Public global stereo tap of everything but `exclude`, muted at the source while it's read.
+fn tap_description(exclude: &[ObjectId]) -> Result<TapDescription, String> {
+    let desc = TapDescription::global_excluding_muted(exclude)?;
+    desc.set_private(false);
+    desc.set_name(tap::TAP_AGGREGATE_NAME);
+    Ok(desc)
+}
+
+/// Destroys our tap and its aggregate: system audio plays straight to the output again.
+fn drop_tap(tap_slot: &Mutex<Option<TapDevice>>, status: &Mutex<Status>) {
+    drop(tap_slot.lock().unwrap().take());
+    status.lock().unwrap().tap_active = false;
+}
+
+/// Rewrites the live tap's exclusions in place ('tdsc'), so it never drops out.
+fn update_exclusions(
+    tap_slot: &Mutex<Option<TapDevice>>,
+    cdsp: ObjectId,
+    exclude_call_apps: bool,
+) -> Result<(), String> {
+    let desc = tap_description(&exclusion_list(cdsp, &call_apps(exclude_call_apps)))?;
+    let slot = tap_slot.lock().unwrap();
+    let dev = slot.as_ref().ok_or("The process tap is gone")?;
+    desc.set_uuid(&dev.tap_uid)?;
+    dev.tap.set_description(&desc)
+}
+
+/// camilladsp's CoreAudio process object, which appears once it opens its devices.
+fn wait_for_process_object(pid: i32) -> Option<ObjectId> {
+    let t = Instant::now();
+    loop {
+        if let Some(obj) = tap::process_object(pid) {
+            return Some(obj);
+        }
+        if t.elapsed() >= Duration::from_millis(500) {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Sends `config` to our engine through the process tap: refuses without Audio Capture permission, creates the
+/// tap on first use and keeps camilladsp muted until it's excluded from the tap, so it can never hear itself.
+#[allow(clippy::too_many_arguments)]
+fn apply_tapped(
+    w: &mut Ws,
+    config: &str,
+    last_config: &mut Option<String>,
+    mute: bool,
+    excluded_cdsp: &mut Option<ObjectId>,
+    exclude_call_apps: bool,
+    tap_slot: &Mutex<Option<TapDevice>>,
+    child: &Mutex<Option<Child>>,
+    status: &Mutex<Status>,
+    stop: &AtomicBool,
+) -> Result<Value, String> {
+    if tap::tcc_preflight() != TccStatus::Granted {
+        drop_tap(tap_slot, status);
+        *excluded_cdsp = None;
+        return Err(TCC_REQUIRED.into());
+    }
+    // the PID is only ours when we spawned the engine; a foreign one is never tapped or touched
+    let Some(pid) = child.lock().unwrap().as_ref().map(|c| c.id() as i32) else {
+        drop_tap(tap_slot, status);
+        *excluded_cdsp = None;
+        return Err(
+            "Attached to an external camilladsp; stop it so CamillaTap can manage its own engine"
+                .into(),
+        );
+    };
+    let created = tap_slot.lock().unwrap().is_none();
+    if created {
+        let _ = tap::destroy_aggregate_by_uid(tap::TAP_AGGREGATE_UID);
+        let apps = call_apps(exclude_call_apps);
+        let exclude = match *excluded_cdsp {
+            Some(obj) => exclusion_list(obj, &apps),
+            None => apps,
+        };
+        let dev = TapDevice::create(
+            &tap_description(&exclude)?,
+            &AggregateSpec {
+                uid: tap::TAP_AGGREGATE_UID,
+                name: tap::TAP_AGGREGATE_NAME,
+                private: false,
+                drift: false,
+                main_subdevice: None,
+            },
+        )?;
+        let mut slot = tap_slot.lock().unwrap();
+        // Engine::drop may have just taken the tap; a new one must not outlive the app
+        if stop.load(Ordering::SeqCst) {
+            return Err("quitting".into());
+        }
+        *slot = Some(dev);
+        status.lock().unwrap().tap_active = true;
+    }
+    let excluding = excluded_cdsp.is_none();
+    if excluding {
+        let _ = call(w, json!({"SetMute": true}));
+    }
+    let r = call(w, json!({"SetConfigJson": config}));
+    if r.is_err() {
+        if created || last_config.is_none() {
+            drop_tap(tap_slot, status);
+        }
+        if excluding {
+            let _ = call(w, json!({"SetMute": mute}));
+        }
+        return r;
+    }
+    if excluding {
+        let excluded = wait_for_process_object(pid)
+            .ok_or_else(|| "camilladsp has no CoreAudio process object".to_string())
+            .and_then(|obj| update_exclusions(tap_slot, obj, exclude_call_apps).map(|()| obj));
+        match excluded {
+            Ok(obj) => *excluded_cdsp = Some(obj),
+            Err(_) => {
+                let _ = call(w, json!("Stop"));
+                drop_tap(tap_slot, status);
+                *last_config = None;
+                let _ = call(w, json!({"SetMute": mute}));
+                return Err(EXCLUDE_FAILED.into());
+            }
+        }
+        let _ = call(w, json!({"SetMute": mute}));
+    }
+    r
+}
+
+impl Engine {
     pub fn set_fast_poll(&self, fast: bool) {
         self.fast_poll.store(fast, Ordering::Relaxed);
     }
 
-    pub fn start(port: u16, log: PathBuf, mute: bool) -> Engine {
+    pub fn start(port: u16, log: PathBuf, mute: bool, exclude_call_apps: bool) -> Engine {
         kill_orphan(&log.with_extension("pid"));
         let (tx, rx) = channel();
         let status = Arc::new(Mutex::new(Status::default()));
         let child = Arc::new(Mutex::new(None));
+        let tap = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let fast_poll = Arc::new(AtomicBool::new(false));
-        let (s, c, k, f) = (
+        let (s, c, t, k, f) = (
             status.clone(),
             child.clone(),
+            tap.clone(),
             stop.clone(),
             fast_poll.clone(),
         );
-        thread::spawn(move || run(port, rx, s, c, k, f, log, mute));
+        thread::spawn(move || run(port, rx, s, c, t, k, f, log, mute, exclude_call_apps));
         tx.send(Cmd::RefreshDevices).ok();
         Engine {
             tx,
             status,
             child,
+            tap,
             stop,
             fast_poll,
         }
@@ -413,11 +579,17 @@ fn run(
     rx: Receiver<Cmd>,
     status: Arc<Mutex<Status>>,
     child: Arc<Mutex<Option<Child>>>,
+    tap: Arc<Mutex<Option<TapDevice>>>,
     stop: Arc<AtomicBool>,
     fast_poll: Arc<AtomicBool>,
     log: PathBuf,
     mut mute: bool,
+    mut exclude_call_apps: bool,
 ) {
+    // an aggregate left behind by a crash would otherwise shadow ours by name
+    let _ = tap::destroy_aggregate_by_uid(tap::TAP_AGGREGATE_UID);
+    // our camilladsp's process object once it's out of the tap; None until then and after it dies
+    let mut excluded_cdsp: Option<ObjectId> = None;
     let mut ws: Option<Ws> = None;
     let mut last_config: Option<String> = None;
     // commands left over after a reconnect folded the rest into its replay
@@ -460,6 +632,8 @@ fn run(
                             .is_some()
                         {
                             *ch = None;
+                            excluded_cdsp = None;
+                            drop_tap(&tap, &status);
                         }
                         ch.is_some()
                     };
@@ -474,8 +648,19 @@ fn run(
                         // our (re)spawned engine starts blank: push the UI's state; the DAC knob sets the volume
                         let _ = call(w, json!({"SetVolume": 0.0}));
                         let _ = call(w, json!({"SetMute": mute}));
-                        if let Some(c) = queued.as_ref().or(last_config.as_ref()) {
-                            let r = call(w, json!({"SetConfigJson": c}));
+                        if let Some(c) = queued.clone().or_else(|| last_config.clone()) {
+                            let r = apply_tapped(
+                                w,
+                                &c,
+                                &mut last_config,
+                                mute,
+                                &mut excluded_cdsp,
+                                exclude_call_apps,
+                                &tap,
+                                &child,
+                                &status,
+                                &stop,
+                            );
                             match &r {
                                 Ok(_) => {
                                     let _ = call(w, json!("ResetClippedSamples"));
@@ -510,7 +695,9 @@ fn run(
                         // commands queued for our engine before it went away mustn't reach this one
                         pending = rx
                             .try_iter()
-                            .filter(|c| matches!(c, Cmd::RefreshDevices))
+                            .filter(|c| {
+                                matches!(c, Cmd::RefreshDevices | Cmd::SetExcludeCallApps(_))
+                            })
                             .collect();
                     }
                 }
@@ -526,6 +713,8 @@ fn run(
                             log.display()
                         ));
                         *ch = None;
+                        excluded_cdsp = None;
+                        drop_tap(&tap, &status);
                     }
                     if ch.is_none() && last_spawn.elapsed() > Duration::from_secs(3) {
                         last_spawn = Instant::now();
@@ -550,7 +739,7 @@ fn run(
                                 }
                                 .ok();
                                 let mut cmd = Command::new(bin);
-                                let level = std::env::var("CAMILLA_EASY_LOG").ok();
+                                let level = std::env::var("CAMILLA_TAP_LOG").ok();
                                 cmd.args([
                                     "-w",
                                     "-p",
@@ -572,6 +761,8 @@ fn run(
                                             c.id().to_string(),
                                         );
                                         *ch = Some(c);
+                                        excluded_cdsp = None;
+                                        drop_tap(&tap, &status);
                                     }
                                     Err(e) => set_err(format!("spawn camilladsp: {e}")),
                                 }
@@ -595,7 +786,18 @@ fn run(
         for cmd in cmds {
             let r = match cmd {
                 Cmd::Apply(c) => {
-                    let r = call(w, json!({"SetConfigJson": c}));
+                    let r = apply_tapped(
+                        w,
+                        &c,
+                        &mut last_config,
+                        mute,
+                        &mut excluded_cdsp,
+                        exclude_call_apps,
+                        &tap,
+                        &child,
+                        &status,
+                        &stop,
+                    );
                     // a config the engine rejected must not be replayed by auto-restart
                     if r.is_ok() || r.as_ref().is_err_and(|e| e.starts_with("ws ")) {
                         last_config = Some(c);
@@ -609,7 +811,9 @@ fn run(
                 }
                 Cmd::Stop => {
                     last_config = None;
-                    call(w, json!("Stop"))
+                    let r = call(w, json!("Stop"));
+                    drop_tap(&tap, &status);
+                    r
                 }
                 Cmd::Mute(m) => {
                     mute = m;
@@ -623,21 +827,26 @@ fn run(
                     r
                 }
                 Cmd::RefreshDevices => {
-                    let cap = call(w, json!({"GetAvailableCaptureDevices": "CoreAudio"}));
                     let pb = call(w, json!({"GetAvailablePlaybackDevices": "CoreAudio"}));
-                    failed |= [&cap, &pb]
-                        .iter()
-                        .any(|r| r.as_ref().is_err_and(|e| e.starts_with("ws ")));
-                    let mut st = status.lock().unwrap();
+                    failed |= pb.as_ref().is_err_and(|e| e.starts_with("ws "));
                     // a failed scan keeps the last list
-                    if let Ok(v) = cap {
-                        st.capture_devices = device_names(v).into();
-                    }
                     if let Ok(v) = pb {
-                        st.playback_devices = device_names(v).into();
+                        status.lock().unwrap().playback_devices =
+                            filter_playback_devices(device_names(v)).into();
                     }
                     // a rescan says nothing about the engine, so it must not clear its error
                     continue;
+                }
+                Cmd::SetExcludeCallApps(v) => {
+                    exclude_call_apps = v;
+                    let active = tap.lock().unwrap().is_some();
+                    match excluded_cdsp {
+                        Some(obj) if active => {
+                            update_exclusions(&tap, obj, v).map(|()| Value::Null)
+                        }
+                        // the next tap is created with the new setting
+                        _ => continue,
+                    }
                 }
             };
             match r {
@@ -701,17 +910,29 @@ fn run(
         {
             // stop replaying the stale config and tell the user what to fix
             last_config = None;
+            drop_tap(&tap, &status);
             set_err(format!(
                 "Device sample rate changed ({reason}); set matching rates in Audio MIDI Setup, then press START"
             ));
         } else if !failed
             && let Ok(Some((state, reason))) = &polled
-            && let Some(c) = &last_config
+            && let Some(c) = last_config.clone()
             && should_auto_restart(state, reason)
             && last_restart.elapsed() >= Duration::from_secs(2)
         {
             last_restart = Instant::now();
-            match call(w, json!({"SetConfigJson": c})) {
+            match apply_tapped(
+                w,
+                &c,
+                &mut last_config,
+                mute,
+                &mut excluded_cdsp,
+                exclude_call_apps,
+                &tap,
+                &child,
+                &status,
+                &stop,
+            ) {
                 Ok(_) => {
                     let _ = call(w, json!("ResetClippedSamples"));
                     status.lock().unwrap().error.clear();
@@ -889,13 +1110,13 @@ mod tests {
 
     #[test]
     fn only_orphaned_engines_are_ours_to_kill() {
-        let ours = "/Users/x/.local/bin/camilladsp -w -p 1234 -l warn";
+        let ours = "/Users/x/.local/bin/camilladsp -w -p 1235 -l warn";
         assert_eq!(engine_parent(&format!("    1 {ours}\n")), Some(1));
         assert_eq!(engine_parent(&format!(" 9789 {ours}\n")), Some(9789));
         assert_eq!(engine_parent("    1 /usr/sbin/cfprefsd agent\n"), None);
-        // the app binary is camilladsp2 and must never be taken for the engine
+        // the app binary is camillatap and must never be taken for the engine
         assert_eq!(
-            engine_parent("    1 /Applications/CamillaDSP2.app/Contents/MacOS/camilladsp2\n"),
+            engine_parent("    1 /Applications/CamillaTap.app/Contents/MacOS/camillatap\n"),
             None
         );
         assert_eq!(engine_parent(""), None);
@@ -912,11 +1133,18 @@ mod tests {
             apply("c"),
             Cmd::Mute(true),
             apply("d"),
+            Cmd::SetExcludeCallApps(false),
         ];
         drop_stale_applies(&mut cmds);
         assert_eq!(
             cmds,
-            [Cmd::ResetClipped, Cmd::Stop, Cmd::Mute(true), apply("d")]
+            [
+                Cmd::ResetClipped,
+                Cmd::Stop,
+                Cmd::Mute(true),
+                apply("d"),
+                Cmd::SetExcludeCallApps(false)
+            ]
         );
         let mut stopped = vec![apply("a"), Cmd::RefreshDevices, Cmd::Stop];
         drop_stale_applies(&mut stopped);
@@ -926,7 +1154,7 @@ mod tests {
     #[test]
     fn underruns_are_counted_once_per_whole_line() {
         let log =
-            std::env::temp_dir().join(format!("camilla-easy-underruns-{}.log", std::process::id()));
+            std::env::temp_dir().join(format!("camillatap-underruns-{}.log", std::process::id()));
         let line = "2026-12-21 13:24:01.933977 WARN [camillalib::coreaudio_backend::device] <src/coreaudio_backend/device.rs:483> Restarting playback after buffer underrun.\n";
         let other = "2026-12-21 13:24:01.923363 WARN [camillalib::coreaudio_backend::device] <src/coreaudio_backend/device.rs:500> Playback interrupted, no data available.\n";
         // the last line is cut mid-word, as if camilladsp were still writing it
@@ -946,7 +1174,7 @@ mod tests {
     #[test]
     fn truncated_log_is_reread_from_the_start() {
         let log =
-            std::env::temp_dir().join(format!("camilla-easy-truncated-{}.log", std::process::id()));
+            std::env::temp_dir().join(format!("camillatap-truncated-{}.log", std::process::id()));
         let line = format!("{UNDERRUN}.\n");
         std::fs::write(&log, line.repeat(3)).unwrap();
         let (n, pos) = count_underruns(&log, 0);
@@ -960,9 +1188,13 @@ mod tests {
     #[test]
     fn log_and_pid_files_are_per_port() {
         let dir = Path::new("/data");
-        let default = log_path(dir, 1234);
+        let default = log_path(dir, 1235);
         assert_eq!(default, dir.join("camilladsp.log"));
         assert_eq!(default.with_extension("pid"), dir.join("camilladsp.pid"));
+        assert_eq!(
+            default.with_extension("prev.log"),
+            dir.join("camilladsp.prev.log")
+        );
         let custom = log_path(dir, 1240);
         assert_eq!(custom, dir.join("camilladsp-1240.log"));
         assert_eq!(
@@ -976,12 +1208,33 @@ mod tests {
     }
 
     #[test]
+    fn playback_list_hides_our_tap() {
+        let names = vec![
+            "BOOM".to_string(),
+            tap::TAP_AGGREGATE_NAME.to_string(),
+            "MacBook Pro Speakers".to_string(),
+        ];
+        assert_eq!(
+            filter_playback_devices(names),
+            ["BOOM", "MacBook Pro Speakers"]
+        );
+        assert!(filter_playback_devices(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn exclusion_list_puts_camilladsp_first_without_duplicates() {
+        assert_eq!(exclusion_list(7, &[]), [7]);
+        assert_eq!(exclusion_list(7, &[3, 7, 9, 3]), [7, 3, 9]);
+    }
+
+    #[test]
     fn queued_commands_win_over_the_replayed_config() {
         let (mut config, mut mute) = (Some("old".to_string()), false);
         let (rest, apply) = fold_queued(
             vec![
                 Cmd::RefreshDevices,
                 Cmd::Apply("new".into()),
+                Cmd::SetExcludeCallApps(true),
                 Cmd::ResetClipped,
                 Cmd::Mute(true),
                 Cmd::Stop,
@@ -990,7 +1243,15 @@ mod tests {
             &mut mute,
         );
         assert_eq!((config, apply, mute), (None, None, true));
-        assert_eq!(rest, [Cmd::Stop, Cmd::RefreshDevices, Cmd::ResetClipped]);
+        assert_eq!(
+            rest,
+            [
+                Cmd::Stop,
+                Cmd::RefreshDevices,
+                Cmd::SetExcludeCallApps(true),
+                Cmd::ResetClipped
+            ]
+        );
         let mut config = Some("old".to_string());
         let (rest, apply) = fold_queued(
             vec![Cmd::Stop, Cmd::Apply("a".into()), Cmd::Apply("b".into())],
@@ -1008,12 +1269,13 @@ mod tests {
         );
     }
 
-    /// Spawns a real camilladsp on a spare port with a silent config: `cargo test -- --ignored`.
+    /// Spawns a real camilladsp on a spare port with a silent config. Every Apply goes through the process tap,
+    /// so it needs Audio Capture permission for the test binary and creates a live tap; run it only by hand.
     #[test]
     #[ignore]
     fn smoke_silent_engine() {
-        let log = std::env::temp_dir().join("camilla-easy-smoke.log");
-        let e = Engine::start(TEST_PORT, log, false);
+        let log = std::env::temp_dir().join("camillatap-smoke.log");
+        let e = Engine::start(TEST_PORT, log, false, false);
         let silent = json!({
             "devices": {"samplerate": 48000, "chunksize": 1024,
                 "capture": {"type": "SignalGenerator", "channels": 2, "signal": {"type": "Sine", "freq": 1000, "level": -20}},
@@ -1035,11 +1297,6 @@ mod tests {
         thread::sleep(Duration::from_secs(1));
         let st = e.status.lock().unwrap().clone();
         assert!(st.error.is_empty(), "{}", st.error);
-        assert!(
-            st.capture_devices.iter().any(|d| d.contains("BlackHole")),
-            "{:?}",
-            st.capture_devices
-        );
         // -20 dBFS sine, -3 dB gain, 0 dB volume
         assert!(
             (st.playback_peak[0] + 23.0).abs() < 0.5,
@@ -1054,7 +1311,8 @@ mod tests {
         );
     }
 
-    /// Real CoreAudio path with the app's own config, silent: BlackHole 2ch -> BlackHole 16ch.
+    /// Real CoreAudio path with the app's own config: process tap -> BlackHole 16ch. Needs Audio Capture
+    /// permission for the test binary, so it creates a live tap; run it only by hand.
     #[test]
     #[ignore]
     fn coreaudio_config_runs() {
@@ -1068,7 +1326,8 @@ mod tests {
         }];
         let e = Engine::start(
             TEST_PORT + 1,
-            std::env::temp_dir().join("camilla-easy-ca.log"),
+            std::env::temp_dir().join("camillatap-ca.log"),
+            true,
             true,
         );
         e.tx.send(Cmd::Apply(crate::eq::build_config(&st).to_string()))

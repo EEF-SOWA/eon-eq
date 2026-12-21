@@ -2,6 +2,7 @@ mod audio;
 mod engine;
 mod eq;
 mod help;
+mod tap;
 mod tray;
 
 use eframe::egui::{
@@ -11,6 +12,7 @@ use eframe::egui::{
 use engine::{Cmd, Engine, Status};
 use eq::{Band, Kind, Settings};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -108,47 +110,33 @@ fn io_probe_due(same_key: bool, missed_since: Option<Duration>) -> bool {
     !same_key || missed_since.is_some_and(|d| d >= IO_RETRY)
 }
 
-/// Highest loopback volume set when the playback device is raised to 100%.
-const LOOPBACK_CAP: f32 = 0.25;
+/// How often a missing Audio Capture permission is read again.
+const TCC_EVERY: Duration = Duration::from_secs(2);
 
-/// Whether to pin the playback device's volume: our engine runs into a playback device other than the loopback,
-/// macOS plays into the loopback, and it isn't pinned yet (a missed device is retried after `IO_RETRY`).
-fn volume_pin_due(
-    ours_running: bool,
+/// New (playback, samplerate) when following the macOS default output: a switch to another real device takes
+/// its rate too; on the same device only a real OS rate change (vs `last_default_rate`) moves the rate, so a
+/// manual Sample rate pick sticks. A virtual default (loopback, our tap) is ignored. None when nothing changes.
+fn follow_output_update(
+    follow: bool,
     default_out: Option<&str>,
-    capture: &str,
-    playback: &str,
-    pinned_for: Option<&str>,
-    missed_since: Option<Duration>,
-) -> bool {
-    ours_running
-        && !playback.is_empty()
-        && playback != capture
-        && audio::output_matches_capture(default_out, capture)
-        && pinned_for != Some(playback)
-        && missed_since.is_none_or(|d| d >= IO_RETRY)
+    default_rate: Option<u32>,
+    last_default_rate: Option<u32>,
+    current_pb: &str,
+    current_rate: u32,
+) -> Option<(Option<String>, Option<u32>)> {
+    let dev = default_out.filter(|d| follow && !is_virtual(d))?;
+    let pb = (dev != current_pb).then(|| dev.to_string());
+    let rate = default_rate
+        .filter(|&r| r != current_rate && (pb.is_some() || default_rate != last_default_rate));
+    (pb.is_some() || rate.is_some()).then_some((pb, rate))
 }
 
-#[derive(PartialEq, Debug)]
-enum Pin {
-    /// No volume to raise (hardware knob) or already at 100%: nothing is touched.
-    Done,
-    /// The loopback volume is unreadable, so the device must not be raised.
-    Blocked,
-    /// Set the loopback to this, then raise the device to 100%.
-    Raise(f32),
-}
-
-/// What pinning does given the playback device's and the loopback's own volumes. The loopback takes over the
-/// device's old level (loopback × device, at most `LOOPBACK_CAP`), which is below the current loopback since the
-/// device is under 100%, so the raise never makes audio louder.
-fn pin_plan(device: Option<f32>, loopback: Option<f32>) -> Pin {
-    match (device, loopback) {
-        (None, _) => Pin::Done,
-        (Some(d), _) if d >= 1.0 => Pin::Done,
-        (_, None) => Pin::Blocked,
-        (Some(d), Some(l)) => Pin::Raise((l * d).min(LOOPBACK_CAP)),
-    }
+/// First-run output: the macOS default output when it's a real listed device, else the first real one.
+fn initial_playback(default_out: Option<&str>, devices: &[String]) -> Option<String> {
+    default_out
+        .filter(|d| !is_virtual(d) && devices.iter().any(|x| x == d))
+        .map(String::from)
+        .or_else(|| devices.iter().find(|d| !is_virtual(d)).cloned())
 }
 
 /// One window, two looks: the compact menu bar popover or the full editor.
@@ -441,14 +429,17 @@ fn plot_mesh(
 
 fn data_dir() -> PathBuf {
     let d = PathBuf::from(std::env::var("HOME").unwrap_or_default())
-        .join("Library/Application Support/camilla-easy");
+        .join("Library/Application Support/camilla-tap");
     let _ = std::fs::create_dir_all(&d);
     d
 }
 
-/// Output devices that are loopbacks/aggregates, never a sensible default for playback.
+/// Output devices that are loopbacks/aggregates or our own tap, never a sensible default for playback.
 fn is_virtual(name: &str) -> bool {
-    name.contains("BlackHole") || name.contains("Multi-Output") || name.contains("Aggregate")
+    name.contains("BlackHole")
+        || name.contains("Multi-Output")
+        || name.contains("Aggregate")
+        || name == tap::TAP_AGGREGATE_NAME
 }
 
 /// Per-channel peak hold in dBFS: holds the highest peak for HOLD_S, then falls at DECAY_DB_S to the live peak.
@@ -592,21 +583,24 @@ struct Shared {
     note: String,
     /// Largest CoreAudio IO buffer the devices ran at the last probe; sizes `target_level`.
     io_frames: Option<u32>,
-    /// (capture, playback, chunksize) of the last IO buffer probe; None makes the next probe read fresh.
-    probed_for: Option<(String, String, u32)>,
+    /// (playback, chunksize) of the last IO buffer probe; None makes the next probe read fresh.
+    probed_for: Option<(String, u32)>,
     /// When the last IO buffer probe couldn't read a named device.
     io_missed_at: Option<Instant>,
     /// Attached to an engine we didn't spawn: mute stays read-only until Start.
     foreign_attached: bool,
-    /// Playback device whose own volume was pinned to 100% since the last Start.
-    pinned_for: Option<String>,
-    /// When the last pin couldn't reach the loopback or the playback device.
-    pin_missed_at: Option<Instant>,
+    /// Audio Capture permission; START stays off until it's granted.
+    tcc: tap::TccStatus,
+    tcc_checked: Instant,
+    /// A Grant Audio Capture request is running on its own thread.
+    tcc_requesting: Arc<AtomicBool>,
+    /// Default output rate at the last 2 s check; a change means the OS (not the user) moved it.
+    last_default_rate: Option<u32>,
     autostart_checked: bool,
     selected: Option<usize>,
     dragging: Option<usize>,
     new_preset: String,
-    /// macOS default output, refreshed every 2 s; the EQ only hears audio when it's the capture device.
+    /// macOS default output, refreshed every 2 s; playback follows it when `follow_default_output` is on.
     default_output: Option<String>,
     output_checked: Instant,
     /// Peak hold for IN and OUT, and when it last advanced.
@@ -643,7 +637,12 @@ impl Shared {
             .values_mut()
             .for_each(|p| eq::fit_bands(&mut p.bands));
         let port = engine::port();
-        let engine = Engine::start(port, engine::log_path(&data_dir(), port), s.mute);
+        let engine = Engine::start(
+            port,
+            engine::log_path(&data_dir(), port),
+            s.mute,
+            s.exclude_call_apps,
+        );
         Shared {
             new_preset: s.preset.clone(),
             s,
@@ -660,8 +659,10 @@ impl Shared {
             probed_for: None,
             io_missed_at: None,
             foreign_attached: false,
-            pinned_for: None,
-            pin_missed_at: None,
+            tcc: tap::tcc_preflight(),
+            tcc_checked: Instant::now(),
+            tcc_requesting: Arc::new(AtomicBool::new(false)),
+            last_default_rate: audio::default_output_rate(),
             autostart_checked: false,
             selected: None,
             dragging: None,
@@ -714,21 +715,16 @@ impl Shared {
 
     /// Reads the devices' IO buffers when `io_probe_due`, never per EQ edit; returns the IO buffer size to plan for.
     fn probe_io_frames(&mut self) -> u32 {
-        let key = (
-            self.s.capture.clone(),
-            self.s.playback.clone(),
-            self.s.chunksize,
-        );
+        let key = (self.s.playback.clone(), self.s.chunksize);
         let same_key = self.probed_for.as_ref() == Some(&key);
         if !io_probe_due(same_key, self.io_missed_at.map(|t| t.elapsed())) {
             return self.io_frames.unwrap_or(self.s.chunksize);
         }
-        // one device per call with no fallback: 0 means that named device couldn't be read
-        let cap = audio::pair_io_buffer_size(&key.0, "", 0);
-        let pb = audio::pair_io_buffer_size("", &key.1, 0);
-        let missed = !key.0.is_empty() && cap == 0 || !key.1.is_empty() && pb == 0;
+        // no fallback: 0 means the named device couldn't be read
+        let pb = audio::pair_io_buffer_size("", &key.0, 0);
+        let missed = !key.0.is_empty() && pb == 0;
         self.io_missed_at = missed.then(Instant::now);
-        let io_frames = cap.max(pb).max(key.2);
+        let io_frames = pb.max(key.1);
         self.io_frames = Some(io_frames);
         self.probed_for = Some(key);
         io_frames
@@ -753,55 +749,9 @@ impl Shared {
     fn start(&mut self) {
         self.running = true;
         self.foreign_attached = false;
-        self.pinned_for = None;
-        self.pin_missed_at = None;
-        self.pin_output_volume();
         // another app may have resized the device IO buffers since the last probe
         self.probed_for = None;
         self.apply();
-    }
-
-    // volume keys only reach the default output (the loopback), so the real output's own volume is pinned to 100%
-    fn pin_output_volume(&mut self) {
-        if !volume_pin_due(
-            self.running && !self.foreign_attached,
-            self.default_output.as_deref(),
-            &self.s.capture,
-            &self.s.playback,
-            self.pinned_for.as_deref(),
-            self.pin_missed_at.map(|t| t.elapsed()),
-        ) {
-            return;
-        }
-        // the 2 s cached output may be stale: never raise while macOS plays straight into the device
-        self.default_output = audio::default_output_name();
-        self.output_checked = Instant::now();
-        if !audio::output_matches_capture(self.default_output.as_deref(), &self.s.capture) {
-            return;
-        }
-        // the loopback is lowered first and an unreadable one blocks the raise, so nothing gets suddenly louder
-        let (cap, pb) = (&self.s.capture, &self.s.playback);
-        let pinned = audio::output_volume(pb).and_then(|device| {
-            let loopback = audio::output_volume(cap).ok().flatten();
-            match pin_plan(device, loopback) {
-                Pin::Done => Ok(()),
-                Pin::Blocked => Err(format!("Couldn't read the volume of {cap}")),
-                Pin::Raise(to) => audio::set_output_volume(cap, to)
-                    .and_then(|()| audio::set_output_volume(pb, 1.0))
-                    .inspect_err(|_| {
-                        // a retry would otherwise scale the already lowered loopback down again
-                        if let Some(old) = loopback {
-                            let _ = audio::set_output_volume(cap, old);
-                        }
-                    }),
-            }
-        });
-        if pinned.is_ok() {
-            self.pinned_for = Some(self.s.playback.clone());
-            self.pin_missed_at = None;
-        } else {
-            self.pin_missed_at = Some(Instant::now());
-        }
     }
 
     fn stop(&mut self) {
@@ -853,9 +803,9 @@ impl Shared {
         }
     }
 
-    /// Engine status, foreign attach, first-run output pick, autostart, macOS output refresh and due flushes.
-    /// Runs every frame and on the menu bar timer, so all of it keeps working with the window hidden.
-    /// The flag is true when a foreign engine was just adopted.
+    /// Engine status, foreign attach, permission recheck, first-run output pick, following the macOS output,
+    /// autostart and due flushes. Runs every frame and on the menu bar timer, so all of it keeps working with the
+    /// window hidden. The flag is true when a foreign engine was just adopted.
     fn tick(&mut self) -> (Status, bool) {
         let mut adopted = false;
         let st: Status = match &self.engine {
@@ -877,28 +827,63 @@ impl Shared {
         if !st.connected {
             self.foreign_attached = false;
         }
+        if self.tcc != tap::TccStatus::Granted {
+            if self.tcc_requesting.load(Ordering::SeqCst) {
+                // read it again right after the request returns
+                self.tcc_checked = Instant::now() - TCC_EVERY;
+            } else if self.tcc_checked.elapsed() >= TCC_EVERY {
+                self.recheck_tcc();
+            }
+        }
+        if self.s.playback.is_empty()
+            && let Some(d) = initial_playback(self.default_output.as_deref(), &st.playback_devices)
+        {
+            self.s.playback = d;
+            if let Some(r) = audio::device_sample_rate(&self.s.playback) {
+                self.s.samplerate = r;
+            }
+            self.touch();
+        }
         if self.output_checked.elapsed() >= Duration::from_secs(2) {
             self.default_output = audio::default_output_name();
             self.output_checked = Instant::now();
-        }
-        // pin again once macOS output comes back to the loopback; the device's volume may have changed meanwhile
-        if !audio::output_matches_capture(self.default_output.as_deref(), &self.s.capture) {
-            self.pinned_for = None;
-        }
-        if self.s.playback.is_empty()
-            && let Some(d) = st.playback_devices.iter().find(|d| !is_virtual(d))
-        {
-            self.s.playback = d.clone();
-            self.touch();
+            let default_rate = audio::default_output_rate();
+            // an attached foreign engine runs its own settings; ours stay as they are
+            let update = (!self.foreign_attached)
+                .then(|| {
+                    follow_output_update(
+                        self.s.follow_default_output,
+                        self.default_output.as_deref(),
+                        default_rate,
+                        self.last_default_rate,
+                        &self.s.playback,
+                        self.s.samplerate,
+                    )
+                })
+                .flatten();
+            self.last_default_rate = default_rate;
+            if let Some((pb, rate)) = update {
+                if let Some(pb) = pb {
+                    self.s.playback = pb;
+                }
+                if let Some(rate) = rate {
+                    self.s.samplerate = rate;
+                }
+                self.probed_for = None;
+                self.commit();
+            }
         }
         // once per launch; never auto-start over someone else's engine
         if !self.autostart_checked && st.connected && !st.playback_devices.is_empty() {
             self.autostart_checked = true;
-            if self.s.autostart && !self.foreign_attached && !self.s.playback.is_empty() {
+            if self.s.autostart
+                && !self.foreign_attached
+                && !self.s.playback.is_empty()
+                && self.tcc == tap::TccStatus::Granted
+            {
                 self.start();
             }
         }
-        self.pin_output_volume();
         // keeps io_frames current for the tooltips, warning and export while stopped too
         let planned_for = self.io_frames;
         self.probe_io_frames();
@@ -912,18 +897,90 @@ impl Shared {
         (st, adopted)
     }
 
-    fn switch_output(&mut self) {
-        if let Err(e) = audio::set_default_output_by_name(&self.s.capture) {
+    /// The user picked an output: macOS plays there too, and the sample rate follows the device.
+    fn pick_output(&mut self) {
+        if let Err(e) = audio::set_default_output_by_name(&self.s.playback) {
             self.note = e;
         }
         self.default_output = audio::default_output_name();
         self.output_checked = Instant::now();
+        self.last_default_rate = audio::default_output_rate();
+        if let Some(r) = audio::device_sample_rate(&self.s.playback) {
+            self.s.samplerate = r;
+        }
+        self.probed_for = None;
+        self.commit();
+    }
+
+    fn recheck_tcc(&mut self) {
+        self.tcc = tap::tcc_preflight();
+        self.tcc_checked = Instant::now();
+    }
+
+    /// Asks macOS for Audio Capture permission on another thread, so the prompt never blocks the UI.
+    fn request_tcc(&mut self) {
+        if self.tcc_requesting.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let busy = self.tcc_requesting.clone();
+        std::thread::spawn(move || {
+            tap::request_audio_capture_permission();
+            busy.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// Permission notice with Grant and Recheck, shown until Audio Capture is granted.
+    fn tcc_banner(&mut self, ui: &mut egui::Ui) {
+        let text = match self.tcc {
+            tap::TccStatus::Granted => return,
+            tap::TccStatus::Denied => {
+                "Audio Capture is denied: allow CamillaTap in System Settings › Privacy & Security › \
+                 Screen & System Audio Recording › System Audio Recording Only"
+            }
+            tap::TccStatus::Unavailable => {
+                "Audio Capture permission can't be read (needs macOS 14.2+)"
+            }
+            tap::TccStatus::Unknown => {
+                "CamillaTap needs Audio Capture permission to hear system audio"
+            }
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(WARN, text);
+            let busy = self.tcc_requesting.load(Ordering::SeqCst);
+            if ui
+                .add_enabled(!busy, egui::Button::new("Grant Audio Capture…"))
+                .on_hover_text(
+                    "Ask macOS for permission to capture system audio with a process tap",
+                )
+                .clicked()
+            {
+                self.request_tcc();
+            }
+            if ui
+                .button("Recheck")
+                .on_hover_text("Read the permission again")
+                .clicked()
+            {
+                self.recheck_tcc();
+            }
+        });
+    }
+
+    /// Amber hint while macOS plays into a virtual device that nobody hears.
+    fn virtual_output_hint(&self) -> Option<String> {
+        self.default_output
+            .as_deref()
+            .filter(|d| is_virtual(d))
+            .map(|d| {
+                format!(
+                    "macOS output is {d}, a virtual device: pick your speakers or DAC as Output"
+                )
+            })
     }
 
     /// A click in the menu bar dropdown.
     fn menu_event(&mut self, id: &str, ctx: &egui::Context) {
         match id {
-            tray::SWITCH => self.switch_output(),
             tray::EQ => {
                 self.s.bypass = !self.s.bypass;
                 self.commit();
@@ -1029,23 +1086,12 @@ impl Shared {
         self.sync_poll_rate(false);
     }
 
-    /// Saves, hands macOS output back to the DAC, stops our engine. Safe to call again: later calls do nothing.
+    /// Saves, stops our engine and removes the tap. Safe to call again: later calls do nothing.
     fn quit(&mut self) {
         if self.dirty_save.is_some() {
             self.persist();
         }
-        // only when our own camilladsp is running: an attached foreign engine keeps running and needs the loopback
-        if self.engine.as_ref().is_some_and(|e| e.owns_child())
-            && !self.foreign_attached
-            && let Some(pb) = audio::restore_target_on_quit(
-                audio::default_output_name().as_deref(),
-                &self.s.capture,
-                &self.s.playback,
-            )
-        {
-            let _ = audio::set_default_output_by_name(pb);
-        }
-        // Drop fades out through the mute ramp and kills the camilladsp we spawned
+        // Drop fades out through the mute ramp, kills the camilladsp we spawned and destroys the tap
         self.engine = None;
         self.allow_quit = true;
     }
@@ -1053,7 +1099,7 @@ impl Shared {
     fn header(&mut self, ui: &mut egui::Ui, st: &Status) {
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("CAMILLADSP2")
+                RichText::new("CAMILLATAP")
                     .font(strong(18.0))
                     .color(INK)
                     .extra_letter_spacing(1.6),
@@ -1096,7 +1142,7 @@ impl Shared {
                         });
                     } else {
                         item(ui, format!("{rate} Hz"), false).on_hover_text(
-                            "Measured capture rate from the loopback; should match the configured sample rate",
+                            "Measured capture rate from the process tap; should match the configured sample rate",
                         );
                     }
                 }
@@ -1127,6 +1173,11 @@ impl Shared {
                         "Playback buffer underruns since engine start. If rising, increase Buffer (chunksize).",
                     );
                 }
+                if st.tap_active {
+                    item(ui, "tap".into(), false).on_hover_text(
+                        "Core Audio Process Tap active: system audio is captured here instead of playing directly",
+                    );
+                }
             }
             if rate_warn {
                 self.help_button(ui);
@@ -1136,7 +1187,7 @@ impl Shared {
                 if self.running {
                     if ui
                         .add(egui::Button::new(big("STOP", INK)).min_size(Vec2::new(86.0, 30.0)))
-                        .on_hover_text("Stop processing; loopback audio no longer reaches the output")
+                        .on_hover_text("Stop processing; the tap goes away and macOS plays straight to the output")
                         .clicked()
                     {
                         self.stop();
@@ -1145,7 +1196,11 @@ impl Shared {
                     let b = egui::Button::new(big("START", BG))
                         .fill(ACCENT)
                         .min_size(Vec2::new(86.0, 30.0));
-                    let why = start_disabled_reason(st.connected, &self.s.playback);
+                    let why = start_disabled_reason(
+                        st.connected,
+                        &self.s.playback,
+                        self.tcc == tap::TccStatus::Granted,
+                    );
                     if ui
                         .add_enabled(why.is_none(), b)
                         .on_hover_text("Send the current settings to camilladsp and start processing")
@@ -1187,6 +1242,7 @@ impl Shared {
                 self.help_button(ui);
             });
         }
+        self.tcc_banner(ui);
         if self.foreign_attached && !self.running {
             ui.colored_label(
                 WARN,
@@ -1198,24 +1254,8 @@ impl Shared {
                 "CoreAudio pulls more frames per callback than CamillaDSP's max 6x chunksize ringbuffer.",
             );
         }
-        if !audio::output_matches_capture(self.default_output.as_deref(), &self.s.capture) {
-            ui.horizontal(|ui| {
-                ui.colored_label(
-                    WARN,
-                    format!(
-                        "macOS output is {}, so the EQ hears nothing",
-                        self.default_output.as_deref().unwrap_or("unknown")
-                    ),
-                );
-                if ui
-                    .button(format!("Switch to {}", self.s.capture))
-                    .on_hover_text("Set the macOS Sound output to the loopback input")
-                    .clicked()
-                {
-                    self.switch_output();
-                }
-                self.help_button(ui);
-            });
+        if let Some(hint) = self.virtual_output_hint() {
+            ui.colored_label(WARN, hint);
         }
     }
 
@@ -1294,12 +1334,13 @@ impl Shared {
 
     fn setup(&mut self, ui: &mut egui::Ui, st: &Status) -> bool {
         let mut changed = false;
+        let mut picked = false;
         let title = if self.s.playback.is_empty() {
             "Audio setup".to_string()
         } else {
             format!(
-                "Audio setup   {} → {}   {} Hz",
-                self.s.capture, self.s.playback, self.s.samplerate
+                "Audio setup   Process Tap → {}   {} Hz",
+                self.s.playback, self.s.samplerate
             )
         };
         egui::CollapsingHeader::new(title)
@@ -1307,16 +1348,17 @@ impl Shared {
             .default_open(self.s.playback.is_empty())
             .show(ui, |ui| {
                 egui::Grid::new("dev").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                    ui.label("Input (loopback)");
+                    ui.label("Input");
                     ui.horizontal(|ui| {
-                        changed |= device_combo(ui, "cap", &mut self.s.capture, &st.capture_devices, 240.0, "Loopback device that macOS Sound output plays into (e.g. BlackHole 2ch)");
-                        if ui.button("Rescan").on_hover_text("Refresh the device lists").clicked() {
+                        ui.label(format!("Core Audio Process Tap ({})", tap::TAP_AGGREGATE_NAME))
+                            .on_hover_text("Every app's audio except camilladsp (and call apps when excluded); no loopback driver needed");
+                        if ui.button("Rescan").on_hover_text("Refresh the output list").clicked() {
                             self.send(Cmd::RefreshDevices);
                         }
                     });
                     ui.end_row();
                     ui.label("Output (speakers/DAC)");
-                    changed |= device_combo(ui, "pb", &mut self.s.playback, &st.playback_devices, 240.0, "Real output that plays the EQ'd audio (speakers, headphones or DAC)");
+                    picked = device_combo(ui, "pb", &mut self.s.playback, &st.playback_devices, 240.0, "Real output that plays the EQ'd audio (speakers, headphones or DAC); also becomes the macOS output");
                     ui.end_row();
                     ui.label("Sample rate");
                     egui::ComboBox::from_id_salt("sr")
@@ -1327,7 +1369,7 @@ impl Shared {
                             }
                         })
                         .response
-                        .on_hover_text("Processing rate; match the loopback device's rate in Audio MIDI Setup");
+                        .on_hover_text("Processing rate; follows the output device when you pick it or with Follow macOS default output");
                     ui.end_row();
                     ui.label("Buffer (chunksize)");
                     let cs_tip = if eq::adjust_period(self.s.chunksize).is_some() {
@@ -1357,8 +1399,20 @@ impl Shared {
                     ui.end_row();
                 });
                 changed |= ui
+                    .checkbox(&mut self.s.follow_default_output, "Follow macOS default output")
+                    .on_hover_text("Output and sample rate track the macOS default output (checked every 2 s).")
+                    .changed();
+                if ui
+                    .checkbox(&mut self.s.exclude_call_apps, "Exclude call apps (FaceTime, Zoom, Discord...)")
+                    .on_hover_text("Call audio skips the EQ and plays directly, so echo cancellation keeps working.")
+                    .changed()
+                {
+                    self.send(Cmd::SetExcludeCallApps(self.s.exclude_call_apps));
+                    self.save_soon();
+                }
+                changed |= ui
                     .checkbox(&mut self.s.autostart, "Start processing when the app opens")
-                    .on_hover_text("Try to start processing at launch unless attached to an existing engine.")
+                    .on_hover_text("Start processing at launch once Audio Capture is granted, unless attached to an existing engine.")
                     .changed();
                 changed |= ui
                     .checkbox(&mut self.s.start_hidden, "Start hidden in menu bar")
@@ -1366,14 +1420,16 @@ impl Shared {
                     .changed();
                 ui.label(
                     RichText::new(
-                        "Set macOS Sound output to the loopback device (e.g. BlackHole 2ch) and match its rate in \
-                         Audio MIDI Setup. Input meters at -inf? Allow Microphone access for this app in \
-                         System Settings › Privacy.",
+                        "System audio comes from a Core Audio Process Tap (macOS 14.2+), no BlackHole needed. \
+                         Grant Audio Capture once; Stop or Quit removes the tap so audio plays directly again.",
                     )
                     .small()
                     .weak(),
                 );
             });
+        if picked {
+            self.pick_output();
+        }
         changed
     }
 
@@ -1397,7 +1453,7 @@ impl Shared {
                         .on_hover_text("Write a YAML config usable with `camilladsp <file>`")
                         .clicked()
                     {
-                        let p = data_dir().join("camilla-easy.yml");
+                        let p = data_dir().join("camillatap.yml");
                         // JSON is valid YAML, so camilladsp reads it directly
                         let io_frames = self.io_frames.unwrap_or(self.s.chunksize);
                         let body = serde_json::to_string_pretty(&eq::build_config_with_io(
@@ -1799,9 +1855,8 @@ fn readout_due(shown: &[(f32, f32); 2], live: &[(f32, f32); 2], since: Duration)
     since >= READOUT_EVERY || silent(shown) != silent(live)
 }
 
-const IN_TIP: &str = "Pre-EQ capture level from the loopback. Solid bar: RMS. Bright segment: Peak. Tick: 2 s \
-                      Peak Hold. P/R: Peak and RMS (dBFS). Stuck at -inf? Allow Microphone access in System \
-                      Settings › Privacy.";
+const IN_TIP: &str = "Pre-EQ capture level from the process tap. Solid bar: RMS. Bright segment: Peak. Tick: 2 s \
+                      Peak Hold. P/R: Peak and RMS (dBFS). Stuck at -inf? Grant Audio Capture permission.";
 const OUT_TIP: &str = "Post-EQ playback level sent to the DAC. Solid bar: RMS. Bright segment: Peak. Tick: 2 s \
                        Peak Hold. P/R: Peak and RMS (dBFS). Amber above -6 dBFS, red above -2 dBFS.";
 
@@ -1918,8 +1973,14 @@ fn rate_mismatch(measured: u32, configured: u32) -> bool {
 }
 
 /// Why START is disabled, or None when it can run.
-fn start_disabled_reason(connected: bool, playback: &str) -> Option<&'static str> {
-    if !connected {
+fn start_disabled_reason(
+    connected: bool,
+    playback: &str,
+    tcc_granted: bool,
+) -> Option<&'static str> {
+    if !tcc_granted {
+        Some("Grant Audio Capture permission first")
+    } else if !connected {
         Some("Waiting for the engine to start")
     } else if playback.is_empty() {
         Some("Select an output device in Audio setup first")
@@ -2250,40 +2311,11 @@ impl Shared {
         });
         picker.response.on_disabled_hover_text(read_only);
         if picker.inner {
-            self.commit();
-            // e.g. AirPods just took the macOS output: route it back into the loopback in the same click.
-            // Only while our engine runs; stopped, the loopback would play into nothing.
-            if self.running
-                && !audio::output_matches_capture(self.default_output.as_deref(), &self.s.capture)
-            {
-                self.switch_output();
-            }
+            self.pick_output();
         }
-        if !audio::output_matches_capture(self.default_output.as_deref(), &self.s.capture) {
-            Frame::new()
-                .fill(WELL)
-                .stroke(Stroke::new(1.0, WARN))
-                .corner_radius(4)
-                .inner_margin(Margin::symmetric(8, 4))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(
-                            WARN,
-                            format!(
-                                "macOS output: {}",
-                                self.default_output.as_deref().unwrap_or("unknown")
-                            ),
-                        )
-                        .on_hover_text("macOS plays here, so the EQ hears nothing");
-                        if ui
-                            .small_button(format!("→ {}", self.s.capture))
-                            .on_hover_text("Set the macOS Sound output to the loopback input")
-                            .clicked()
-                        {
-                            self.switch_output();
-                        }
-                    });
-                });
+        self.tcc_banner(ui);
+        if let Some(hint) = self.virtual_output_hint() {
+            ui.label(RichText::new(hint).small().color(WARN));
         }
         let error = if !st.error.is_empty() {
             Some(st.error.clone())
@@ -2452,13 +2484,19 @@ impl Shared {
             if self.running {
                 if ui
                     .button("Stop")
-                    .on_hover_text("Stop processing; loopback audio no longer reaches the output")
+                    .on_hover_text(
+                        "Stop processing; the tap goes away and macOS plays straight to the output",
+                    )
                     .clicked()
                 {
                     self.stop();
                 }
             } else {
-                let why = start_disabled_reason(st.connected, &self.s.playback);
+                let why = start_disabled_reason(
+                    st.connected,
+                    &self.s.playback,
+                    self.tcc == tap::TccStatus::Granted,
+                );
                 if ui
                     .add_enabled(
                         why.is_none(),
@@ -2474,7 +2512,7 @@ impl Shared {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .button("Quit")
-                    .on_hover_text("Save, switch macOS output back to the DAC and stop the engine")
+                    .on_hover_text("Save, stop the engine and remove the tap")
                     .clicked()
                 {
                     self.quit();
@@ -2672,7 +2710,7 @@ fn main() -> eframe::Result {
             .with_inner_size(FULL_SIZE)
             .with_min_inner_size([860.0, 500.0])
             .with_visible(!hidden),
-        // winit's default app menu binds Cmd+Q to terminate:, which would quit without restoring the output
+        // winit's default app menu binds Cmd+Q to terminate:, which would quit without stopping the engine
         event_loop_builder: Some(Box::new(|b| {
             use winit::platform::macos::EventLoopBuilderExtMacOS;
             b.with_default_menu(false);
@@ -2680,7 +2718,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "CamillaDSP2",
+        "CamillaTap",
         options,
         Box::new(move |cc| {
             theme(&cc.egui_ctx);
@@ -2724,7 +2762,7 @@ fn main() -> eframe::Result {
                         &sh.s,
                         sh.running,
                         sh.foreign_attached,
-                        sh.default_output.as_deref(),
+                        sh.tcc == tap::TccStatus::Granted,
                     );
                 }
             });
@@ -2845,40 +2883,66 @@ mod tests {
     }
 
     #[test]
-    fn volume_pin_is_due_once_per_playback_while_ours_plays_into_the_loopback() {
-        let (bh, buds) = (Some("BlackHole 2ch"), "AirPods");
-        let due = |running, out, pb, pinned, missed| {
-            volume_pin_due(running, out, "BlackHole 2ch", pb, pinned, missed)
-        };
-        assert!(due(true, bh, buds, None, None));
-        assert!(due(true, bh, buds, Some("MacBook Pro Speakers"), None));
-        assert!(!due(true, bh, buds, Some(buds), None));
-        assert!(!due(false, bh, buds, None, None));
-        // macOS playing straight into the earbuds would get louder
-        assert!(!due(true, Some(buds), buds, None, None));
-        assert!(!due(true, None, buds, None, None));
-        assert!(!due(true, bh, "", None, None));
-        assert!(!due(true, bh, "BlackHole 2ch", None, None));
-        assert!(!due(true, bh, buds, None, Some(Duration::from_secs(1))));
-        assert!(due(true, bh, buds, None, Some(IO_RETRY)));
+    fn output_follows_real_default_devices_and_rates_only() {
+        let f = follow_output_update;
+        let boom = Some("BOOM".to_string());
+        let same = Some(48000);
+        assert_eq!(
+            f(false, Some("BOOM"), Some(44100), same, "Speakers", 48000),
+            None
+        );
+        // (c) a device switch takes the new device and its rate
+        assert_eq!(
+            f(
+                true,
+                Some("BOOM"),
+                Some(44100),
+                Some(44100),
+                "Speakers",
+                48000
+            ),
+            Some((boom.clone(), Some(44100)))
+        );
+        assert_eq!(
+            f(true, Some("BOOM"), None, None, "Speakers", 48000),
+            Some((boom, None))
+        );
+        // (b) a real OS rate change on the same device moves the rate
+        assert_eq!(
+            f(true, Some("BOOM"), Some(96000), same, "BOOM", 48000),
+            Some((None, Some(96000)))
+        );
+        // (a) a manual rate pick on the same device sticks while the OS rate stays put
+        assert_eq!(
+            f(true, Some("BOOM"), Some(48000), same, "BOOM", 96000),
+            None
+        );
+        assert_eq!(
+            f(true, Some("BOOM"), Some(48000), same, "BOOM", 48000),
+            None
+        );
+        assert_eq!(f(true, None, Some(44100), same, "BOOM", 48000), None);
+        for virt in ["BlackHole 2ch", tap::TAP_AGGREGATE_NAME] {
+            assert_eq!(
+                f(true, Some(virt), Some(44100), same, "BOOM", 48000),
+                None,
+                "{virt}"
+            );
+        }
     }
 
     #[test]
-    fn pin_raises_only_a_device_below_full_and_only_lowers_the_loopback() {
-        // a DAC with a hardware knob, or a device already at 100%, leaves the loopback alone
-        assert_eq!(pin_plan(None, Some(1.0)), Pin::Done);
-        assert_eq!(pin_plan(None, None), Pin::Done);
-        assert_eq!(pin_plan(Some(1.0), Some(1.0)), Pin::Done);
-        assert_eq!(pin_plan(Some(0.39), None), Pin::Blocked);
-        let raise = |d, l| match pin_plan(Some(d), Some(l)) {
-            Pin::Raise(v) => v,
-            p => panic!("{p:?}"),
-        };
-        // earbuds at 0.284 under a quiet loopback: the loopback takes over the earbuds' level
-        assert!((raise(0.284, 0.0625) - 0.01775).abs() < 1e-6);
-        assert!((raise(0.39, 0.25) - 0.0975).abs() < 1e-6);
-        assert_eq!(raise(0.39, 0.8), LOOPBACK_CAP);
-        assert_eq!(raise(0.39, 0.0), 0.0);
+    fn first_output_prefers_the_real_macos_default() {
+        let devs = ["BlackHole 2ch", "Speakers", "BOOM"].map(String::from);
+        assert_eq!(
+            initial_playback(Some("BOOM"), &devs).as_deref(),
+            Some("BOOM")
+        );
+        // virtual or unlisted defaults fall back to the first real device
+        for d in [Some("BlackHole 2ch"), Some("AirPods"), None] {
+            assert_eq!(initial_playback(d, &devs).as_deref(), Some("Speakers"));
+        }
+        assert_eq!(initial_playback(Some("BOOM"), &[]), None);
     }
 
     #[test]
@@ -3093,15 +3157,19 @@ mod tests {
     }
 
     #[test]
-    fn start_needs_engine_and_output() {
+    fn start_needs_permission_engine_and_output() {
         assert_eq!(
-            start_disabled_reason(false, "DAC"),
+            start_disabled_reason(true, "DAC", false),
+            Some("Grant Audio Capture permission first")
+        );
+        assert_eq!(
+            start_disabled_reason(false, "DAC", true),
             Some("Waiting for the engine to start")
         );
         assert_eq!(
-            start_disabled_reason(true, ""),
+            start_disabled_reason(true, "", true),
             Some("Select an output device in Audio setup first")
         );
-        assert_eq!(start_disabled_reason(true, "DAC"), None);
+        assert_eq!(start_disabled_reason(true, "DAC", true), None);
     }
 }

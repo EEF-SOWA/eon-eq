@@ -5,41 +5,46 @@ pub const SECTIONS: &[(&str, &[&str])] = &[
     (
         "Need sound right now",
         &[
-            "Switch macOS Sound output directly to your DAC (BOOM). This bypasses the EQ immediately.",
+            "Click Stop (or Quit CamillaTap). The process tap is removed at once and macOS plays straight to your output again.",
+        ],
+    ),
+    (
+        "Audio Capture permission",
+        &[
+            "CamillaTap hears system audio through a Core Audio Process Tap (macOS 14.2+); no BlackHole or loopback driver is needed.",
+            "START stays disabled until the permission is granted. Click 'Grant Audio Capture...' and allow it in the prompt.",
+            "Denied earlier: turn on CamillaTap in System Settings > Privacy & Security > Screen & System Audio Recording > System Audio Recording Only, then click Recheck.",
         ],
     ),
     (
         "No sound / Mac is silent",
         &[
-            "Red dot on the menu bar icon: click 'Switch macOS output to BlackHole 2ch'.",
             "Check Mute in the menu bar (M key).",
-            "Keep macOS volume on BlackHole 2ch at 100% and control loudness with the DAC knob. Lower the DAC knob before raising macOS volume.",
-            "IN meter stuck at -inf while Running: allow Microphone access in System Settings > Privacy & Security > Microphone, or run this and reopen the app:",
-            "`tccutil reset Microphone dev.local.camilladsp2`",
+            "Pick your speakers or DAC as Output. CamillaTap also makes it the macOS default output.",
+            "An amber hint about a virtual output (e.g. BlackHole 2ch) means macOS plays into a device nobody hears: pick a real output.",
+            "Red error 'Couldn't exclude camilladsp from process tap': processing stopped so it can't feed back into itself. Click START again.",
         ],
     ),
     (
-        "Ableton Live has no sound or skips the EQ",
+        "Calls (FaceTime, Zoom, Discord, Teams, Slack)",
         &[
-            "Settings > Audio: Input/Output = Ableton BOOM + BlackHole, Sample Rate = 48000, Buffer Size = 128.",
-            "Output Config: disable 1/2, enable 5/6 only.",
-            "On older projects, route Main Out and Cue Out to 5/6.",
+            "With 'Exclude call apps' on (Audio setup), call audio skips the EQ and plays directly, so echo cancellation keeps working.",
+            "A call app opened after START is picked up at the next START or when you toggle the checkbox.",
         ],
     ),
     (
-        "Sample rate mismatch / 'Device sample rate changed'",
+        "Sample rate / changing the DAC",
         &[
-            "Open Audio MIDI Setup and set BOOM, BlackHole 2ch and Ableton BOOM + BlackHole all to 48.0 kHz.",
-            "Then click START.",
+            "With 'Follow macOS default output' on, Output and Sample rate track the macOS default output within 2 s.",
+            "After 'Device sample rate changed', set the rate you want in Audio MIDI Setup, then click START.",
         ],
     ),
     (
         "Clicks, dropouts, rising underruns or drifting Hz",
         &[
-            "Make sure the Ableton Buffer Size is 128 (not 512).",
-            "Under heavy DAW load, raise Audio setup > Buffer (chunksize) from 128 to 256.",
+            "Under heavy load, raise Audio setup > Buffer (chunksize) from 128 to 256 or 512.",
             "Check the engine log (previous run: camilladsp.prev.log):",
-            "`~/Library/Application Support/camilla-easy/camilladsp.log`",
+            "`~/Library/Application Support/camilla-tap/camilladsp.log`",
         ],
     ),
     (
@@ -61,15 +66,15 @@ pub const SECTIONS: &[(&str, &[&str])] = &[
         &[
             "A corrupt settings.json is backed up to settings.json.bad (then .bad.1, .bad.2, ...).",
             "Fix the permissions or the JSON in this folder, then relaunch:",
-            "`~/Library/Application Support/camilla-easy/`",
+            "`~/Library/Application Support/camilla-tap/`",
         ],
     ),
     (
         "Volume and quitting",
         &[
-            "Keep macOS BlackHole 2ch at 100% and set volume with the DAC knob. F11/F12 also scale BlackHole 2ch, including Ableton.",
+            "The engine stays at 0 dB; set loudness with the DAC knob or the macOS volume of your output.",
             "Closing the window (X, Cmd+W, Cmd+Q) only hides it to the menu bar.",
-            "To really exit use 'Quit CamillaDSP2' in the menu bar. It switches macOS output back to your DAC.",
+            "To really exit use 'Quit CamillaTap' in the menu bar. It removes the tap, so system audio plays directly again.",
         ],
     ),
 ];

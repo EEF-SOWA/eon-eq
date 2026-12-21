@@ -564,7 +564,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "camilladsp2"
+name = "camillatap"
 version = "0.1.0"
 dependencies = [
  "eframe",

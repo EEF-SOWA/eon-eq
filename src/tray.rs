@@ -18,16 +18,16 @@ pub enum IconState {
     Warning,
 }
 
-/// Warning whenever audio isn't flowing through the EQ: stopped, engine trouble, or macOS playing elsewhere.
+/// Warning whenever audio isn't flowing through the EQ: no Audio Capture permission, stopped or engine trouble.
 pub fn icon_state(
     running: bool,
     bypass: bool,
     connected: bool,
     state: &str,
     has_error: bool,
-    output_ok: bool,
+    tcc_ok: bool,
 ) -> IconState {
-    if !running || !connected || state != "Running" || has_error || !output_ok {
+    if !tcc_ok || !running || !connected || state != "Running" || has_error {
         IconState::Warning
     } else if bypass {
         IconState::Bypassed
@@ -130,7 +130,6 @@ fn set_check(item: &CheckMenuItem, checked: bool) {
 struct Items {
     status: MenuItem,
     dbfs: MenuItem,
-    switch: MenuItem,
     presets: Vec<(String, CheckMenuItem)>,
     eq: CheckMenuItem,
     mute: CheckMenuItem,
@@ -140,8 +139,8 @@ struct Items {
 pub struct Tray {
     icon: TrayIcon,
     shown: IconState,
-    /// Preset names and whether the output-switch item is present: the menu is rebuilt when they change.
-    layout: (Vec<String>, bool),
+    /// Preset names: the menu is rebuilt when they change.
+    layout: Vec<String>,
     items: Items,
 }
 
@@ -154,7 +153,7 @@ impl Tray {
         }));
         let icon = TrayIconBuilder::new()
             .with_icon(icon(shown))
-            .with_tooltip("CamillaDSP2")
+            .with_tooltip("CamillaTap")
             // left click opens the popover window; right click keeps the native menu
             .with_menu_on_left_click(false)
             .build()
@@ -163,12 +162,12 @@ impl Tray {
         if let Some(item) = icon.ns_status_item() {
             redirect_ax_press(&*item as *const _ as *mut c_void);
         }
-        let (menu, items) = build_menu(&[], false);
+        let (menu, items) = build_menu(&[]);
         icon.set_menu(Some(Box::new(menu)));
         Ok(Tray {
             icon,
             shown,
-            layout: (Vec::new(), false),
+            layout: Vec::new(),
             items,
         })
     }
@@ -179,14 +178,13 @@ impl Tray {
         s: &Settings,
         running: bool,
         foreign: bool,
-        default_output: Option<&str>,
+        tcc_ok: bool,
     ) {
-        let output_ok = crate::audio::output_matches_capture(default_output, &s.capture);
         let names: Vec<String> = s.presets.keys().cloned().collect();
-        if self.layout.0 != names || self.layout.1 != !output_ok {
-            let (menu, items) = build_menu(&names, !output_ok);
+        if self.layout != names {
+            let (menu, items) = build_menu(&names);
             self.icon.set_menu(Some(Box::new(menu)));
-            (self.items, self.layout) = (items, (names, !output_ok));
+            (self.items, self.layout) = (items, names);
         }
         let state = icon_state(
             running,
@@ -194,7 +192,7 @@ impl Tray {
             st.connected,
             &st.state,
             !st.error.is_empty(),
-            output_ok,
+            tcc_ok,
         );
         if state != self.shown {
             let _ = self.icon.set_icon(Some(icon(state)));
@@ -203,14 +201,6 @@ impl Tray {
         let i = &self.items;
         set_text(&i.status, &status_line(st, running));
         set_text(&i.dbfs, &dbfs_line(st));
-        set_text(
-            &i.switch,
-            &format!(
-                "Switch macOS output to {} (now: {})",
-                s.capture,
-                default_output.unwrap_or("unknown")
-            ),
-        );
         for (name, item) in &i.presets {
             set_check(item, *name == s.preset);
         }
@@ -227,7 +217,7 @@ impl Tray {
                 "Start Processing"
             },
         );
-        let can = running || start_disabled_reason(st.connected, &s.playback).is_none();
+        let can = running || start_disabled_reason(st.connected, &s.playback, tcc_ok).is_none();
         if i.start.is_enabled() != can {
             i.start.set_enabled(can);
         }
@@ -276,7 +266,6 @@ static CLICKS: Mutex<Clicks> = Mutex::new(Clicks {
 });
 
 /// Menu item ids; presets are "preset:<name>".
-pub const SWITCH: &str = "switch";
 pub const EQ: &str = "eq";
 pub const MUTE: &str = "mute";
 pub const START: &str = "start";
@@ -284,11 +273,10 @@ pub const OPEN: &str = "open";
 pub const HELP: &str = "help";
 pub const QUIT: &str = "quit";
 
-fn build_menu(presets: &[String], switch: bool) -> (Menu, Items) {
+fn build_menu(presets: &[String]) -> (Menu, Items) {
     let items = Items {
         status: MenuItem::new("Starting…", false, None),
         dbfs: MenuItem::new(dbfs_line(&Status::default()), false, None),
-        switch: MenuItem::with_id(SWITCH, "Switch macOS output", true, None),
         presets: presets
             .iter()
             .map(|n| {
@@ -304,9 +292,6 @@ fn build_menu(presets: &[String], switch: bool) -> (Menu, Items) {
     let sep = PredefinedMenuItem::separator;
     let _ = menu.append(&items.status);
     let _ = menu.append(&items.dbfs);
-    if switch {
-        let _ = menu.append(&items.switch);
-    }
     let _ = menu.append(&sep());
     if !items.presets.is_empty() {
         for (_, item) in &items.presets {
@@ -320,7 +305,7 @@ fn build_menu(presets: &[String], switch: bool) -> (Menu, Items) {
     let _ = menu.append(&sep());
     let _ = menu.append(&MenuItem::with_id(OPEN, "Open EQ Window", true, None));
     let _ = menu.append(&MenuItem::with_id(HELP, "Troubleshooting…", true, None));
-    let _ = menu.append(&MenuItem::with_id(QUIT, "Quit CamillaDSP2", true, None));
+    let _ = menu.append(&MenuItem::with_id(QUIT, "Quit CamillaTap", true, None));
     (menu, items)
 }
 
@@ -672,7 +657,7 @@ mod tests {
             icon_state(true, true, true, "Running", false, true),
             Bypassed
         );
-        for (running, connected, state, error, output_ok) in [
+        for (running, connected, state, error, tcc_ok) in [
             (false, true, "Running", false, true),
             (true, false, "Running", false, true),
             (true, true, "Starting", false, true),
@@ -680,7 +665,7 @@ mod tests {
             (true, true, "Running", false, false),
         ] {
             assert_eq!(
-                icon_state(running, false, connected, state, error, output_ok),
+                icon_state(running, false, connected, state, error, tcc_ok),
                 Warning
             );
         }

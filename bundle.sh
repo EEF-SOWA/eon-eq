@@ -1,9 +1,9 @@
 #!/bin/sh
-# Builds dist/CamillaDSP2.app from the release binary (no Apple account needed).
+# Builds dist/CamillaTap.app from the release binary (no Apple account needed).
 set -eu
 cd "$(dirname "$0")"
 
-APP="dist/CamillaDSP2.app"
+APP="dist/CamillaTap.app"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 
 SIGN_ID=${CODESIGN_IDENTITY:-}
@@ -22,36 +22,40 @@ if [ -z "$SIGN_ID" ]; then
 fi
 echo "Signing identity: $SIGN_ID"
 if [ "$SIGN_ID" = - ]; then
-  echo 'Warning: ad-hoc signing changes the signature hash when the binary changes and can reset macOS Microphone TCC permission. Set CODESIGN_IDENTITY or create a "Camilla Easy Local" code-signing certificate in Keychain Access.' >&2
+  echo 'Warning: ad-hoc signing changes the signature hash when the binary changes and can reset the macOS Audio Capture permission. Set CODESIGN_IDENTITY or create a "Camilla Easy Local" code-signing certificate in Keychain Access.' >&2
 fi
 
 cargo build --release
-rm -rf "$APP"
+# files are overwritten in place; nothing is deleted
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/release/camilladsp2 "$APP/Contents/MacOS/camilladsp2"
+cp target/release/camillatap "$APP/Contents/MacOS/camillatap"
 # regenerate with assets/make-icon.sh
 cp assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
-# NSMicrophoneUsageDescription: the spawned camilladsp captures BlackHole under this app's TCC identity
+# NSAudioCaptureUsageDescription: the process tap; NSMicrophoneUsageDescription: the spawned camilladsp opens the
+# tap's aggregate input device under this app's TCC identity
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>CamillaDSP2</string>
-  <key>CFBundleDisplayName</key><string>CamillaDSP2</string>
-  <key>CFBundleIdentifier</key><string>dev.local.camilladsp2</string>
-  <key>CFBundleExecutable</key><string>camilladsp2</string>
+  <key>CFBundleName</key><string>CamillaTap</string>
+  <key>CFBundleDisplayName</key><string>CamillaTap</string>
+  <key>CFBundleIdentifier</key><string>dev.local.camillatap</string>
+  <key>CFBundleExecutable</key><string>camillatap</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
-  <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>LSMinimumSystemVersion</key><string>14.2</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>LSUIElement</key><true/>
-  <key>NSMicrophoneUsageDescription</key><string>CamillaDSP records the loopback device (BlackHole) to process system audio.</string>
+  <key>NSAudioCaptureUsageDescription</key><string>CamillaTap captures system audio via Core Audio Process Tap to apply real-time EQ without a loopback driver.</string>
+  <key>NSMicrophoneUsageDescription</key><string>CamillaDSP opens the CamillaTap virtual tap device to apply real-time EQ.</string>
 </dict>
 </plist>
 PLIST
 codesign --force --sign "$SIGN_ID" "$APP"
+codesign --verify --strict "$APP"
+codesign -dr - "$APP"
 echo "built $APP"

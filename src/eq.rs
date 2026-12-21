@@ -102,11 +102,10 @@ impl Preset {
     }
 }
 
-/// Unknown keys (the old `volume` and `resampler`) are ignored, so older settings files still load.
+/// Unknown keys (the old `capture`, `volume` and `resampler`) are ignored, so older settings files still load.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    pub capture: String,
     pub playback: String,
     pub samplerate: u32,
     pub chunksize: u32,
@@ -118,6 +117,10 @@ pub struct Settings {
     pub bypass: bool,
     pub autostart: bool,
     pub start_hidden: bool,
+    /// Playback and sample rate track the macOS default output.
+    pub follow_default_output: bool,
+    /// FaceTime, Zoom and other call apps bypass the tap (and the EQ).
+    pub exclude_call_apps: bool,
     pub presets: BTreeMap<String, Preset>,
     pub preset: String,
 }
@@ -139,10 +142,9 @@ impl Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            capture: "BlackHole 2ch".into(),
             playback: String::new(),
             samplerate: 48000,
-            chunksize: 1024,
+            chunksize: 128,
             mute: false,
             auto_preamp: true,
             preamp: 0.0,
@@ -150,6 +152,8 @@ impl Default for Settings {
             bypass: false,
             autostart: false,
             start_hidden: false,
+            follow_default_output: true,
+            exclude_call_apps: true,
             presets: BTreeMap::new(),
             preset: String::new(),
         }
@@ -345,7 +349,7 @@ pub fn adjust_period(chunksize: u32) -> Option<u32> {
     (chunksize > 0 && chunksize <= 256).then_some(3)
 }
 
-/// Full CamillaDSP v4 config: stereo CoreAudio in/out, preamp + biquads on both channels.
+/// Full CamillaDSP v4 config: the process tap aggregate in, the DAC out, preamp + biquads on both channels.
 /// Tests only; the app passes the devices' probed IO buffer to `build_config_with_io`.
 #[cfg(test)]
 pub fn build_config(s: &Settings) -> Value {
@@ -375,13 +379,14 @@ pub fn build_config_with_io(s: &Settings, io_frames: u32) -> Value {
         names.push(json!(name));
     }
     let mut config = json!({
-        "title": "camilladsp2",
+        "title": "camillatap",
         "devices": {
             "samplerate": s.samplerate,
             "chunksize": s.chunksize,
-            // capture (loopback) and playback (DAC) run on different clocks
+            // the tap and the DAC run on different clocks; the resampler absorbs the drift
             "enable_rate_adjust": true,
-            "capture": {"type": "CoreAudio", "channels": 2, "device": s.capture},
+            "resampler": {"type": "AsyncPoly", "interpolation": "Cubic"},
+            "capture": {"type": "CoreAudio", "channels": 2, "device": crate::tap::TAP_AGGREGATE_NAME},
             "playback": {"type": "CoreAudio", "channels": 2, "device": s.playback},
         },
         "filters": filters,
@@ -613,10 +618,23 @@ mod tests {
     }
 
     #[test]
-    fn config_has_rate_adjust_and_no_resampler() {
+    fn config_captures_the_tap_with_rate_adjust_and_cubic_resampler() {
         let config = build_config(&Settings::default());
-        assert!(config["devices"].get("resampler").is_none());
-        assert_eq!(config["devices"]["enable_rate_adjust"], json!(true));
+        let d = &config["devices"];
+        assert_eq!(d["capture"]["device"], json!("CamillaTap Input"));
+        assert_eq!(d["enable_rate_adjust"], json!(true));
+        assert_eq!(
+            d["resampler"],
+            json!({"type": "AsyncPoly", "interpolation": "Cubic"})
+        );
+        assert_eq!(config["title"], json!("camillatap"));
+    }
+
+    #[test]
+    fn defaults_follow_the_output_and_exclude_calls() {
+        let s = Settings::default();
+        assert_eq!(s.chunksize, 128);
+        assert!(s.follow_default_output && s.exclude_call_apps);
     }
 
     #[test]
@@ -649,7 +667,7 @@ mod tests {
                 "{chunksize} at {samplerate}"
             );
         }
-        assert_eq!(Settings::default().chunksize, 1024);
+        assert_eq!(Settings::default().chunksize, 128);
     }
 
     #[test]
@@ -683,11 +701,12 @@ mod tests {
         let s: Settings =
             serde_json::from_str(r#"{"capture":"BlackHole 2ch","volume":-12.0}"#).unwrap();
         assert!(s.presets.is_empty() && !s.bypass && !s.start_hidden);
+        assert!(s.follow_default_output && s.exclude_call_apps);
     }
 
     #[test]
     fn settings_with_removed_volume_and_resampler_load_and_save() {
-        let dir = std::env::temp_dir().join(format!("camilla-easy-legacy-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("camillatap-legacy-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         let mut s = Settings {
@@ -714,8 +733,7 @@ mod tests {
 
     #[test]
     fn unreadable_settings_are_moved_aside() {
-        let dir =
-            std::env::temp_dir().join(format!("camilla-easy-settings-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("camillatap-settings-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         let broken = br#"{"presets": {"Genelec": {"bands": ["#;
@@ -750,7 +768,7 @@ mod tests {
 
     #[test]
     fn settings_that_cant_be_read_or_moved_block_saving() {
-        let dir = std::env::temp_dir().join(format!("camilla-easy-blocked-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("camillatap-blocked-{}", std::process::id()));
         let path = dir.join("settings.json");
         // a directory: read fails with something other than NotFound
         std::fs::create_dir_all(&path).unwrap();
@@ -770,7 +788,7 @@ mod tests {
 
     #[test]
     fn settings_save_round_trips_without_temp_files() {
-        let dir = std::env::temp_dir().join(format!("camilla-easy-save-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("camillatap-save-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         std::fs::write(&path, b"old").unwrap();
@@ -814,7 +832,7 @@ mod engine_check {
                 ..Band::default()
             })
             .collect();
-        let p = std::env::temp_dir().join("camilla-easy-check.yml");
+        let p = std::env::temp_dir().join("camillatap-check.yml");
         for chunksize in [1024, 256, 128, 64] {
             s.chunksize = chunksize;
             for io_frames in [chunksize, 512] {

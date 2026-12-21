@@ -1,4 +1,4 @@
-//! macOS default output device, read and switched through CoreAudio directly.
+//! macOS default output device and device IO buffers and rates, read and switched through CoreAudio directly.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::mem::{MaybeUninit, size_of};
@@ -28,7 +28,6 @@ const DEVICES: u32 = 0x6465_7623; // 'dev#'
 const NAME: u32 = 0x6c6e_616d; // 'lnam'
 const STREAM_CONFIGURATION: u32 = 0x736c_6179; // 'slay'
 const BUFFER_FRAME_SIZE: u32 = u32::from_be_bytes(*b"fsiz");
-const VOLUME: u32 = u32::from_be_bytes(*b"volm");
 const SCOPE_GLOBAL: u32 = 0x676c_6f62; // 'glob'
 const SCOPE_OUTPUT: u32 = 0x6f75_7470; // 'outp'
 const SCOPE_INPUT: u32 = u32::from_be_bytes(*b"inpt");
@@ -60,12 +59,6 @@ unsafe extern "C" {
         size: u32,
         data: *const c_void,
     ) -> i32;
-    fn AudioObjectHasProperty(id: ObjectId, address: *const PropertyAddress) -> u8;
-    fn AudioObjectIsPropertySettable(
-        id: ObjectId,
-        address: *const PropertyAddress,
-        settable: *mut u8,
-    ) -> i32;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -86,16 +79,18 @@ fn address(selector: u32, scope: u32) -> PropertyAddress {
 
 /// A fixed-size property (device id, CFStringRef).
 fn get<T>(id: ObjectId, selector: u32, scope: u32) -> Option<T> {
-    get_at(id, &address(selector, scope))
-}
-
-/// A fixed-size property at any element.
-fn get_at<T>(id: ObjectId, addr: &PropertyAddress) -> Option<T> {
     let mut value = MaybeUninit::<T>::zeroed();
     let mut size = size_of::<T>() as u32;
     // SAFETY: CoreAudio writes at most `size` bytes into `value`
     let status = unsafe {
-        AudioObjectGetPropertyData(id, addr, 0, null(), &mut size, value.as_mut_ptr().cast())
+        AudioObjectGetPropertyData(
+            id,
+            &address(selector, scope),
+            0,
+            null(),
+            &mut size,
+            value.as_mut_ptr().cast(),
+        )
     };
     // SAFETY: CoreAudio filled all of it
     (status == 0 && size as usize == size_of::<T>()).then(|| unsafe { value.assume_init() })
@@ -191,65 +186,21 @@ pub fn default_output_name() -> Option<String> {
     device_name(id)
 }
 
-fn volume_address(element: u32) -> PropertyAddress {
-    PropertyAddress {
-        selector: VOLUME,
-        scope: SCOPE_OUTPUT,
-        element,
-    }
+/// Nominal rate ('nsrt') in whole Hz, None when unreadable or not positive.
+fn rounded_rate(id: ObjectId) -> Option<u32> {
+    crate::tap::nominal_rate(id)
+        .filter(|&r| r > 0.0)
+        .map(|r| r.round() as u32)
 }
 
-/// Output elements (main, then each channel) whose volume can be set.
-fn settable_volume_elements(id: ObjectId) -> impl Iterator<Item = u32> {
-    (ELEMENT_MAIN..=channels(id, SCOPE_OUTPUT)).filter(move |&element| {
-        let addr = volume_address(element);
-        let mut settable = 0u8;
-        // SAFETY: reads `addr` and writes one Boolean into `settable`
-        unsafe {
-            AudioObjectHasProperty(id, &addr) != 0
-                && AudioObjectIsPropertySettable(id, &addr, &mut settable) == 0
-                && settable != 0
-        }
-    })
+/// Nominal sample rate of the output device named exactly `name`.
+pub fn device_sample_rate(name: &str) -> Option<u32> {
+    rounded_rate(find_device(name, SCOPE_OUTPUT).ok()??)
 }
 
-fn output_device(name: &str) -> Result<ObjectId, String> {
-    find_device(name, SCOPE_OUTPUT)?.ok_or_else(|| format!("No macOS output device named {name}"))
-}
-
-/// Output volume (0–1) of the named device, read from the first element `set_output_volume` writes. Ok(None)
-/// when it has no settable volume (e.g. a hardware knob), Err when the device is missing.
-pub fn output_volume(name: &str) -> Result<Option<f32>, String> {
-    let id = output_device(name)?;
-    Ok(settable_volume_elements(id)
-        .next()
-        .and_then(|element| get_at(id, &volume_address(element))))
-}
-
-/// Sets the output volume (0–1) on every element of the named device that has a settable one (main and/or
-/// each channel); a device without any, e.g. a DAC with a hardware knob, is left alone. Err when it's missing.
-pub fn set_output_volume(name: &str, volume: f32) -> Result<(), String> {
-    let id = output_device(name)?;
-    for element in settable_volume_elements(id) {
-        let addr = volume_address(element);
-        // SAFETY: passes a pointer to one f32 with its size
-        let status = unsafe {
-            AudioObjectSetPropertyData(
-                id,
-                &addr,
-                0,
-                null(),
-                size_of::<f32>() as u32,
-                (&volume as *const f32).cast(),
-            )
-        };
-        if status != 0 {
-            return Err(format!(
-                "Couldn't set the volume of {name} (OSStatus {status})"
-            ));
-        }
-    }
-    Ok(())
+/// Nominal sample rate of the macOS default output device.
+pub fn default_output_rate() -> Option<u32> {
+    rounded_rate(crate::tap::default_output()?)
 }
 
 /// Makes the output device named exactly `target` the macOS default output.
@@ -276,49 +227,9 @@ pub fn set_default_output_by_name(target: &str) -> Result<(), String> {
     }
 }
 
-/// True when macOS plays into the loopback we capture (or no capture device is chosen yet).
-pub fn output_matches_capture(default_out: Option<&str>, capture: &str) -> bool {
-    capture.is_empty() || default_out == Some(capture)
-}
-
-/// The device to hand macOS output back to on quit, so audio doesn't vanish into the loopback.
-pub fn restore_target_on_quit<'a>(
-    default_out: Option<&str>,
-    capture: &str,
-    playback: &'a str,
-) -> Option<&'a str> {
-    (default_out == Some(capture) && !playback.is_empty() && playback != capture)
-        .then_some(playback)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn output_matches_only_the_capture_device() {
-        assert!(output_matches_capture(
-            Some("BlackHole 2ch"),
-            "BlackHole 2ch"
-        ));
-        assert!(output_matches_capture(None, ""));
-        assert!(output_matches_capture(Some("MacBook Speakers"), ""));
-        assert!(!output_matches_capture(
-            Some("MacBook Speakers"),
-            "BlackHole 2ch"
-        ));
-        assert!(!output_matches_capture(None, "BlackHole 2ch"));
-    }
-
-    #[test]
-    fn quit_restores_playback_only_from_the_loopback() {
-        let (bh, dac) = ("BlackHole 2ch", "BOOM");
-        assert_eq!(restore_target_on_quit(Some(bh), bh, dac), Some(dac));
-        assert_eq!(restore_target_on_quit(Some(dac), bh, dac), None);
-        assert_eq!(restore_target_on_quit(None, bh, dac), None);
-        assert_eq!(restore_target_on_quit(Some(bh), bh, ""), None);
-        assert_eq!(restore_target_on_quit(Some(bh), bh, bh), None);
-    }
 
     #[test]
     fn pair_io_buffer_size_falls_back_without_devices() {
@@ -344,10 +255,10 @@ mod tests {
     /// Read-only; needs real CoreAudio hardware: `cargo test -- --ignored`.
     #[test]
     #[ignore]
-    fn coreaudio_reads_output_volume() {
+    fn coreaudio_reads_default_output_rate() {
+        let rate = default_output_rate().expect("rate of the default output");
+        assert!((8000..=768_000).contains(&rate), "{rate}");
         let name = default_output_name().expect("default output device");
-        if let Some(v) = output_volume(&name).expect("default output device listed") {
-            assert!((0.0..=1.0).contains(&v), "{name}: {v}");
-        }
+        assert_eq!(device_sample_rate(&name), Some(rate));
     }
 }
