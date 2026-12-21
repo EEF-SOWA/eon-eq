@@ -442,6 +442,46 @@ fn wait_for_process_object(pid: i32) -> Option<ObjectId> {
     }
 }
 
+const CAPTURE_WAIT_TIMEOUT: Duration = Duration::from_millis(1000);
+const CAPTURE_WAIT_POLL: Duration = Duration::from_millis(20);
+
+/// Polls `probe` until it's ready; `Ok(false)` on timeout or an engine error, `Err` on quit or a dead websocket.
+fn wait_until_ready<F>(
+    timeout: Duration,
+    poll: Duration,
+    stop: &AtomicBool,
+    mut probe: F,
+) -> Result<bool, String>
+where
+    F: FnMut() -> Result<bool, String>,
+{
+    let t = Instant::now();
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return Err("quitting".into());
+        }
+        match probe() {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(e) if e.starts_with("ws ") => return Err(e),
+            Err(_) => return Ok(false),
+        }
+        let remaining = timeout.saturating_sub(t.elapsed());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        thread::sleep(poll.min(remaining));
+    }
+}
+
+/// coreaudiod shows a new aggregate to camilladsp's process a little after creating it.
+fn wait_for_capture_device(w: &mut Ws, name: &str, stop: &AtomicBool) -> Result<bool, String> {
+    wait_until_ready(CAPTURE_WAIT_TIMEOUT, CAPTURE_WAIT_POLL, stop, || {
+        let v = call(w, json!({"GetAvailableCaptureDevices": "CoreAudio"}))?;
+        Ok(device_names(v).iter().any(|n| n == name))
+    })
+}
+
 /// Sends `config` to our engine through the process tap: refuses without Audio Capture permission, creates the
 /// tap on first use and keeps camilladsp muted until it's excluded from the tap, so it can never hear itself.
 #[allow(clippy::too_many_arguments)]
@@ -496,6 +536,11 @@ fn apply_tapped(
         }
         *slot = Some(dev);
         status.lock().unwrap().tap_active = true;
+    }
+    // the slot lock is released here: Engine::drop needs it while we wait
+    if created && let Err(e) = wait_for_capture_device(w, tap::TAP_AGGREGATE_NAME, stop) {
+        drop_tap(tap_slot, status);
+        return Err(e);
     }
     let excluding = excluded_cdsp.is_none();
     if excluding {
@@ -1041,6 +1086,73 @@ mod tests {
             optional_number::<u64>(Err("engine: starting".into())),
             Ok(None)
         );
+    }
+
+    /// Runs `wait_until_ready` with short durations; returns its result and how often it probed.
+    fn wait_counting(
+        stop: &AtomicBool,
+        mut probe: impl FnMut() -> Result<bool, String>,
+    ) -> (Result<bool, String>, u32) {
+        let mut calls = 0;
+        let r = wait_until_ready(
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            stop,
+            || {
+                calls += 1;
+                probe()
+            },
+        );
+        (r, calls)
+    }
+
+    #[test]
+    fn wait_until_ready_returns_once_ready() {
+        let stop = AtomicBool::new(false);
+        assert_eq!(wait_counting(&stop, || Ok(true)), (Ok(true), 1));
+        // no poll delay, so a slow machine can't time out before the third probe
+        let mut calls = 0;
+        let r = wait_until_ready(Duration::from_secs(5), Duration::ZERO, &stop, || {
+            calls += 1;
+            Ok(calls == 3)
+        });
+        assert_eq!((r, calls), (Ok(true), 3));
+    }
+
+    #[test]
+    fn wait_until_ready_times_out() {
+        let t = Instant::now();
+        let (r, _) = wait_counting(&AtomicBool::new(false), || Ok(false));
+        assert_eq!(r, Ok(false));
+        assert!(t.elapsed() >= Duration::from_millis(20));
+    }
+
+    #[test]
+    fn wait_until_ready_stops_at_the_first_error() {
+        let stop = AtomicBool::new(false);
+        assert_eq!(
+            wait_counting(&stop, || Err("ws closed".into())),
+            (Err("ws closed".into()), 1)
+        );
+        assert_eq!(
+            wait_counting(&stop, || Err("engine: unsupported".into())),
+            (Ok(false), 1)
+        );
+    }
+
+    #[test]
+    fn wait_until_ready_quits_when_stopped() {
+        let stop = AtomicBool::new(true);
+        assert_eq!(
+            wait_counting(&stop, || Ok(true)),
+            (Err("quitting".into()), 0)
+        );
+        stop.store(false, Ordering::SeqCst);
+        let r = wait_counting(&stop, || {
+            stop.store(true, Ordering::SeqCst);
+            Ok(false)
+        });
+        assert_eq!(r, (Err("quitting".into()), 1));
     }
 
     #[test]
