@@ -56,6 +56,19 @@ impl Default for Band {
     }
 }
 
+impl Band {
+    /// The band as the engine runs it, held to the editor's ranges: camilladsp rejects the whole config for a
+    /// Q <= 0 or a frequency at or past Nyquist (an old 48 kHz band after a switch to a 44.1 kHz output, a REW import).
+    pub fn sane(&self, fs: f64) -> Band {
+        Band {
+            freq: self.freq.clamp(10.0, (fs / 2.0 - 100.0).max(10.0)),
+            gain: self.gain.clamp(-24.0, 12.0),
+            q: self.q.clamp(0.1, 20.0),
+            ..self.clone()
+        }
+    }
+}
+
 pub const N_BANDS: usize = 8;
 
 /// The fixed 8-band layout: low cut, low shelf, five bells, high shelf. All off until touched.
@@ -220,6 +233,7 @@ pub fn save_settings(path: &Path, s: &Settings) -> Result<(), String> {
 
 /// RBJ cookbook coefficients normalized to a0 = 1: [b0, b1, b2, a1, a2].
 fn coeffs(b: &Band, fs: f64) -> [f64; 5] {
+    let b = &b.sane(fs);
     let w0 = 2.0 * PI * b.freq / fs;
     let (sn, cs) = w0.sin_cos();
     let alpha = sn / (2.0 * b.q);
@@ -327,7 +341,7 @@ pub fn effective_preamp(s: &Settings) -> f64 {
     if s.auto_preamp {
         auto_preamp(&s.bands, s.samplerate as f64)
     } else {
-        s.preamp
+        s.preamp.clamp(-30.0, 0.0)
     }
 }
 
@@ -369,6 +383,7 @@ pub fn build_config_with_io(s: &Settings, io_frames: u32) -> Value {
         .iter()
         .enumerate()
         .filter(|(_, b)| b.on && !s.bypass)
+        .map(|(i, b)| (i, b.sane(s.samplerate as f64)))
     {
         let name = format!("band{}", i + 1);
         let mut p = json!({"type": format!("{:?}", b.kind), "freq": b.freq, "q": b.q});
@@ -435,6 +450,7 @@ pub fn parse_rew(text: &str) -> (Vec<Band>, Option<f64>) {
                 .position(|w| *w == key)
                 .and_then(|i| t.get(i + 1))
                 .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
         };
         let Some(freq) = val("Fc") else { continue };
         // "BW Oct N" → Q = sqrt(2^N) / (2^N - 1)
@@ -531,6 +547,48 @@ mod tests {
         );
         assert_eq!(b[2].kind, Kind::Highpass);
         assert_eq!(b[2].q, 0.5);
+    }
+
+    #[test]
+    fn engine_config_never_carries_values_camilladsp_rejects() {
+        let mut s = Settings {
+            samplerate: 44100,
+            auto_preamp: false,
+            preamp: 6.0,
+            ..Settings::default()
+        };
+        s.bands[2] = Band {
+            on: true,
+            freq: 23000.0,
+            gain: 40.0,
+            q: 0.0,
+            ..Band::default()
+        };
+        s.bands[3] = Band {
+            on: true,
+            freq: 0.0,
+            q: f64::INFINITY,
+            ..Band::default()
+        };
+        let c = build_config(&s);
+        assert_eq!(c["filters"]["preamp"]["parameters"]["gain"], 0.0);
+        let b3 = &c["filters"]["band3"]["parameters"];
+        assert_eq!(
+            (b3["freq"].as_f64(), b3["gain"].as_f64(), b3["q"].as_f64()),
+            (Some(21950.0), Some(12.0), Some(0.1))
+        );
+        let b4 = &c["filters"]["band4"]["parameters"];
+        assert_eq!(
+            (b4["freq"].as_f64(), b4["q"].as_f64()),
+            (Some(10.0), Some(20.0))
+        );
+        // the drawn curve and the auto preamp see the same clamped bands
+        assert!(
+            response(&s.bands, 44100.0, 50)
+                .iter()
+                .all(|p| p[1].is_finite())
+        );
+        assert!(auto_preamp(&s.bands, 44100.0).is_finite());
     }
 
     #[test]
