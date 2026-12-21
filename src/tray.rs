@@ -1,0 +1,877 @@
+//! Menu bar icon and dropdown, plus the main-run-loop timer that keeps them live while the window is hidden.
+
+use crate::engine::Status;
+use crate::eq::Settings;
+use crate::{ACCENT, ERR, INK_DIM, db_text, start_disabled_reason};
+use std::ffi::{c_char, c_void};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tray_icon::{
+    Icon, MouseButton, MouseButtonState, Rect, TrayIcon, TrayIconBuilder, TrayIconEvent,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IconState {
+    EqOn,
+    Bypassed,
+    Warning,
+}
+
+/// Warning whenever audio isn't flowing through the EQ: stopped, engine trouble, or macOS playing elsewhere.
+pub fn icon_state(
+    running: bool,
+    bypass: bool,
+    connected: bool,
+    state: &str,
+    has_error: bool,
+    output_ok: bool,
+) -> IconState {
+    if !running || !connected || state != "Running" || has_error || !output_ok {
+        IconState::Warning
+    } else if bypass {
+        IconState::Bypassed
+    } else {
+        IconState::EqOn
+    }
+}
+
+pub fn status_line(st: &Status, running: bool) -> String {
+    if !st.error.is_empty() {
+        return format!("Error: {}", st.error);
+    }
+    if !st.connected {
+        return "Starting…".into();
+    }
+    if st.state == "Running" {
+        let mut line = "Running".to_string();
+        if let Some(rate) = st.capture_rate {
+            line += &format!(" · {rate} Hz");
+        }
+        if let Some(buf) = st.buffer_level {
+            line += &format!(" · buf {buf}");
+        }
+        if st.underruns > 0 {
+            line += &format!(" · {} underruns", st.underruns);
+        }
+        return line;
+    }
+    if crate::engine::is_error_stop(&st.stop_reason) {
+        return format!("Error: {}", st.stop_reason);
+    }
+    match (running, st.state.as_str()) {
+        (false, _) => "Stopped".into(),
+        (true, "Starting") => "Starting…".into(),
+        (true, state) => state.into(),
+    }
+}
+
+pub fn dbfs_line(st: &Status) -> String {
+    let max = |v: &[f32]| v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    format!(
+        "IN {} / OUT {} dBFS",
+        db_text(max(&st.capture_peak)),
+        db_text(max(&st.playback_peak))
+    )
+}
+
+/// 20x20 RGBA: three EQ bars, plus a red badge dot for warnings. Larger icons widen the status item behind the notch.
+fn icon_rgba(state: IconState) -> Vec<u8> {
+    const N: usize = 20;
+    let bar = if state == IconState::EqOn {
+        ACCENT
+    } else {
+        INK_DIM
+    };
+    // (x range, top row); all bars end at row 18
+    let bars = [(2..6, 8), (8..12, 3), (14..18, 11)];
+    let mut px = vec![0u8; N * N * 4];
+    for y in 0..N {
+        for x in 0..N {
+            let mut c = bars
+                .iter()
+                .any(|(xs, top)| xs.contains(&x) && (*top..18).contains(&y))
+                .then_some(bar);
+            if state == IconState::Warning {
+                let d = (x as f32 + 0.5 - 15.5).hypot(y as f32 + 0.5 - 4.5);
+                if d < 5.0 {
+                    // a clear ring keeps the dot crisp against the bars
+                    c = None;
+                }
+                if d < 3.8 {
+                    c = Some(ERR.gamma_multiply((3.8 - d).clamp(0.0, 1.0)));
+                }
+            }
+            if let Some(c) = c {
+                px[(y * N + x) * 4..][..4].copy_from_slice(&c.to_srgba_unmultiplied());
+            }
+        }
+    }
+    px
+}
+
+fn icon(state: IconState) -> Icon {
+    Icon::from_rgba(icon_rgba(state), 20, 20).expect("20x20 RGBA")
+}
+
+/// Sets text/checked/enabled only when they differ, so an idle menu costs no AppKit calls.
+fn set_text(item: &MenuItem, text: &str) {
+    if item.text() != text {
+        item.set_text(text);
+    }
+}
+
+fn set_check(item: &CheckMenuItem, checked: bool) {
+    if item.is_checked() != checked {
+        item.set_checked(checked);
+    }
+}
+
+struct Items {
+    status: MenuItem,
+    dbfs: MenuItem,
+    switch: MenuItem,
+    presets: Vec<(String, CheckMenuItem)>,
+    eq: CheckMenuItem,
+    mute: CheckMenuItem,
+    start: MenuItem,
+}
+
+pub struct Tray {
+    icon: TrayIcon,
+    shown: IconState,
+    /// Preset names and whether the output-switch item is present: the menu is rebuilt when they change.
+    layout: (Vec<String>, bool),
+    items: Items,
+}
+
+impl Tray {
+    pub fn new() -> Result<Tray, String> {
+        let shown = IconState::Warning;
+        // the handler runs while AppKit still dispatches the press, so Control is read from that very event
+        TrayIconEvent::set_event_handler(Some(|ev| {
+            CLICKS.lock().unwrap().record(ev, control_held)
+        }));
+        let icon = TrayIconBuilder::new()
+            .with_icon(icon(shown))
+            .with_tooltip("CamillaDSP2")
+            // left click opens the popover window; right click keeps the native menu
+            .with_menu_on_left_click(false)
+            .build()
+            .map_err(|e| e.to_string())?;
+        // VoiceOver presses the status button itself, whose tray-icon action only opens the menu on left click
+        if let Some(item) = icon.ns_status_item() {
+            redirect_ax_press(&*item as *const _ as *mut c_void);
+        }
+        let (menu, items) = build_menu(&[], false);
+        icon.set_menu(Some(Box::new(menu)));
+        Ok(Tray {
+            icon,
+            shown,
+            layout: (Vec::new(), false),
+            items,
+        })
+    }
+
+    pub fn update(
+        &mut self,
+        st: &Status,
+        s: &Settings,
+        running: bool,
+        foreign: bool,
+        default_output: Option<&str>,
+    ) {
+        let output_ok = crate::audio::output_matches_capture(default_output, &s.capture);
+        let names: Vec<String> = s.presets.keys().cloned().collect();
+        if self.layout.0 != names || self.layout.1 != !output_ok {
+            let (menu, items) = build_menu(&names, !output_ok);
+            self.icon.set_menu(Some(Box::new(menu)));
+            (self.items, self.layout) = (items, (names, !output_ok));
+        }
+        let state = icon_state(
+            running,
+            s.bypass,
+            st.connected,
+            &st.state,
+            !st.error.is_empty(),
+            output_ok,
+        );
+        if state != self.shown {
+            let _ = self.icon.set_icon(Some(icon(state)));
+            self.shown = state;
+        }
+        let i = &self.items;
+        set_text(&i.status, &status_line(st, running));
+        set_text(&i.dbfs, &dbfs_line(st));
+        set_text(
+            &i.switch,
+            &format!(
+                "Switch macOS output to {} (now: {})",
+                s.capture,
+                default_output.unwrap_or("unknown")
+            ),
+        );
+        for (name, item) in &i.presets {
+            set_check(item, *name == s.preset);
+        }
+        set_check(&i.eq, !s.bypass);
+        set_check(&i.mute, s.mute);
+        if i.mute.is_enabled() == foreign {
+            i.mute.set_enabled(!foreign);
+        }
+        set_text(
+            &i.start,
+            if running {
+                "Stop Processing"
+            } else {
+                "Start Processing"
+            },
+        );
+        let can = running || start_disabled_reason(st.connected, &s.playback).is_none();
+        if i.start.is_enabled() != can {
+            i.start.set_enabled(can);
+        }
+    }
+
+    /// Drains icon events; the icon rect of the last left-button release or accessibility press, if any.
+    pub fn take_left_click(&self) -> Option<Rect> {
+        let last = CLICKS.lock().unwrap().last.take();
+        if AX_PRESSED.swap(false, Ordering::Relaxed) {
+            return last.or_else(|| self.icon.rect());
+        }
+        last
+    }
+}
+
+/// Left-button state kept by tray-icon's event handler, which replaces its event channel.
+struct Clicks {
+    /// Control was held at the last left press: tray-icon showed the menu for it, so its release isn't a click.
+    ctrl_down: bool,
+    /// Icon rect of the last plain left-button release.
+    last: Option<Rect>,
+}
+
+impl Clicks {
+    /// `ctrl` reads the modifiers of the event being dispatched; it's only asked on a left press.
+    fn record(&mut self, ev: TrayIconEvent, ctrl: impl FnOnce() -> bool) {
+        if let TrayIconEvent::Click {
+            rect,
+            button: MouseButton::Left,
+            button_state,
+            ..
+        } = ev
+        {
+            match button_state {
+                MouseButtonState::Down => self.ctrl_down = ctrl(),
+                MouseButtonState::Up if !self.ctrl_down => self.last = Some(rect),
+                MouseButtonState::Up => {}
+            }
+        }
+    }
+}
+
+static CLICKS: Mutex<Clicks> = Mutex::new(Clicks {
+    ctrl_down: false,
+    last: None,
+});
+
+/// Menu item ids; presets are "preset:<name>".
+pub const SWITCH: &str = "switch";
+pub const EQ: &str = "eq";
+pub const MUTE: &str = "mute";
+pub const START: &str = "start";
+pub const OPEN: &str = "open";
+pub const HELP: &str = "help";
+pub const QUIT: &str = "quit";
+
+fn build_menu(presets: &[String], switch: bool) -> (Menu, Items) {
+    let items = Items {
+        status: MenuItem::new("Starting…", false, None),
+        dbfs: MenuItem::new(dbfs_line(&Status::default()), false, None),
+        switch: MenuItem::with_id(SWITCH, "Switch macOS output", true, None),
+        presets: presets
+            .iter()
+            .map(|n| {
+                let item = CheckMenuItem::with_id(format!("preset:{n}"), n, true, false, None);
+                (n.clone(), item)
+            })
+            .collect(),
+        eq: CheckMenuItem::with_id(EQ, "EQ Active", true, false, None),
+        mute: CheckMenuItem::with_id(MUTE, "Mute", true, false, None),
+        start: MenuItem::with_id(START, "Start Processing", true, None),
+    };
+    let menu = Menu::new();
+    let sep = PredefinedMenuItem::separator;
+    let _ = menu.append(&items.status);
+    let _ = menu.append(&items.dbfs);
+    if switch {
+        let _ = menu.append(&items.switch);
+    }
+    let _ = menu.append(&sep());
+    if !items.presets.is_empty() {
+        for (_, item) in &items.presets {
+            let _ = menu.append(item);
+        }
+        let _ = menu.append(&sep());
+    }
+    let _ = menu.append(&items.eq);
+    let _ = menu.append(&items.mute);
+    let _ = menu.append(&items.start);
+    let _ = menu.append(&sep());
+    let _ = menu.append(&MenuItem::with_id(OPEN, "Open EQ Window", true, None));
+    let _ = menu.append(&MenuItem::with_id(HELP, "Troubleshooting…", true, None));
+    let _ = menu.append(&MenuItem::with_id(QUIT, "Quit CamillaDSP2", true, None));
+    (menu, items)
+}
+
+/// Popover top-left relative to its screen: centered under the icon, kept 8 pt inside the screen edges,
+/// and at least below the menu bar (an auto-hiding menu bar can report the icon above the screen).
+pub fn popover_origin(
+    icon_x: f32,
+    icon_y: f32,
+    icon_w: f32,
+    icon_h: f32,
+    pop_w: f32,
+    screen_w: f32,
+) -> (f32, f32) {
+    let x = (icon_x + icon_w / 2.0 - pop_w / 2.0).clamp(8.0, (screen_w - pop_w - 8.0).max(8.0));
+    (x, (icon_y + icon_h + 4.0).max(34.0))
+}
+
+/// A display in global logical points (top-left origin of the main display, as tray-icon and winit use) and
+/// its backing scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Screen {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub scale: f32,
+}
+
+/// Global top-left in points for a `pop_w` wide popover under icon `r` on screen `sc`.
+pub fn popover_at(r: &Rect, sc: Screen, pop_w: f32) -> (f32, f32) {
+    // tray-icon 0.28 on macOS reports the icon frame in physical pixels: points times the backing scale
+    let pt = |v: f64| v as f32 / sc.scale;
+    let (x, y) = popover_origin(
+        pt(r.position.x) - sc.x,
+        pt(r.position.y) - sc.y,
+        pt(r.size.width.into()),
+        pt(r.size.height.into()),
+        pop_w,
+        sc.w,
+    );
+    (x + sc.x, y + sc.y)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+struct CGRect {
+    origin: CGPoint,
+    w: f64,
+    h: f64,
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGMainDisplayID() -> u32;
+    fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
+    fn CGGetDisplaysWithPoint(point: CGPoint, max: u32, displays: *mut u32, count: *mut u32)
+    -> i32;
+    fn CGDisplayBounds(display: u32) -> CGRect;
+    fn CGDisplayCopyDisplayMode(display: u32) -> *mut c_void;
+    fn CGDisplayModeGetPixelWidth(mode: *mut c_void) -> usize;
+    fn CGDisplayModeRelease(mode: *mut c_void);
+    fn CGEventCreate(source: *const c_void) -> *mut c_void;
+    fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
+}
+
+/// The screen whose pixels `r` is in: its center must lie on the screen, and of several candidates
+/// (a 1x and a 2x screen can both contain the same pixel coordinates) the one where the icon is menu bar
+/// sized in points wins.
+fn screen_for(r: &Rect, screens: &[Screen]) -> Option<Screen> {
+    let hits: Vec<Screen> = screens
+        .iter()
+        .copied()
+        .filter(|s| {
+            let cx = (r.position.x + f64::from(r.size.width) / 2.0) as f32 / s.scale - s.x;
+            let cy = (r.position.y + f64::from(r.size.height) / 2.0) as f32 / s.scale - s.y;
+            // an auto-hiding menu bar can still be sliding in above the screen
+            (0.0..s.w).contains(&cx) && (-50.0..s.h).contains(&cy)
+        })
+        .collect();
+    let bar_sized = |s: &Screen| (20.0..40.0).contains(&(r.size.height as f32 / s.scale));
+    hits.iter()
+        .copied()
+        .find(bar_sized)
+        .or(hits.first().copied())
+}
+
+/// The screen with the clicked icon `r`; else the one under the pointer, else the main one.
+pub fn screen_of(r: &Rect) -> Screen {
+    let mut ids = [0u32; 16];
+    let mut n = 0;
+    // SAFETY: CG writes at most ids.len() display ids and the count
+    let ok = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut n) } == 0;
+    let screens: Vec<Screen> = if ok {
+        ids[..n as usize]
+            .iter()
+            .filter_map(|&id| screen_info(id))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    screen_for(r, &screens).unwrap_or_else(cursor_screen)
+}
+
+fn cursor_screen() -> Screen {
+    // SAFETY: plain CoreGraphics queries; the created event is released once
+    let id = unsafe {
+        let mut id = CGMainDisplayID();
+        let ev = CGEventCreate(std::ptr::null());
+        if !ev.is_null() {
+            let at = CGEventGetLocation(ev);
+            CFRelease(ev);
+            let (mut hit, mut n) = (0, 0);
+            if CGGetDisplaysWithPoint(at, 1, &mut hit, &mut n) == 0 && n > 0 {
+                id = hit;
+            }
+        }
+        id
+    };
+    // MacBook Air/Pro 14" default
+    screen_info(id).unwrap_or(Screen {
+        x: 0.0,
+        y: 0.0,
+        w: 1512.0,
+        h: 982.0,
+        scale: 2.0,
+    })
+}
+
+/// A display's bounds in points and its backing scale (mode pixel width over point width).
+fn screen_info(id: u32) -> Option<Screen> {
+    // SAFETY: plain CoreGraphics queries; the copied mode is released once
+    unsafe {
+        let b = CGDisplayBounds(id);
+        if b.w <= 0.0 {
+            return None;
+        }
+        let mode = CGDisplayCopyDisplayMode(id);
+        let px = if mode.is_null() {
+            b.w
+        } else {
+            let px = CGDisplayModeGetPixelWidth(mode) as f64;
+            CGDisplayModeRelease(mode);
+            px
+        };
+        Some(Screen {
+            x: b.origin.x as f32,
+            y: b.origin.y as f32,
+            w: b.w as f32,
+            h: b.h as f32,
+            scale: (px / b.w).max(1.0) as f32,
+        })
+    }
+}
+
+#[link(name = "objc")]
+unsafe extern "C" {
+    fn objc_getClass(name: *const c_char) -> *mut c_void;
+    fn sel_registerName(name: *const c_char) -> *mut c_void;
+    fn objc_msgSend();
+    fn objc_allocateClassPair(
+        superclass: *mut c_void,
+        name: *const c_char,
+        extra: usize,
+    ) -> *mut c_void;
+    fn objc_registerClassPair(cls: *mut c_void);
+    fn class_addMethod(
+        cls: *mut c_void,
+        sel: *mut c_void,
+        imp: extern "C" fn(*mut c_void, *mut c_void, *mut c_void),
+        types: *const c_char,
+    ) -> bool;
+}
+
+type Send0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+
+/// Set by the status button's accessibility press, taken by `Tray::take_left_click`.
+static AX_PRESSED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn ax_press(_this: *mut c_void, _cmd: *mut c_void, _sender: *mut c_void) {
+    AX_PRESSED.store(true, Ordering::Relaxed);
+}
+
+/// A new object whose `press:` action records an accessibility press. Never released: NSButton holds its
+/// target weakly and the status item lives as long as the app.
+fn ax_press_target() -> *mut c_void {
+    // SAFETY: objc_msgSend is called through the exact signatures of alloc and init; `press:` matches "v@:@"
+    unsafe {
+        let send0: Send0 = std::mem::transmute::<unsafe extern "C" fn(), Send0>(objc_msgSend);
+        let name = c"CamillaEasyTrayPress";
+        let cls = objc_allocateClassPair(objc_getClass(c"NSObject".as_ptr()), name.as_ptr(), 0);
+        // null when an earlier call already registered the class
+        if !cls.is_null() {
+            class_addMethod(
+                cls,
+                sel_registerName(c"press:".as_ptr()),
+                ax_press,
+                c"v@:@".as_ptr(),
+            );
+            objc_registerClassPair(cls);
+        }
+        let obj = send0(
+            objc_getClass(name.as_ptr()),
+            sel_registerName(c"alloc".as_ptr()),
+        );
+        send0(obj, sel_registerName(c"init".as_ptr()))
+    }
+}
+
+/// Points the NSStatusItem `item`'s button action at `ax_press`; mouse clicks land on tray-icon's subview instead.
+fn redirect_ax_press(item: *mut c_void) {
+    type SendPtr = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
+    // SAFETY: objc_msgSend is called through the exact signatures of button, setTarget: and setAction:
+    unsafe {
+        let send0: Send0 = std::mem::transmute::<unsafe extern "C" fn(), Send0>(objc_msgSend);
+        let send_ptr: SendPtr =
+            std::mem::transmute::<unsafe extern "C" fn(), SendPtr>(objc_msgSend);
+        let button = send0(item, sel_registerName(c"button".as_ptr()));
+        if button.is_null() {
+            return;
+        }
+        send_ptr(
+            button,
+            sel_registerName(c"setTarget:".as_ptr()),
+            ax_press_target(),
+        );
+        send_ptr(
+            button,
+            sel_registerName(c"setAction:".as_ptr()),
+            sel_registerName(c"press:".as_ptr()),
+        );
+    }
+}
+
+/// Brings the app to the front; an LSUIElement app isn't activated by showing its window.
+pub fn activate_app() {
+    type SendBool = unsafe extern "C" fn(*mut c_void, *mut c_void, bool);
+    // SAFETY: objc_msgSend must be called through the exact signature of the method it dispatches to
+    unsafe {
+        let send0: Send0 = std::mem::transmute::<unsafe extern "C" fn(), Send0>(objc_msgSend);
+        let send_bool: SendBool =
+            std::mem::transmute::<unsafe extern "C" fn(), SendBool>(objc_msgSend);
+        let app = send0(
+            objc_getClass(c"NSApplication".as_ptr()),
+            sel_registerName(c"sharedApplication".as_ptr()),
+        );
+        send_bool(
+            app,
+            sel_registerName(c"activateIgnoringOtherApps:".as_ptr()),
+            true,
+        );
+    }
+}
+
+/// Whether the event AppKit is dispatching right now has Control held.
+fn control_held() -> bool {
+    type SendU64 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u64;
+    // NSEventModifierFlagControl
+    const CONTROL: u64 = 1 << 18;
+    // SAFETY: objc_msgSend is called through the exact signatures of sharedApplication, currentEvent and
+    // modifierFlags (NSUInteger)
+    unsafe {
+        let send0: Send0 = std::mem::transmute::<unsafe extern "C" fn(), Send0>(objc_msgSend);
+        let send_u64: SendU64 =
+            std::mem::transmute::<unsafe extern "C" fn(), SendU64>(objc_msgSend);
+        let app = send0(
+            objc_getClass(c"NSApplication".as_ptr()),
+            sel_registerName(c"sharedApplication".as_ptr()),
+        );
+        let ev = send0(app, sel_registerName(c"currentEvent".as_ptr()));
+        !ev.is_null() && send_u64(ev, sel_registerName(c"modifierFlags".as_ptr())) & CONTROL != 0
+    }
+}
+
+#[repr(C)]
+struct TimerContext {
+    version: isize,
+    info: *mut c_void,
+    retain: *const c_void,
+    release: *const c_void,
+    copy_description: *const c_void,
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    static kCFRunLoopCommonModes: *const c_void;
+    fn CFRelease(cf: *const c_void);
+    fn CFRunLoopGetMain() -> *mut c_void;
+    fn CFAbsoluteTimeGetCurrent() -> f64;
+    fn CFRunLoopTimerCreate(
+        allocator: *const c_void,
+        fire_date: f64,
+        interval: f64,
+        flags: usize,
+        order: isize,
+        callout: extern "C" fn(*mut c_void, *mut c_void),
+        context: *mut TimerContext,
+    ) -> *mut c_void;
+    fn CFRunLoopAddTimer(run_loop: *mut c_void, timer: *mut c_void, mode: *const c_void);
+}
+
+type Tick = Box<dyn FnMut()>;
+
+extern "C" fn fire(_timer: *mut c_void, info: *mut c_void) {
+    // SAFETY: `info` is the leaked Tick from `every`, only touched on the main thread
+    unsafe { (*info.cast::<Tick>())() }
+}
+
+/// Runs `f` every `secs` on the main run loop, also while the window is hidden or a menu is open.
+/// Must be called on the main thread; the timer lives as long as the app.
+pub fn every(secs: f64, f: impl FnMut() + 'static) {
+    let info = Box::into_raw(Box::new(Box::new(f) as Tick));
+    let mut ctx = TimerContext {
+        version: 0,
+        info: info.cast(),
+        retain: std::ptr::null(),
+        release: std::ptr::null(),
+        copy_description: std::ptr::null(),
+    };
+    // SAFETY: CF copies the context; the run loop retains the timer, so our +1 is the app-lifetime reference
+    unsafe {
+        let timer = CFRunLoopTimerCreate(
+            std::ptr::null(),
+            CFAbsoluteTimeGetCurrent() + secs,
+            secs,
+            0,
+            0,
+            fire,
+            &mut ctx,
+        );
+        CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_warns_unless_eq_really_runs() {
+        use IconState::*;
+        assert_eq!(icon_state(true, false, true, "Running", false, true), EqOn);
+        assert_eq!(
+            icon_state(true, true, true, "Running", false, true),
+            Bypassed
+        );
+        for (running, connected, state, error, output_ok) in [
+            (false, true, "Running", false, true),
+            (true, false, "Running", false, true),
+            (true, true, "Starting", false, true),
+            (true, true, "Running", true, true),
+            (true, true, "Running", false, false),
+        ] {
+            assert_eq!(
+                icon_state(running, false, connected, state, error, output_ok),
+                Warning
+            );
+        }
+    }
+
+    #[test]
+    fn control_click_release_is_not_a_left_click() {
+        use tray_icon::TrayIconId;
+        use tray_icon::dpi::{PhysicalPosition, PhysicalSize};
+        let rect = Rect {
+            size: PhysicalSize::new(44, 48),
+            position: PhysicalPosition::new(2400.0, 0.0),
+        };
+        let click = |button, button_state| TrayIconEvent::Click {
+            id: TrayIconId::new("t"),
+            position: PhysicalPosition::new(0.0, 0.0),
+            rect,
+            button,
+            button_state,
+        };
+        let mut c = Clicks {
+            ctrl_down: false,
+            last: None,
+        };
+        c.record(click(MouseButton::Left, MouseButtonState::Down), || true);
+        c.record(
+            click(MouseButton::Left, MouseButtonState::Up),
+            || unreachable!(),
+        );
+        assert_eq!(c.last, None);
+        c.record(click(MouseButton::Left, MouseButtonState::Down), || false);
+        c.record(
+            click(MouseButton::Left, MouseButtonState::Up),
+            || unreachable!(),
+        );
+        assert_eq!(c.last, Some(rect));
+        // right clicks never count, nor change the pending press
+        c.last = None;
+        c.record(
+            click(MouseButton::Right, MouseButtonState::Down),
+            || unreachable!(),
+        );
+        c.record(
+            click(MouseButton::Right, MouseButtonState::Up),
+            || unreachable!(),
+        );
+        assert_eq!(c.last, None);
+    }
+
+    #[test]
+    fn ax_press_target_records_a_press() {
+        type SendPtr = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
+        let target = ax_press_target();
+        assert!(!target.is_null());
+        // SAFETY: `press:` takes one object argument
+        unsafe {
+            let send: SendPtr =
+                std::mem::transmute::<unsafe extern "C" fn(), SendPtr>(objc_msgSend);
+            send(
+                target,
+                sel_registerName(c"press:".as_ptr()),
+                std::ptr::null_mut(),
+            );
+        }
+        assert!(AX_PRESSED.swap(false, Ordering::Relaxed));
+    }
+
+    #[test]
+    fn status_line_summarizes_the_engine() {
+        let mut st = Status {
+            connected: true,
+            state: "Running".into(),
+            capture_rate: Some(48000),
+            buffer_level: Some(110),
+            ..Status::default()
+        };
+        assert_eq!(status_line(&st, true), "Running · 48000 Hz · buf 110");
+        st.underruns = 3;
+        assert_eq!(
+            status_line(&st, true),
+            "Running · 48000 Hz · buf 110 · 3 underruns"
+        );
+        st.state = "Inactive".into();
+        assert_eq!(status_line(&st, false), "Stopped");
+        st.state = "Starting".into();
+        assert_eq!(status_line(&st, true), "Starting…");
+        st.stop_reason = "CaptureError".into();
+        st.state = "Inactive".into();
+        assert_eq!(status_line(&st, true), "Error: CaptureError");
+        st.error = "camilladsp not found".into();
+        assert_eq!(status_line(&st, true), "Error: camilladsp not found");
+        assert_eq!(status_line(&Status::default(), false), "Starting…");
+    }
+
+    #[test]
+    fn dbfs_line_uses_the_louder_channel() {
+        let st = Status {
+            capture_peak: vec![-18.24, -30.0],
+            playback_peak: vec![-40.0, -22.4],
+            ..Status::default()
+        };
+        assert_eq!(dbfs_line(&st), "IN -18.2 / OUT -22.4 dBFS");
+        assert_eq!(dbfs_line(&Status::default()), "IN -inf / OUT -inf dBFS");
+        let silent = Status {
+            capture_peak: vec![-1000.0; 2],
+            ..Status::default()
+        };
+        assert_eq!(dbfs_line(&silent), "IN -inf / OUT -inf dBFS");
+    }
+
+    #[test]
+    fn icons_are_20px_rgba_with_a_red_badge_only_when_warning() {
+        let red = |px: &[u8]| {
+            px.chunks(4)
+                .any(|p| p[..3] == ERR.to_srgba_unmultiplied()[..3] && p[3] == 255)
+        };
+        for state in [IconState::EqOn, IconState::Bypassed, IconState::Warning] {
+            let px = icon_rgba(state);
+            assert_eq!(px.len(), 20 * 20 * 4);
+            assert!(px.chunks(4).any(|p| p[3] == 255), "{state:?} is blank");
+            assert_eq!(red(&px), state == IconState::Warning);
+        }
+    }
+
+    #[test]
+    fn popover_centers_under_the_icon_inside_the_screen() {
+        // centered: icon 1200..1222 under a 37 pt notch menu bar
+        assert_eq!(
+            popover_origin(1200.0, 0.0, 22.0, 37.0, 330.0, 1512.0),
+            (1046.0, 41.0)
+        );
+        // right edge
+        assert_eq!(
+            popover_origin(1480.0, 0.0, 22.0, 24.0, 330.0, 1512.0),
+            (1174.0, 34.0)
+        );
+        // left edge
+        assert_eq!(
+            popover_origin(20.0, 0.0, 22.0, 24.0, 330.0, 1512.0),
+            (8.0, 34.0)
+        );
+        // auto-hidden menu bar sliding in: the icon is still above the screen
+        assert_eq!(
+            popover_origin(1200.0, -30.0, 22.0, 24.0, 330.0, 1512.0).1,
+            34.0
+        );
+        // a screen narrower than the popover pins it to the left margin
+        assert_eq!(popover_origin(100.0, 0.0, 22.0, 24.0, 330.0, 300.0).0, 8.0);
+    }
+
+    #[test]
+    fn popover_converts_tray_pixels_to_points_per_screen() {
+        use tray_icon::dpi::{PhysicalPosition, PhysicalSize};
+        let rect = |x: f64, w: u32, h: u32| Rect {
+            size: PhysicalSize::new(w, h),
+            position: PhysicalPosition::new(x, 0.0),
+        };
+        let retina = Screen {
+            x: 0.0,
+            y: 0.0,
+            w: 1512.0,
+            h: 982.0,
+            scale: 2.0,
+        };
+        assert_eq!(
+            popover_at(&rect(2400.0, 44, 74), retina, 330.0),
+            (1046.0, 41.0)
+        );
+        // 1x external display to the right of the main one
+        let ext = Screen {
+            x: 1512.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+            scale: 1.0,
+        };
+        assert_eq!(
+            popover_at(&rect(3000.0, 22, 24), ext, 330.0),
+            (2846.0, 34.0)
+        );
+
+        // both read 3000 px as on-screen (1500 pt on the 2x one); the 24 px icon is only bar-sized at 1x
+        let both = [retina, ext];
+        assert_eq!(screen_for(&rect(3000.0, 22, 24), &both), Some(ext));
+        assert_eq!(screen_for(&rect(2400.0, 44, 74), &both), Some(retina));
+        assert_eq!(screen_for(&rect(9000.0, 22, 24), &both), None);
+        // auto-hide: the icon is reported above the screen while the bar slides in
+        let sliding = Rect {
+            size: PhysicalSize::new(44, 48),
+            position: PhysicalPosition::new(2400.0, -60.0),
+        };
+        assert_eq!(screen_for(&sliding, &both), Some(retina));
+    }
+}
