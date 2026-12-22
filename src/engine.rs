@@ -1444,13 +1444,13 @@ mod tests {
         );
     }
 
-    /// Real CoreAudio path with the app's own config: process tap -> BlackHole 16ch. Needs Audio Capture
+    /// Real CoreAudio path with the app's own config, muted: process tap -> default output. Needs Audio Capture
     /// permission for the test binary, so it creates a live tap; run it only by hand.
     #[test]
     #[ignore]
     fn coreaudio_config_runs() {
         let mut st = crate::eq::Settings {
-            playback: "BlackHole 16ch".into(),
+            playback: crate::audio::default_output_name().expect("default output device"),
             ..Default::default()
         };
         st.bands = vec![crate::eq::Band {
