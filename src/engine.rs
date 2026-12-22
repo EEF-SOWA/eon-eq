@@ -1396,13 +1396,12 @@ mod tests {
             "pipeline": [{"type": "Filter", "channels": [0, 1], "names": ["g"]}]
         });
         e.tx.send(Cmd::Apply(silent.to_string())).unwrap();
+        // File playback stays in "Starting", where Status hides levels, so ask the engine itself
+        let levels = || connect(TEST_PORT).and_then(|mut ws| signal_levels(&mut ws).ok());
         let t = Instant::now();
-        loop {
-            let st = e.status.lock().unwrap().clone();
-            // File playback stays in "Starting"; levels flowing is the signal
-            if !st.playback_peak.is_empty() || t.elapsed() > Duration::from_secs(8) {
-                break;
-            }
+        while levels().is_none_or(|l| l.playback_peak.is_empty())
+            && t.elapsed() < Duration::from_secs(8)
+        {
             thread::sleep(Duration::from_millis(100));
         }
         // let the default 400 ms volume ramp settle before reading levels
@@ -1410,10 +1409,10 @@ mod tests {
         let st = e.status.lock().unwrap().clone();
         assert!(st.error.is_empty(), "{}", st.error);
         // -20 dBFS sine, -3 dB gain, 0 dB volume
+        let peak = levels().unwrap().playback_peak;
         assert!(
-            (st.playback_peak[0] + 23.0).abs() < 0.5,
-            "{:?}",
-            st.playback_peak
+            peak.first().is_some_and(|p| (p + 23.0).abs() < 0.5),
+            "{peak:?}"
         );
         drop(e);
         thread::sleep(Duration::from_millis(300));
