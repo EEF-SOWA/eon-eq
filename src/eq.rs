@@ -369,6 +369,11 @@ pub fn effective_preamp(s: &Settings) -> f64 {
     }
 }
 
+/// The bands boost more than the preamp takes away, so loud passages would clip without the peak limiter.
+pub fn can_clip(s: &Settings) -> bool {
+    !s.bypass && effective_preamp(s) > auto_preamp(&s.bands, s.samplerate as f64)
+}
+
 /// Ringbuffer target fill: at least ~4 ms and two CoreAudio IO callbacks, clamped to the engine's
 /// chunksize..=6*chunksize limits. A target under one IO pull (128-chunk vs 512-frame callback) underruns.
 pub fn target_level_with_io(chunksize: u32, samplerate: u32, io_frames: u32) -> u32 {
@@ -424,13 +429,28 @@ pub fn build_config_with_io(s: &Settings, io_frames: u32) -> Value {
             "chunksize": s.chunksize,
             // the tap and the DAC run on different clocks; the resampler absorbs the drift
             "enable_rate_adjust": true,
-            "resampler": {"type": "AsyncPoly", "interpolation": "Cubic"},
+            // AsyncPoly has no anti-imaging filter: Cubic distorts 10 kHz at -34 dB and loses 4 dB at 20 kHz;
+            // this one stays under -130 dB for 1.3 ms more latency
+            "resampler": {"type": "AsyncSinc", "profile": "Fast"},
             "capture": {"type": "CoreAudio", "channels": 2, "device": crate::tap::TAP_AGGREGATE_NAME},
             "playback": {"type": "CoreAudio", "channels": 2, "device": s.playback},
         },
         "filters": filters,
         "pipeline": [{"type": "Filter", "channels": [0, 1], "names": names}],
     });
+    if can_clip(s) {
+        // one per channel: a single compressor sums the channels it monitors, which squashes mono by 6 dB;
+        // each turns both channels down together, so the stereo image stays put
+        for (ch, name) in ["limit_left", "limit_right"].into_iter().enumerate() {
+            config["processors"][name] = json!({"type": "Compressor", "parameters": {
+                "channels": 2, "monitor_channels": [ch],
+                "attack": 0.001, "release": 0.15, "threshold": -2.0, "factor": 20.0,
+            }});
+            if let Some(steps) = config["pipeline"].as_array_mut() {
+                steps.push(json!({"type": "Processor", "name": name}));
+            }
+        }
+    }
     // defaults (target 64, adjust 10 s) underrun 16-18/min on sustained CoreAudio at chunksize 64
     if s.chunksize > 0 {
         config["devices"]["target_level"] =
@@ -751,14 +771,55 @@ mod tests {
     }
 
     #[test]
-    fn config_captures_the_tap_with_rate_adjust_and_cubic_resampler() {
+    fn peak_limiter_runs_only_when_the_bands_outgrow_the_preamp() {
+        let mut s = Settings {
+            auto_preamp: false,
+            ..Settings::default()
+        };
+        s.bands[7] = Band {
+            kind: Kind::Highshelf,
+            freq: 4000.0,
+            gain: 8.0,
+            q: 0.7,
+            on: true,
+        };
+        let c = build_config(&s);
+        assert_eq!(
+            c["pipeline"].as_array().unwrap()[1..],
+            [
+                json!({"type": "Processor", "name": "limit_left"}),
+                json!({"type": "Processor", "name": "limit_right"}),
+            ]
+        );
+        for (name, ch) in [("limit_left", 0), ("limit_right", 1)] {
+            assert_eq!(
+                c["processors"][name]["parameters"]["monitor_channels"],
+                json!([ch])
+            );
+        }
+        let limited = |s: &Settings| build_config(s).get("processors").is_some();
+        // bypass, enough manual preamp, auto preamp and a cut-only EQ all stay untouched
+        s.bypass = true;
+        assert!(!limited(&s));
+        s.bypass = false;
+        s.preamp = -9.0;
+        assert!(!limited(&s));
+        (s.preamp, s.auto_preamp) = (0.0, true);
+        assert!(!limited(&s));
+        s.auto_preamp = false;
+        s.bands[7].gain = -8.0;
+        assert!(!limited(&s));
+    }
+
+    #[test]
+    fn config_captures_the_tap_with_rate_adjust_and_sinc_resampler() {
         let config = build_config(&Settings::default());
         let d = &config["devices"];
         assert_eq!(d["capture"]["device"], json!("CamillaTap Input"));
         assert_eq!(d["enable_rate_adjust"], json!(true));
         assert_eq!(
             d["resampler"],
-            json!({"type": "AsyncPoly", "interpolation": "Cubic"})
+            json!({"type": "AsyncSinc", "profile": "Fast"})
         );
         assert_eq!(config["title"], json!("camillatap"));
     }
@@ -965,6 +1026,9 @@ mod engine_check {
                 ..Band::default()
             })
             .collect();
+        // the +2 dB bands with no preamp also put the peak limiter in the config
+        s.auto_preamp = false;
+        assert!(can_clip(&s));
         let p = std::env::temp_dir().join("camillatap-check.yml");
         for chunksize in [1024, 256, 128, 64] {
             s.chunksize = chunksize;

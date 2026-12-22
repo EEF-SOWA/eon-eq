@@ -2,7 +2,7 @@
 
 Menu bar app for [CamillaDSP](https://github.com/HEnquist/camilladsp) v4: system-wide parametric EQ on macOS 14.2+ through a Core Audio Process Tap. No BlackHole or other loopback driver.
 
-System audio → process tap (`CamillaTap Input`) → camilladsp (preamp + 8-band PEQ, AsyncPoly cubic resampler) → your DAC/speakers.
+System audio → process tap (`CamillaTap Input`) → camilladsp (AsyncSinc resampler, preamp + 8-band PEQ, peak limiter when the EQ boosts more than the preamp allows) → your DAC/speakers.
 
 ## Setup
 1. Install `camilladsp` v4.x (found in PATH, `~/.local/bin`, `/opt/homebrew/bin` or `/usr/local/bin`).
@@ -21,7 +21,7 @@ System audio → process tap (`CamillaTap Input`) → camilladsp (preamp + 8-ban
 - With **Follow macOS default output** (default on) the output and sample rate track the macOS default output every 2 s.
 
 ## Menu bar
-The app lives in the menu bar only (`LSUIElement`). The icon is amber while the EQ runs, grey when bypassed, and gets a red dot when Audio Capture isn't granted, processing is stopped, or the engine reports an error.
+The app lives in the menu bar only (`LSUIElement`). CPU, RAM and DSP load sit next to the icon: CPU (100% = one core) and memory add up CamillaTap and its camilladsp. The icon is amber while the EQ runs, grey when bypassed, and gets a red dot when Audio Capture isn't granted, processing is stopped, or the engine reports an error.
 Left-click opens a popover (status, output picker, mini EQ curve, meters, presets, EQ IN/BYPASSED and MUTE, Start/Stop, Full EQ, Troubleshooting, Quit). Right-click opens the native menu. Closing the window, Cmd+W and Cmd+Q only hide it. Start silently with `--background` or "Start hidden in menu bar".
 
 ## Engine
