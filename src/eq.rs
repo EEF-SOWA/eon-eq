@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
+use std::fmt::Write;
 use std::path::Path;
 
 /// The response curves' frequency axis.
@@ -441,6 +442,32 @@ pub fn build_config_with_io(s: &Settings, io_frames: u32) -> Value {
     config
 }
 
+/// The EQ as Equalizer APO text, which `parse_rew` reads back.
+pub fn to_apo(s: &Settings) -> String {
+    let mut text = format!(
+        "Preamp: {} dB
+",
+        effective_preamp(s)
+    );
+    for (i, b) in s.bands.iter().enumerate() {
+        let b = b.sane(s.samplerate as f64);
+        let state = if b.on { "ON" } else { "OFF" };
+        let code = match b.kind {
+            Kind::Peaking => "PK",
+            Kind::Lowshelf => "LSC",
+            Kind::Highshelf => "HSC",
+            Kind::Lowpass => "LPQ",
+            Kind::Highpass => "HPQ",
+        };
+        let _ = write!(text, "Filter {}: {state} {code} Fc {} Hz", i + 1, b.freq);
+        if b.kind.has_gain() {
+            let _ = write!(text, " Gain {} dB", b.gain);
+        }
+        let _ = writeln!(text, " Q {}", b.q);
+    }
+    text
+}
+
 /// Parses REW "Export filter settings as text" / Equalizer APO lines.
 /// Returns the bands and the preamp line if present.
 pub fn parse_rew(text: &str) -> (Vec<Band>, Option<f64>) {
@@ -570,6 +597,31 @@ mod tests {
         );
         assert_eq!(b[2].kind, Kind::Highpass);
         assert_eq!(b[2].q, 0.5);
+    }
+
+    #[test]
+    fn apo_text_round_trips() {
+        let mut s = Settings::default();
+        for (i, b) in s.bands.iter_mut().enumerate() {
+            b.on = i % 3 != 0;
+            b.kind = Kind::ALL[i % Kind::ALL.len()];
+            b.gain = if b.kind.has_gain() {
+                i as f64 - 3.3
+            } else {
+                0.0
+            };
+        }
+        let text = to_apo(&s);
+        assert!(
+            text.contains(
+                "Filter 2: ON LSC Fc 100 Hz Gain -2.3 dB Q 0.7
+"
+            ),
+            "{text}"
+        );
+        let (bands, preamp) = parse_rew(&text);
+        assert_eq!(bands, s.bands);
+        assert_eq!(preamp, Some(effective_preamp(&s)));
     }
 
     #[test]

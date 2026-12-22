@@ -10,7 +10,7 @@ use eframe::egui::{
     Sense, Shape, Stroke, TextStyle, Vec2, pos2,
 };
 use engine::{Cmd, Engine, Status};
-use eq::{Band, F_MAX, F_MIN, Kind, Settings};
+use eq::{Band, F_MAX, F_MIN, Kind, Preset, Settings};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -519,6 +519,73 @@ fn ballistic(shown: f32, live: f32, dt: f32) -> f32 {
     }
 }
 
+const UNDO_STEPS: usize = 100;
+/// Edits closer together than this undo as one step, so a drag isn't a hundred of them.
+const EDIT_PAUSE: Duration = Duration::from_millis(500);
+
+/// An undo step: the EQ and the name of the preset that was loaded.
+type EqState = (Preset, String);
+
+/// Undo and redo of EQ edits, found by comparing the settings on every tick, so no edit has to report itself.
+struct History {
+    undo: Vec<EqState>,
+    redo: Vec<EqState>,
+    current: EqState,
+    /// When the edit still being made last changed something; None once it's finished.
+    changed_at: Option<Instant>,
+}
+
+impl History {
+    fn new(s: &Settings) -> History {
+        History {
+            undo: Vec::new(),
+            redo: Vec::new(),
+            current: (s.to_preset(), s.preset.clone()),
+            changed_at: None,
+        }
+    }
+
+    /// `held`: a drag is in progress, so a pause doesn't finish the edit.
+    fn record(&mut self, s: &Settings, now: Instant, held: bool) {
+        if !held && self.changed_at.is_some_and(|t| now - t >= EDIT_PAUSE) {
+            self.changed_at = None;
+        }
+        if self.current.0.matches(s) {
+            // saving or deleting a preset renames the state without changing the EQ
+            if self.current.1 != s.preset {
+                self.current.1 = s.preset.clone();
+            }
+            return;
+        }
+        let old = std::mem::replace(&mut self.current, (s.to_preset(), s.preset.clone()));
+        if self.changed_at.is_none() {
+            self.undo.push(old);
+            if self.undo.len() > UNDO_STEPS {
+                self.undo.remove(0);
+            }
+        }
+        self.redo.clear();
+        self.changed_at = Some(now);
+        // the edit ended where it began, e.g. a band switched on and off again
+        if self.undo.last().is_some_and(|(eq, _)| eq.matches(s)) {
+            self.undo.pop();
+            self.changed_at = None;
+        }
+    }
+
+    fn step(&mut self, redo: bool) -> Option<EqState> {
+        let (from, to) = if redo {
+            (&mut self.redo, &mut self.undo)
+        } else {
+            (&mut self.undo, &mut self.redo)
+        };
+        let next = from.pop()?;
+        to.push(std::mem::replace(&mut self.current, next.clone()));
+        self.changed_at = None;
+        Some(next)
+    }
+}
+
 /// EQ response for the Full plot (400 points) and the popover (96) and the effective preamp, kept until the
 /// settings they read change, since redrawing every frame would otherwise recompute them each time.
 #[derive(Default)]
@@ -632,6 +699,7 @@ struct Shared {
     selected: Option<usize>,
     dragging: Option<usize>,
     new_preset: String,
+    history: History,
     /// macOS default output, refreshed every 2 s; playback follows it when `follow_default_output` is on.
     default_output: Option<String>,
     output_checked: Instant,
@@ -677,6 +745,7 @@ impl Shared {
         );
         Shared {
             new_preset: s.preset.clone(),
+            history: History::new(&s),
             s,
             engine: Some(engine),
             running: false,
@@ -922,6 +991,8 @@ impl Shared {
             // e.g. a DAC plugged in after Start: the engine still replays a target sized without it
             self.dirty_eq.get_or_insert(Instant::now());
         }
+        self.history
+            .record(&self.s, Instant::now(), self.dragging.is_some());
         self.flush();
         // runs on every frame and on the menu bar timer, so an engine error or disconnect drops back to 10 Hz
         self.sync_poll_rate(st.connected && st.state == "Running");
@@ -1042,6 +1113,24 @@ impl Shared {
             self.selected = None;
             self.commit();
         }
+    }
+
+    /// Takes back the last EQ edit, or puts it back with `redo`.
+    fn undo(&mut self, redo: bool) {
+        let Some((eq, name)) = self.history.step(redo) else {
+            return;
+        };
+        self.s.load_preset(&eq);
+        if name != self.s.preset {
+            // the preset may have been deleted since
+            self.s.preset = if self.s.presets.contains_key(&name) {
+                name
+            } else {
+                String::new()
+            };
+            self.new_preset = self.s.preset.clone();
+        }
+        self.touch();
     }
 
     /// A left click on the menu bar icon: toggles the popover; an open full editor turns into the popover.
@@ -1424,7 +1513,7 @@ impl Shared {
                     .on_hover_text("Output and sample rate track the macOS default output (checked every 2 s).")
                     .changed();
                 if ui
-                    .checkbox(&mut self.s.exclude_call_apps, "Exclude call apps (FaceTime, Zoom, Discord...)")
+                    .checkbox(&mut self.s.exclude_call_apps, "Exclude call apps (FaceTime, Zoom, KakaoTalk...)")
                     .on_hover_text("Call audio skips the EQ and plays directly, so echo cancellation keeps working.")
                     .changed()
                 {
@@ -1468,6 +1557,14 @@ impl Shared {
                         .clicked()
                     {
                         self.import_text = Some(String::new());
+                    }
+                    if ui
+                        .button("Copy as EqAPO")
+                        .on_hover_text("Copy the EQ as Equalizer APO text, which Import reads back")
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(eq::to_apo(&self.s));
+                        self.note = "EQ copied as Equalizer APO text".into();
                     }
                     if ui
                         .button("Export config")
@@ -1562,6 +1659,24 @@ impl Shared {
                 self.s.presets.remove(&self.s.preset);
                 self.s.preset.clear();
                 self.persist();
+            }
+            ui.separator();
+            for (redo, label, tip) in [
+                (false, "Undo", "Take back the last EQ change (Cmd+Z)"),
+                (true, "Redo", "Put the EQ change back (Shift+Cmd+Z)"),
+            ] {
+                let steps = if redo {
+                    &self.history.redo
+                } else {
+                    &self.history.undo
+                };
+                if ui
+                    .add_enabled(!steps.is_empty(), egui::Button::new(label))
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    self.undo(redo);
+                }
             }
         });
     }
@@ -1757,6 +1872,8 @@ impl Shared {
                     .show(ui, |ui| {
                         ui.vertical_centered_justified(|ui| {
                             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                            // "586.5 Hz" still fits a strip at the minimum window width
+                            ui.spacing_mut().button_padding.x = 4.0;
                             // colour tab ties the strip to its dot on the graph
                             let (tab, _) = ui.allocate_exact_size(
                                 Vec2::new(ui.available_width(), 3.0),
@@ -1798,7 +1915,7 @@ impl Shared {
                                         .range(eq::FREQ_MIN..=eq::freq_max(fs))
                                         .speed(fspeed)
                                         .suffix(" Hz")
-                                        .max_decimals(1),
+                                        .custom_formatter(|f, _| freq_text(f)),
                                 )
                                 .on_hover_text("Center or corner frequency (drag or double-click to type)")
                                 .changed();
@@ -1838,6 +1955,15 @@ impl Shared {
             }
         });
         changed
+    }
+}
+
+/// A band frequency with one decimal below 1 kHz where it matters, whole Hz above.
+fn freq_text(f: f64) -> String {
+    if f < 1000.0 && f.fract().abs() >= 0.05 {
+        format!("{f:.1}")
+    } else {
+        format!("{f:.0}")
     }
 }
 
@@ -2009,6 +2135,19 @@ fn shortcut(events: &[egui::Event], key: egui::Key) -> bool {
     })
 }
 
+/// Cmd+Z is Some(false) for undo, Shift+Cmd+Z Some(true) for redo; holding the keys repeats.
+fn undo_shortcut(events: &[egui::Event]) -> Option<bool> {
+    events.iter().find_map(|e| match e {
+        egui::Event::Key {
+            key: egui::Key::Z,
+            pressed: true,
+            modifiers,
+            ..
+        } if modifiers.command && !modifiers.alt => Some(modifiers.shift),
+        _ => None,
+    })
+}
+
 /// Cmd+W or Cmd+Q (fresh press): hides the window; only the menu bar Quit exits.
 fn hide_shortcut(events: &[egui::Event]) -> bool {
     events.iter().any(|e| {
@@ -2024,12 +2163,16 @@ impl Shared {
 
         let ctx = ui.ctx().clone();
         if !ctx.egui_wants_keyboard_input() {
-            let (b, m) = ctx.input(|i| {
+            let (b, m, undo) = ctx.input(|i| {
                 (
                     shortcut(&i.events, egui::Key::B),
                     shortcut(&i.events, egui::Key::M),
+                    undo_shortcut(&i.events),
                 )
             });
+            if let Some(redo) = undo {
+                self.undo(redo);
+            }
             if b {
                 self.toggle_bypass();
             }
@@ -2758,6 +2901,42 @@ mod tests {
             repeat,
             modifiers,
         }
+    }
+
+    #[test]
+    fn undo_groups_one_edit_and_redo_ends_with_a_new_one() {
+        let mut s = Settings::default();
+        eq::fit_bands(&mut s.bands);
+        let mut h = History::new(&s);
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut edit = |h: &mut History, gain: f64, at: u64, held: bool| {
+            s.bands[2].gain = gain;
+            h.record(&s, t + ms(at), held);
+        };
+        // a drag with a long pause in the middle is one step
+        edit(&mut h, 1.0, 0, true);
+        edit(&mut h, 1.0, 900, true);
+        edit(&mut h, 2.0, 1000, true);
+        assert_eq!(h.undo.len(), 1);
+        // the next edit after a pause is another
+        edit(&mut h, 2.0, 1600, false);
+        edit(&mut h, 3.0, 1700, false);
+        assert_eq!(h.undo.len(), 2);
+
+        let gain = |e: Option<EqState>| e.map(|e| e.0.bands[2].gain);
+        assert_eq!(gain(h.step(false)), Some(2.0));
+        assert_eq!(gain(h.step(false)), Some(0.0));
+        assert_eq!(gain(h.step(false)), None);
+        assert_eq!(gain(h.step(true)), Some(2.0));
+        // the settings now hold the redone state; recording it again adds nothing
+        edit(&mut h, 2.0, 1800, false);
+        assert_eq!((h.undo.len(), h.redo.len()), (1, 1));
+        edit(&mut h, 5.0, 1900, false);
+        assert_eq!((h.undo.len(), h.redo.len()), (2, 0));
+        // an edit that returns to its start leaves no step
+        edit(&mut h, 2.0, 2000, false);
+        assert_eq!(h.undo.len(), 1);
     }
 
     #[test]
