@@ -1,4 +1,4 @@
-//! macOS default output device and device IO buffers and rates, read and switched through CoreAudio directly.
+//! macOS default output device and device IO buffer limits and rates, read and switched through CoreAudio directly.
 
 use crate::tap::{
     DEFAULT_OUTPUT, OBJECT_NAME, ObjectId, SCOPE_GLOBAL, SYSTEM_OBJECT, fourcc, get, get_bytes,
@@ -16,7 +16,7 @@ struct AudioBuffer {
 
 const DEVICES: u32 = fourcc(b"dev#");
 const STREAM_CONFIGURATION: u32 = fourcc(b"slay");
-const BUFFER_FRAME_SIZE: u32 = fourcc(b"fsiz");
+const BUFFER_FRAME_SIZE_RANGE: u32 = fourcc(b"fsz#");
 const SCOPE_OUTPUT: u32 = fourcc(b"outp");
 
 fn output_channels(id: ObjectId) -> u32 {
@@ -44,12 +44,19 @@ fn find_output(name: &str) -> Result<Option<ObjectId>, String> {
         .find(|&d| output_channels(d) > 0 && get_string(d, OBJECT_NAME).as_deref() == Some(name)))
 }
 
-/// Current CoreAudio IO buffer size in frames of the output device named exactly `name`.
-// read-only: CoreAudio 'fsiz' is per-process, so setting it here wouldn't reach camilladsp and would poison our own readback
-pub fn output_buffer_size(name: &str) -> Option<u32> {
-    get(find_output(name).ok()??, BUFFER_FRAME_SIZE, SCOPE_OUTPUT)
-        .ok()
-        .filter(|&frames| frames > 0)
+/// Smallest CoreAudio IO buffer in frames of the output device named exactly `name`; camilladsp asks for
+/// `chunksize` frames and gets at least this.
+// the current size ('fsiz') is per process, so reading it here says nothing about camilladsp's
+pub fn min_output_buffer_size(name: &str) -> Option<u32> {
+    // AudioValueRange: minimum, maximum
+    get::<[f64; 2]>(
+        find_output(name).ok()??,
+        BUFFER_FRAME_SIZE_RANGE,
+        SCOPE_OUTPUT,
+    )
+    .ok()
+    .map(|[min, _]| min as u32)
+    .filter(|&frames| frames > 0)
 }
 
 /// Name of the macOS default output device (System Settings › Sound › Output).
@@ -100,9 +107,9 @@ mod tests {
     /// Read-only; needs real CoreAudio hardware: `cargo test -- --ignored`.
     #[test]
     #[ignore]
-    fn coreaudio_reads_device_buffer_size() {
+    fn coreaudio_reads_smallest_buffer_size() {
         let name = default_output_name().expect("default output device");
-        let frames = output_buffer_size(&name).expect("buffer size of default output");
+        let frames = min_output_buffer_size(&name).expect("buffer sizes of default output");
         assert!(frames > 0, "{name}: {frames}");
     }
 

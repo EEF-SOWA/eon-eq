@@ -688,7 +688,7 @@ struct Shared {
     /// The Troubleshooting window is open.
     show_help: bool,
     note: String,
-    /// Largest CoreAudio IO buffer the devices ran at the last probe; sizes `target_level`.
+    /// CoreAudio IO buffer the engine gets (chunksize, or the device's minimum when larger); sizes `target_level`.
     io_frames: Option<u32>,
     /// (playback, chunksize) of the last IO buffer probe; None makes the next probe read fresh.
     probed_for: Option<(String, u32)>,
@@ -827,14 +827,14 @@ impl Shared {
         }
     }
 
-    /// Reads the devices' IO buffers when `io_probe_due`, never per EQ edit; returns the IO buffer size to plan for.
+    /// Reads the output's smallest IO buffer when `io_probe_due`, never per EQ edit; returns the IO buffer size to plan for.
     fn probe_io_frames(&mut self) -> u32 {
         let key = (self.s.playback.clone(), self.s.chunksize);
         let same_key = self.probed_for.as_ref() == Some(&key);
         if !io_probe_due(same_key, self.io_missed_at.map(|t| t.elapsed())) {
             return self.io_frames.unwrap_or(self.s.chunksize);
         }
-        let pb = audio::output_buffer_size(&key.0);
+        let pb = audio::min_output_buffer_size(&key.0);
         let missed = !key.0.is_empty() && pb.is_none();
         self.io_missed_at = missed.then(Instant::now);
         let io_frames = pb.unwrap_or(0).max(key.1);
@@ -862,7 +862,7 @@ impl Shared {
     fn start(&mut self) {
         self.running = true;
         self.foreign_attached = false;
-        // another app may have resized the device IO buffers since the last probe
+        // another device may have taken this name since the last probe
         self.probed_for = None;
         self.apply();
     }
@@ -1513,7 +1513,7 @@ impl Shared {
                         .on_hover_text("Processing rate; follows the output device when you pick it or with Follow macOS default output");
                     ui.end_row();
                     ui.label("Buffer (chunksize)");
-                    let cs_tip = if eq::adjust_period(self.s.chunksize).is_some() {
+                    let cs_tip = if eq::adjust_interval(self.s.chunksize).is_some() {
                         let io_frames = self.io_frames.unwrap_or(self.s.chunksize);
                         format!(
                             "Frames per processing chunk; smaller means lower latency. Rate adjust \

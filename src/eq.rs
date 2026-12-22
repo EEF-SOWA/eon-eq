@@ -387,19 +387,19 @@ pub fn target_level_with_io(chunksize: u32, samplerate: u32, io_frames: u32) -> 
         .clamp(chunksize, chunksize.saturating_mul(6))
 }
 
-/// Shorter rate-adjust period for small chunks, where the buffer is shallowest.
-pub fn adjust_period(chunksize: u32) -> Option<u32> {
+/// Fixed rate-adjust interval for small chunks, where the buffer is shallowest.
+pub fn adjust_interval(chunksize: u32) -> Option<u32> {
     (chunksize > 0 && chunksize <= 256).then_some(3)
 }
 
-/// Full CamillaDSP v4 config: the process tap aggregate in, the DAC out, preamp + biquads on both channels.
+/// Full CamillaDSP v5 config: the process tap aggregate in, the DAC out, preamp + biquads on both channels.
 /// Tests only; the app passes the devices' probed IO buffer to `build_config_with_io`.
 #[cfg(test)]
 pub fn build_config(s: &Settings) -> Value {
     build_config_with_io(s, s.chunksize)
 }
 
-/// `build_config` with `target_level` sized for the devices' actual CoreAudio IO buffer.
+/// `build_config` with `target_level` sized for the CoreAudio IO buffer the engine will get.
 pub fn build_config_with_io(s: &Settings, io_frames: u32) -> Value {
     let mut filters = serde_json::Map::new();
     let mut names = vec![json!("preamp")];
@@ -444,19 +444,19 @@ pub fn build_config_with_io(s: &Settings, io_frames: u32) -> Value {
         for (ch, name) in ["limit_left", "limit_right"].into_iter().enumerate() {
             config["processors"][name] = json!({"type": "Compressor", "parameters": {
                 "channels": 2, "monitor_channels": [ch],
-                "attack": 0.001, "release": 0.15, "threshold": -2.0, "factor": 20.0,
+                "attack": 0.001, "attack_unit": "s", "release": 0.15, "release_unit": "s", "threshold": -2.0, "factor": 20.0,
             }});
             if let Some(steps) = config["pipeline"].as_array_mut() {
                 steps.push(json!({"type": "Processor", "name": name}));
             }
         }
     }
-    // defaults (target 64, adjust 10 s) underrun 16-18/min on sustained CoreAudio at chunksize 64
+    // the default target is one chunk, which underran 16-18/min on sustained CoreAudio at chunksize 64
     if s.chunksize > 0 {
         config["devices"]["target_level"] =
             json!(target_level_with_io(s.chunksize, s.samplerate, io_frames));
-        if let Some(period) = adjust_period(s.chunksize) {
-            config["devices"]["adjust_period"] = json!(period);
+        if let Some(interval) = adjust_interval(s.chunksize) {
+            config["devices"]["adjust_interval_s"] = json!(interval);
         }
     }
     config
@@ -856,7 +856,7 @@ mod tests {
                 "{chunksize} at {samplerate}"
             );
             assert_eq!(
-                d.get("adjust_period"),
+                d.get("adjust_interval_s"),
                 adjust.as_ref().map(|a| json!(a)).as_ref(),
                 "{chunksize} at {samplerate}"
             );
@@ -1009,7 +1009,7 @@ mod tests {
 mod engine_check {
     use super::*;
 
-    /// Needs the camilladsp binary: `cargo test -- --ignored`.
+    /// Needs the app's camilladsp binary: `cargo test -- --ignored`.
     #[test]
     #[ignore]
     fn camilladsp_accepts_generated_config() {
@@ -1035,11 +1035,11 @@ mod engine_check {
             for io_frames in [chunksize, 512] {
                 let config = build_config_with_io(&s, io_frames);
                 std::fs::write(&p, serde_json::to_string_pretty(&config).unwrap()).unwrap();
-                let out = std::process::Command::new("camilladsp")
+                let out = std::process::Command::new(crate::engine::binary_path())
                     .arg("-c")
                     .arg(&p)
                     .output()
-                    .expect("camilladsp in PATH");
+                    .expect("camilladsp in the app's data folder");
                 assert!(
                     out.status.success(),
                     "{chunksize} with {io_frames}-frame IO: {}",

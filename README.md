@@ -1,11 +1,15 @@
 # CamillaTap
 
-Menu bar app for [CamillaDSP](https://github.com/HEnquist/camilladsp) v4: system-wide parametric EQ on macOS 14.2+ through a Core Audio Process Tap. No BlackHole or other loopback driver.
+Menu bar app for [CamillaDSP](https://github.com/HEnquist/camilladsp) v5: system-wide parametric EQ on macOS 14.2+ through a Core Audio Process Tap. No BlackHole or other loopback driver.
 
 System audio → process tap (`CamillaTap Input`) → camilladsp (AsyncSinc resampler, preamp + 8-band PEQ, peak limiter when the EQ boosts more than the preamp allows) → your DAC/speakers.
 
 ## Setup
-1. Install `camilladsp` v4.x (found in PATH, `~/.local/bin`, `/opt/homebrew/bin` or `/usr/local/bin`).
+1. Install `camilladsp` v5.0.0-beta.3 into the app's data folder (Apple silicon; on Intel use `camilladsp-macos-amd64.tar.gz`). A `camilladsp` elsewhere in PATH isn't used.
+   ```sh
+   dir="$HOME/Library/Application Support/camilla-tap"; mkdir -p "$dir"
+   curl -L https://github.com/HEnquist/camilladsp/releases/download/v5.0.0-beta.3/camilladsp-macos-aarch64.tar.gz | tar xz -C "$dir" camilladsp
+   ```
 2. `./bundle.sh` and open `dist/CamillaTap.app`.
 3. Click **Grant Audio Capture…** and allow it. Start stays disabled until it's granted. If you denied it, turn on CamillaTap in System Settings › Privacy & Security › Screen & System Audio Recording › System Audio Recording Only and click **Recheck**.
 4. Pick the output device (it also becomes the macOS output), press **Start**.
@@ -25,9 +29,9 @@ The app lives in the menu bar only (`LSUIElement`). CPU, RAM and DSP load sit ne
 Left-click opens a popover (status, CPU/RAM/DSP, output picker, mini EQ curve, meters, presets, EQ on/Bypassed and Mute, Start/Stop, Full EQ, Troubleshooting, Quit). Right-click opens the native menu. Closing the window, Cmd+W and Cmd+Q only hide it. If the notch hides the icon, Cmd-drag it to the right. Start silently with `--background` or "Start hidden in menu bar".
 
 ## Engine
-Spawns `camilladsp -w -p 1235` and drives it over the websocket. `CAMILLA_TAP_PORT` picks another port, `CAMILLA_TAP_LOG` the log level (error/warn/info/debug/trace, default warn). An engine already on the port is attached read-only until Start; one left behind by a crash is killed on the next launch.
+Spawns `camilladsp -w -p 1235` and drives it over the v5 websocket protocol. v5 is needed for low latency: it sizes the CoreAudio IO buffers from the Buffer setting, where v4 always runs with 512 frames. `CAMILLA_TAP_PORT` picks another port, `CAMILLA_TAP_LOG` the log level (error/warn/info/debug/trace, default warn). A v5 engine already on the port is attached read-only until Start; one left behind by a crash is killed on the next launch.
 
-Files live in `~/Library/Application Support/camilla-tap/`: `settings.json`, `camilladsp.log` (previous run: `camilladsp.prev.log`), `camilladsp.pid`, and `camillatap.yml` from More › Export config.
+Files live in `~/Library/Application Support/camilla-tap/`: the `camilladsp` binary, `settings.json`, `camilladsp.log` (previous run: `camilladsp.prev.log`), `camilladsp.pid`, and `camillatap.yml` from More › Export config.
 
 ## Tests
 `cargo test` runs the unit tests. `cargo test -- --ignored camilladsp_accepts_generated_config` checks generated configs with `camilladsp -c`. The other ignored tests read real CoreAudio devices or create a live tap; run them by hand only. Quit CamillaTap before running `smoke_silent_engine` or `coreaudio_config_runs`: they replace its live tap, and they need Audio Capture permission for the terminal that runs them.

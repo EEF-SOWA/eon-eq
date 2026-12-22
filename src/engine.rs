@@ -1,5 +1,5 @@
 use crate::tap::{self, AggregateSpec, ObjectId, TapDescription, TapDevice, TccStatus};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::io::{Read, Seek, SeekFrom};
 use std::net::TcpStream;
@@ -38,8 +38,8 @@ fn log_level(value: Option<&str>) -> &'static str {
         .unwrap_or("warn")
 }
 
-/// The engine log line for one playback underrun (written when playback resumes).
-const UNDERRUN: &str = "Restarting playback after buffer underrun";
+/// The engine log line for one playback underrun; the one for the recovery is below the default log level.
+const UNDERRUN: &str = "Playback interrupted, no data available";
 const TCC_REQUIRED: &str = "Audio Capture permission is required before starting";
 const EXCLUDE_FAILED: &str =
     "Couldn't exclude camilladsp from process tap; stopped to prevent feedback";
@@ -117,25 +117,9 @@ impl Drop for Engine {
     }
 }
 
-/// Finds the camilladsp binary; a GUI app launched from Finder doesn't get the shell PATH.
-fn find_binary() -> Option<PathBuf> {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let mut dirs: Vec<PathBuf> = std::env::var("PATH")
-        .unwrap_or_default()
-        .split(':')
-        .map(PathBuf::from)
-        .collect();
-    dirs.extend(
-        [
-            format!("{home}/.local/bin"),
-            "/opt/homebrew/bin".into(),
-            "/usr/local/bin".into(),
-        ]
-        .map(PathBuf::from),
-    );
-    dirs.into_iter()
-        .map(|d| d.join("camilladsp"))
-        .find(|p| p.is_file())
+/// The camilladsp v5 binary. The app keeps its own copy: one in PATH may be a v4, which speaks another protocol.
+pub fn binary_path() -> PathBuf {
+    crate::data_dir().join("camilladsp")
 }
 
 /// Parent pid from `ps -o ppid=,command=` output, if that process is a camilladsp we started in wait mode
@@ -239,14 +223,15 @@ fn fold_queued(
 
 type Ws = WebSocket<TcpStream>;
 
+/// Connects to a camilladsp v5; anything else on the port (a v4 rejects every command) doesn't count.
 fn connect(port: u16) -> Option<Ws> {
     let stream =
         TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(300))
             .ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
-    tungstenite::client(format!("ws://127.0.0.1:{port}"), stream)
-        .ok()
-        .map(|(ws, _)| ws)
+    let (mut ws, _) = tungstenite::client(format!("ws://127.0.0.1:{port}"), stream).ok()?;
+    call(&mut ws, json!({"command": "GetVersion"})).ok()?;
+    Some(ws)
 }
 
 /// Sends one command and returns the reply's text.
@@ -263,21 +248,24 @@ fn send_text(ws: &mut Ws, msg: Message) -> Result<tungstenite::Utf8Bytes, String
 
 /// Sends one command and returns its `value`, or the engine's error text.
 fn call(ws: &mut Ws, msg: Value) -> Result<Value, String> {
-    let t = send_text(ws, Message::text(msg.to_string()))?;
-    let v: Value = serde_json::from_str(&t).map_err(|e| e.to_string())?;
-    let body = v
-        .as_object()
-        .and_then(|o| o.values().next())
-        .cloned()
-        .unwrap_or(Value::Null);
-    match &body["result"] {
-        Value::String(s) if s == "Ok" => Ok(body["value"].clone()),
-        Value::Null => Err(format!("engine: {v}")),
-        r => Err(r
-            .as_object()
-            .and_then(|o| o.values().next())
-            .unwrap_or(r)
-            .to_string()),
+    parse_reply(&send_text(ws, Message::text(msg.to_string()))?)
+}
+
+#[derive(Deserialize)]
+struct Reply<T> {
+    /// "Ok" or the error's name.
+    result: String,
+    value: Option<T>,
+    message: Option<String>,
+}
+
+/// The `value` of an Ok reply (the default when it has none), or the engine's error text.
+fn parse_reply<T: DeserializeOwned + Default>(t: &str) -> Result<T, String> {
+    let r: Reply<T> = serde_json::from_str(t).map_err(|e| format!("engine: {e}: {t}"))?;
+    match (r.result.as_str(), r.message) {
+        ("Ok", _) => Ok(r.value.unwrap_or_default()),
+        (e, Some(m)) => Err(format!("engine: {e}: {m}")),
+        (e, None) => Err(format!("engine: {e}")),
     }
 }
 
@@ -303,31 +291,10 @@ fn numbers<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<f32>, D::Error> {
         .collect())
 }
 
-#[derive(Deserialize)]
-struct LevelsReply {
-    #[serde(rename = "GetSignalLevels")]
-    body: LevelsBody,
-}
-
-#[derive(Deserialize)]
-struct LevelsBody {
-    result: Value,
-    value: Option<Levels>,
-}
-
-/// Parses a GetSignalLevels reply without building a `Value` tree; anything but an Ok reply is an error.
-fn parse_levels(t: &str) -> Result<Levels, String> {
-    let r: LevelsReply = serde_json::from_str(t).map_err(|e| e.to_string())?;
-    match r.body.result.as_str() {
-        Some("Ok") => Ok(r.body.value.unwrap_or_default()),
-        _ => Err(format!("engine: GetSignalLevels {}", r.body.result)),
-    }
-}
-
 /// The ~60 Hz level poll: a fixed request and a typed reply, so it allocates no JSON tree either way.
 fn signal_levels(ws: &mut Ws) -> Result<Levels, String> {
-    const GET_LEVELS: &str = "\"GetSignalLevels\"";
-    parse_levels(&send_text(
+    const GET_LEVELS: &str = r#"{"command":"GetSignalLevels"}"#;
+    parse_reply(&send_text(
         ws,
         Message::Text(tungstenite::Utf8Bytes::from_static(GET_LEVELS)),
     )?)
@@ -349,7 +316,7 @@ fn diagnostics_for_state(
     if state == "Inactive" {
         (None, None)
     } else {
-        // CoreAudio reports 0 for both until the first adjust_period (3-10 s); a stalled buffer really is 0
+        // CoreAudio reports 0 for both until the first adjust interval (2-3 s); a stalled buffer really is 0
         (
             capture_rate.filter(|&v| v != 0),
             buffer_level.filter(|&v| v != 0 || state == "Stalled"),
@@ -363,7 +330,7 @@ fn is_format_change(stop_reason: &str) -> bool {
     stop_reason.contains("FormatChange")
 }
 
-/// CamillaDSP v4 device errors leave the websocket up but the engine Inactive. Format changes are
+/// CamillaDSP device errors leave the websocket up but the engine Inactive. Format changes are
 /// excluded: they need the user to match device rates rather than a blind retry.
 fn should_auto_restart(state: &str, stop_reason: &str) -> bool {
     state == "Inactive" && is_error_stop(stop_reason) && !is_format_change(stop_reason)
@@ -489,7 +456,10 @@ where
 /// coreaudiod shows a new aggregate to camilladsp's process a little after creating it.
 fn wait_for_capture_device(w: &mut Ws, name: &str, stop: &AtomicBool) -> Result<bool, String> {
     wait_until_ready(CAPTURE_WAIT_TIMEOUT, CAPTURE_WAIT_POLL, stop, || {
-        let v = call(w, json!({"GetAvailableCaptureDevices": "CoreAudio"}))?;
+        let v = call(
+            w,
+            json!({"command": "GetAvailableCaptureDevices", "backend": "CoreAudio"}),
+        )?;
         Ok(device_names(v).iter().any(|n| n == name))
     })
 }
@@ -554,15 +524,15 @@ fn apply_tapped(
     }
     let excluding = excluded_cdsp.is_none();
     if excluding {
-        let _ = call(w, json!({"SetMute": true}));
+        let _ = call(w, json!({"command": "SetMute", "value": true}));
     }
-    let r = call(w, json!({"SetConfigJson": config}));
+    let r = call(w, json!({"command": "SetConfigJson", "value": config}));
     if r.is_err() {
         if created || last_config.is_none() {
             drop_tap(tap_slot, status);
         }
         if excluding {
-            let _ = call(w, json!({"SetMute": mute}));
+            let _ = call(w, json!({"command": "SetMute", "value": mute}));
         }
         return r;
     }
@@ -575,14 +545,14 @@ fn apply_tapped(
         match excluded {
             Ok(obj) => *excluded_cdsp = Some(obj),
             Err(_) => {
-                let _ = call(w, json!("Stop"));
+                let _ = call(w, json!({"command": "Stop"}));
                 drop_tap(tap_slot, status);
                 *last_config = None;
-                let _ = call(w, json!({"SetMute": mute}));
+                let _ = call(w, json!({"command": "SetMute", "value": mute}));
                 return Err(EXCLUDE_FAILED.into());
             }
         }
-        let _ = call(w, json!({"SetMute": mute}));
+        let _ = call(w, json!({"command": "SetMute", "value": mute}));
     }
     r
 }
@@ -704,8 +674,8 @@ fn run(
                         (pending, queued) =
                             fold_queued(rx.try_iter().collect(), &mut last_config, &mut mute);
                         // our (re)spawned engine starts blank: push the UI's state; the DAC knob sets the volume
-                        let _ = call(w, json!({"SetVolume": 0.0}));
-                        let _ = call(w, json!({"SetMute": mute}));
+                        let _ = call(w, json!({"command": "SetVolume", "value": 0.0}));
+                        let _ = call(w, json!({"command": "SetMute", "value": mute}));
                         if let Some(c) = queued.clone().or_else(|| last_config.clone()) {
                             let r = apply_tapped(
                                 w,
@@ -721,7 +691,7 @@ fn run(
                             );
                             match &r {
                                 Ok(_) => {
-                                    let _ = call(w, json!("ResetClippedSamples"));
+                                    let _ = call(w, json!({"command": "ResetClippedSamples"}));
                                 }
                                 Err(e) => set_err(e.clone()),
                             }
@@ -737,7 +707,7 @@ fn run(
                     } else {
                         // someone else's engine: never overwrite it until the user presses Start
                         last_config = None;
-                        let m = call(w, json!("GetMute"))
+                        let m = call(w, json!({"command": "GetMute"}))
                             .ok()
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
@@ -776,9 +746,11 @@ fn run(
                     }
                     if ch.is_none() && last_spawn.elapsed() > Duration::from_secs(3) {
                         last_spawn = Instant::now();
-                        match find_binary() {
-                            None => set_err("camilladsp not found in PATH, ~/.local/bin, /opt/homebrew/bin or /usr/local/bin".into()),
-                            Some(bin) => {
+                        match binary_path() {
+                            bin if !bin.is_file() => {
+                                set_err(format!("camilladsp v5 not found at {}", bin.display()))
+                            }
+                            bin => {
                                 // keep the previous engine's log (crash, underruns) instead of truncating it;
                                 // an empty one (failed spawn) must not replace it
                                 let old = std::fs::metadata(&log).map_or(0, |m| m.len());
@@ -827,6 +799,13 @@ fn run(
                             }
                         }
                     }
+                    // camilladsp keeps running without a websocket when the port is taken
+                    if ch.is_some() && last_spawn.elapsed() > Duration::from_secs(5) {
+                        set_err(format!(
+                            "No camilladsp v5 answers on port {port}; another program may be using it, log: {}",
+                            log.display()
+                        ));
+                    }
                     drop(ch);
                     thread::sleep(Duration::from_millis(300));
                     continue;
@@ -862,30 +841,33 @@ fn run(
                     }
                     if r.is_ok() {
                         // the engine never resets it on its own; the clip warning should describe these settings
-                        let _ = call(w, json!("ResetClippedSamples"));
+                        let _ = call(w, json!({"command": "ResetClippedSamples"}));
                     }
                     last_restart = Instant::now();
                     r
                 }
                 Cmd::Stop => {
                     last_config = None;
-                    let r = call(w, json!("Stop"));
+                    let r = call(w, json!({"command": "Stop"}));
                     drop_tap(&tap, &status);
                     r
                 }
                 Cmd::Mute(m) => {
                     mute = m;
-                    call(w, json!({"SetMute": m}))
+                    call(w, json!({"command": "SetMute", "value": m}))
                 }
                 Cmd::ResetClipped => {
-                    let r = call(w, json!("ResetClippedSamples"));
+                    let r = call(w, json!({"command": "ResetClippedSamples"}));
                     if r.is_ok() {
                         status.lock().unwrap().clipped = 0;
                     }
                     r
                 }
                 Cmd::RefreshDevices => {
-                    let pb = call(w, json!({"GetAvailablePlaybackDevices": "CoreAudio"}));
+                    let pb = call(
+                        w,
+                        json!({"command": "GetAvailablePlaybackDevices", "backend": "CoreAudio"}),
+                    );
                     failed |= pb.as_ref().is_err_and(|e| e.starts_with("ws "));
                     // a failed scan keeps the last list
                     if let Ok(v) = pb {
@@ -933,7 +915,7 @@ fn run(
         let polled = (|| -> Result<Option<(String, String)>, String> {
             let levels = signal_levels(w)?;
             let state = if full {
-                Some(call(w, json!("GetState"))?)
+                Some(call(w, json!({"command": "GetState"}))?)
             } else {
                 None
             };
@@ -952,11 +934,11 @@ fn run(
             let Some(state) = state else {
                 return Ok(None);
             };
-            let reason = call(w, json!("GetStopReason"))?;
-            let load = call(w, json!("GetProcessingLoad"))?;
-            let clipped = call(w, json!("GetClippedSamples"))?;
-            let capture_rate = optional_number(call(w, json!("GetCaptureRate")))?;
-            let buffer_level = optional_number(call(w, json!("GetBufferLevel")))?;
+            let reason = call(w, json!({"command": "GetStopReason"}))?;
+            let load = call(w, json!({"command": "GetProcessingLoad"}))?;
+            let clipped = call(w, json!({"command": "GetClippedSamples"}))?;
+            let capture_rate = optional_number(call(w, json!({"command": "GetCaptureRate"})))?;
+            let buffer_level = optional_number(call(w, json!({"command": "GetBufferLevel"})))?;
             let state = state.as_str().unwrap_or("?");
             let (capture_rate, buffer_level) =
                 diagnostics_for_state(state, capture_rate, buffer_level);
@@ -1004,7 +986,7 @@ fn run(
                 &stop,
             ) {
                 Ok(_) => {
-                    let _ = call(w, json!("ResetClippedSamples"));
+                    let _ = call(w, json!({"command": "ResetClippedSamples"}));
                     status.lock().unwrap().error.clear();
                 }
                 Err(e) if e.starts_with("ws ") => failed = true,
@@ -1202,9 +1184,9 @@ mod tests {
 
     #[test]
     fn signal_levels_parse_typed() {
-        let ok = r#"{"GetSignalLevels":{"result":"Ok","value":{"playback_rms":[-20.5,-21.0],"playback_peak":[-3.0,null,-4.0],"capture_rms":[-30.0,-31.0],"capture_peak":[-6.0,-7.0]}}}"#;
+        let ok = r#"{"reply":"GetSignalLevels","result":"Ok","value":{"playback_rms":[-20.5,-21.0],"playback_peak":[-3.0,null,-4.0],"capture_rms":[-30.0,-31.0],"capture_peak":[-6.0,-7.0]}}"#;
         assert_eq!(
-            parse_levels(ok),
+            parse_reply(ok),
             Ok(Levels {
                 capture_peak: vec![-6.0, -7.0],
                 // a null (non-finite) level is dropped, as before
@@ -1215,21 +1197,36 @@ mod tests {
         );
         // an inactive engine may report no channels or no value at all
         for empty in [
-            r#"{"GetSignalLevels":{"result":"Ok","value":{"playback_rms":[],"playback_peak":[],"capture_rms":[],"capture_peak":[]}}}"#,
-            r#"{"GetSignalLevels":{"result":"Ok","value":null}}"#,
-            r#"{"GetSignalLevels":{"result":"Ok"}}"#,
+            r#"{"reply":"GetSignalLevels","result":"Ok","value":{"playback_rms":[],"playback_peak":[],"capture_rms":[],"capture_peak":[]}}"#,
+            r#"{"reply":"GetSignalLevels","result":"Ok","value":null}"#,
+            r#"{"reply":"GetSignalLevels","result":"Ok"}"#,
         ] {
-            assert_eq!(parse_levels(empty), Ok(Levels::default()), "{empty}");
+            assert_eq!(parse_reply(empty), Ok(Levels::default()), "{empty}");
         }
-        // errors must end the poll like any failed call, but never as a transport (`ws `) error
-        for bad in [
-            r#"{"GetSignalLevels":{"result":"Error","value":null}}"#,
-            r#"{"GetSignalLevels":{"result":{"Error":"not running"}}}"#,
-            r#"{"GetSignalLevels":{"result":"Error","value":"not running"}}"#,
-            r#"{"Invalid":{"result":"Error"}}"#,
-            "not json",
+    }
+
+    #[test]
+    fn replies_carry_a_value_or_the_engines_error() {
+        for (reply, expected) in [
+            (
+                r#"{"reply":"GetMute","result":"Ok","value":true}"#,
+                Ok(json!(true)),
+            ),
+            (r#"{"reply":"Stop","result":"Ok"}"#, Ok(Value::Null)),
+            (
+                r#"{"reply":"SetConfigJson","result":"ConfigReadError","message":"missing field"}"#,
+                Err("engine: ConfigReadError: missing field".into()),
+            ),
+            (
+                r#"{"reply":"SetVolume","result":"InvalidValueError"}"#,
+                Err("engine: InvalidValueError".into()),
+            ),
         ] {
-            let e = parse_levels(bad).unwrap_err();
+            assert_eq!(parse_reply::<Value>(reply), expected, "{reply}");
+        }
+        // what a v4 engine answers must fail too, but never as a transport (`ws `) error
+        for bad in [r#"{"Invalid":{"error":"unknown variant"}}"#, "not json"] {
+            let e = parse_reply::<Value>(bad).unwrap_err();
             assert!(!e.starts_with("ws "), "{bad}: {e}");
         }
     }
@@ -1292,8 +1289,8 @@ mod tests {
     fn underruns_are_counted_once_per_whole_line() {
         let log =
             std::env::temp_dir().join(format!("camillatap-underruns-{}.log", std::process::id()));
-        let line = "2026-12-21 13:24:01.933977 WARN [camillalib::coreaudio_backend::device] <src/coreaudio_backend/device.rs:483> Restarting playback after buffer underrun.\n";
-        let other = "2026-12-21 13:24:01.923363 WARN [camillalib::coreaudio_backend::device] <src/coreaudio_backend/device.rs:500> Playback interrupted, no data available.\n";
+        let line = "2026-12-22 13:24:01.923363 WARN [camilladsp::coreaudio_backend::device] <src/coreaudio_backend/device.rs:818> Playback interrupted, no data available.\n";
+        let other = "2026-12-22 13:24:01.933977 INFO [camilladsp::coreaudio_backend::device] <src/coreaudio_backend/device.rs:798> Restarting playback after buffer underrun.\n";
         // the last line is cut mid-word, as if camilladsp were still writing it
         let cut = line.len() - 10;
         std::fs::write(&log, format!("{other}{line}{other}{line}{}", &line[..cut])).unwrap();
