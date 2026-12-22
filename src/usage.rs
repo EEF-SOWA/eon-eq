@@ -41,19 +41,24 @@ impl Usage {
         self.seen = now;
     }
 
-    /// Two short rows, so the menu bar item stays narrow next to the notch.
+    /// Three short rows, so the menu bar item stays narrow next to the notch.
     pub fn title(&self) -> String {
         let dsp = self.dsp.map_or("–".into(), |d| format!("{d:.0}%"));
-        format!("CPU {:.0}% DSP {dsp}\nRAM {}M", self.cpu, self.ram >> 20)
+        format!("CPU {:.0}%\nRAM {}M\nDSP {dsp}", self.cpu, self.ram >> 20)
+    }
+
+    pub fn stats(&self) -> [(&'static str, String); 3] {
+        [
+            ("CPU", format!("{:.1}%", self.cpu)),
+            ("RAM", format!("{} MB", self.ram >> 20)),
+            ("DSP", self.dsp.map_or("–".into(), |d| format!("{d:.1}%"))),
+        ]
     }
 
     pub fn line(&self) -> String {
-        let dsp = self.dsp.map_or("–".into(), |d| format!("{d:.1}%"));
-        format!(
-            "CPU {:.1}% · RAM {} MB · DSP {dsp}",
-            self.cpu,
-            self.ram >> 20
-        )
+        self.stats()
+            .map(|(name, value)| format!("{name} {value}"))
+            .join(" · ")
     }
 }
 
@@ -152,9 +157,9 @@ mod tests {
             dsp: Some(1.26),
             ..Usage::default()
         };
-        assert_eq!(u.title(), "CPU 3% DSP 1%\nRAM 92M");
+        assert_eq!(u.title(), "CPU 3%\nRAM 92M\nDSP 1%");
         assert_eq!(u.line(), "CPU 2.8% · RAM 92 MB · DSP 1.3%");
         u.dsp = None;
-        assert_eq!(u.title(), "CPU 3% DSP –\nRAM 92M");
+        assert_eq!(u.title(), "CPU 3%\nRAM 92M\nDSP –");
     }
 }

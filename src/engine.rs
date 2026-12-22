@@ -982,7 +982,7 @@ fn run(
             last_config = None;
             drop_tap(&tap, &status);
             set_err(format!(
-                "Device sample rate changed ({reason}); set matching rates in Audio MIDI Setup, then press START"
+                "Device sample rate changed ({reason}); set matching rates in Audio MIDI Setup, then press Start"
             ));
         } else if !failed
             && let Ok(Some((state, reason))) = &polled

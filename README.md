@@ -7,7 +7,7 @@ System audio → process tap (`CamillaTap Input`) → camilladsp (AsyncSinc resa
 ## Setup
 1. Install `camilladsp` v4.x (found in PATH, `~/.local/bin`, `/opt/homebrew/bin` or `/usr/local/bin`).
 2. `./bundle.sh` and open `dist/CamillaTap.app`.
-3. Click **Grant Audio Capture…** and allow it. START stays disabled until it's granted. If you denied it, turn on CamillaTap in System Settings › Privacy & Security › Screen & System Audio Recording › System Audio Recording Only and click **Recheck**.
+3. Click **Grant Audio Capture…** and allow it. Start stays disabled until it's granted. If you denied it, turn on CamillaTap in System Settings › Privacy & Security › Screen & System Audio Recording › System Audio Recording Only and click **Recheck**.
 4. Pick the output device (it also becomes the macOS output), press **Start**.
 
 `bundle.sh` signs with a code-signing certificate named `Camilla Easy Local` when there is exactly one (or `CODESIGN_IDENTITY`), so the permission survives rebuilds. Without it the app is signed ad hoc and macOS may ask again after each build.
@@ -17,17 +17,17 @@ System audio → process tap (`CamillaTap Input`) → camilladsp (AsyncSinc resa
 - camilladsp stays muted until its own process is excluded from the tap, so it never hears itself. If that fails, processing stops with an error instead of feeding back.
 - **Stop** and **Quit** destroy the tap at once, so audio plays straight to the output again.
 - Call apps (FaceTime, Zoom, Discord, Teams, Slack, WhatsApp, Telegram, KakaoTalk and their helper processes) are excluded by default, so calls and anything else those apps play skip the EQ. One opened while the EQ runs is picked up within about 2 s.
-- **Undo** and **Redo** (Cmd+Z, Shift+Cmd+Z) cover EQ and preamp edits and preset loads, up to 100 steps until you quit. **Tools › Copy as EqAPO** puts the EQ on the clipboard as Equalizer APO text, which **Import** reads back.
+- **Undo** and **Redo** (Cmd+Z, Shift+Cmd+Z) cover EQ and preamp edits and preset loads, up to 100 steps until you quit. **More › Copy as EqAPO** puts the EQ on the clipboard as Equalizer APO text, which **Import** reads back.
 - With **Follow macOS default output** (default on) the output and sample rate track the macOS default output every 2 s.
 
 ## Menu bar
 The app lives in the menu bar only (`LSUIElement`). CPU, RAM and DSP load sit next to the icon: CPU (100% = one core) and memory add up CamillaTap and its camilladsp. The icon is amber while the EQ runs, grey when bypassed, and gets a red dot when Audio Capture isn't granted, processing is stopped, or the engine reports an error.
-Left-click opens a popover (status, output picker, mini EQ curve, meters, presets, EQ IN/BYPASSED and MUTE, Start/Stop, Full EQ, Troubleshooting, Quit). Right-click opens the native menu. Closing the window, Cmd+W and Cmd+Q only hide it. Start silently with `--background` or "Start hidden in menu bar".
+Left-click opens a popover (status, CPU/RAM/DSP, output picker, mini EQ curve, meters, presets, EQ on/Bypassed and Mute, Start/Stop, Full EQ, Troubleshooting, Quit). Right-click opens the native menu. Closing the window, Cmd+W and Cmd+Q only hide it. If the notch hides the icon, Cmd-drag it to the right. Start silently with `--background` or "Start hidden in menu bar".
 
 ## Engine
 Spawns `camilladsp -w -p 1235` and drives it over the websocket. `CAMILLA_TAP_PORT` picks another port, `CAMILLA_TAP_LOG` the log level (error/warn/info/debug/trace, default warn). An engine already on the port is attached read-only until Start; one left behind by a crash is killed on the next launch.
 
-Files live in `~/Library/Application Support/camilla-tap/`: `settings.json`, `camilladsp.log` (previous run: `camilladsp.prev.log`), `camilladsp.pid`, and `camillatap.yml` from Tools › Export config.
+Files live in `~/Library/Application Support/camilla-tap/`: `settings.json`, `camilladsp.log` (previous run: `camilladsp.prev.log`), `camilladsp.pid`, and `camillatap.yml` from More › Export config.
 
 ## Tests
 `cargo test` runs the unit tests. `cargo test -- --ignored camilladsp_accepts_generated_config` checks generated configs with `camilladsp -c`. The other ignored tests read real CoreAudio devices or create a live tap; run them by hand only. Quit CamillaTap before running `smoke_silent_engine` or `coreaudio_config_runs`: they replace its live tap, and they need Audio Capture permission for the terminal that runs them.

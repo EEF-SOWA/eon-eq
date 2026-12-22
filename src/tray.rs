@@ -560,7 +560,7 @@ fn redirect_ax_press(item: *mut c_void) {
     }
 }
 
-/// Gives the NSStatusItem `item`'s button a font small enough for two rows, with equal-width digits.
+/// Gives the NSStatusItem `item`'s button a font small enough for three rows, with equal-width digits.
 fn use_small_font(item: *mut c_void) {
     type SendFont = unsafe extern "C" fn(*mut c_void, *mut c_void, f64, f64) -> *mut c_void;
     type SendPtr = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
@@ -581,7 +581,7 @@ fn use_small_font(item: *mut c_void) {
         let font = send_font(
             objc_getClass(c"NSFont".as_ptr()),
             sel_registerName(c"monospacedDigitSystemFontOfSize:weight:".as_ptr()),
-            9.0,
+            8.0,
             MEDIUM,
         );
         send_ptr(button, sel_registerName(c"setFont:".as_ptr()), font);

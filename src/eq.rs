@@ -370,8 +370,8 @@ pub fn effective_preamp(s: &Settings) -> f64 {
 }
 
 /// The bands boost more than the preamp takes away, so loud passages would clip without the peak limiter.
-pub fn can_clip(s: &Settings) -> bool {
-    !s.bypass && effective_preamp(s) > auto_preamp(&s.bands, s.samplerate as f64)
+pub fn boost_exceeds_preamp(s: &Settings) -> bool {
+    effective_preamp(s) > auto_preamp(&s.bands, s.samplerate as f64)
 }
 
 /// Ringbuffer target fill: at least ~4 ms and two CoreAudio IO callbacks, clamped to the engine's
@@ -438,7 +438,7 @@ pub fn build_config_with_io(s: &Settings, io_frames: u32) -> Value {
         "filters": filters,
         "pipeline": [{"type": "Filter", "channels": [0, 1], "names": names}],
     });
-    if can_clip(s) {
+    if !s.bypass && boost_exceeds_preamp(s) {
         // one per channel: a single compressor sums the channels it monitors, which squashes mono by 6 dB;
         // each turns both channels down together, so the stereo image stays put
         for (ch, name) in ["limit_left", "limit_right"].into_iter().enumerate() {
@@ -1028,7 +1028,7 @@ mod engine_check {
             .collect();
         // the +2 dB bands with no preamp also put the peak limiter in the config
         s.auto_preamp = false;
-        assert!(can_clip(&s));
+        assert!(boost_exceeds_preamp(&s));
         let p = std::env::temp_dir().join("camillatap-check.yml");
         for chunksize in [1024, 256, 128, 64] {
             s.chunksize = chunksize;

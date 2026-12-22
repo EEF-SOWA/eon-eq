@@ -12,7 +12,7 @@ pub const SECTIONS: &[(&str, &[&str])] = &[
         "Audio Capture permission",
         &[
             "CamillaTap hears system audio through a Core Audio Process Tap (macOS 14.2+); no BlackHole or loopback driver is needed.",
-            "START stays disabled until the permission is granted. Click 'Grant Audio Capture...' and allow it in the prompt.",
+            "Start stays disabled until the permission is granted. Click 'Grant Audio Capture...' and allow it in the prompt.",
             "Denied earlier: turn on CamillaTap in System Settings > Privacy & Security > Screen & System Audio Recording > System Audio Recording Only, then click Recheck.",
         ],
     ),
@@ -22,13 +22,13 @@ pub const SECTIONS: &[(&str, &[&str])] = &[
             "Check Mute in the menu bar (M key).",
             "Pick your speakers or DAC as Output. CamillaTap also makes it the macOS default output.",
             "An amber hint about a virtual output (e.g. BlackHole 2ch) means macOS plays into a device nobody hears: pick a real output.",
-            "Red error 'Couldn't exclude camilladsp from process tap': processing stopped so it can't feed back into itself. Click START again.",
+            "Red error 'Couldn't exclude camilladsp from process tap': processing stopped so it can't feed back into itself. Click Start again.",
         ],
     ),
     (
         "Calls (FaceTime, Zoom, Discord, Teams, Slack, WhatsApp, Telegram, KakaoTalk)",
         &[
-            "With 'Exclude call apps' on (Audio setup), call audio skips the EQ and plays directly, so echo cancellation keeps working.",
+            "With 'Exclude call apps' on (Settings), call audio skips the EQ and plays directly, so echo cancellation keeps working.",
             "A call app opened while the EQ runs is picked up within about 2 s. Everything else that app plays skips the EQ too.",
         ],
     ),
@@ -36,13 +36,13 @@ pub const SECTIONS: &[(&str, &[&str])] = &[
         "Sample rate / changing the DAC",
         &[
             "With 'Follow macOS default output' on, Output and Sample rate track the macOS default output within 2 s.",
-            "After 'Device sample rate changed', set the rate you want in Audio MIDI Setup, then click START.",
+            "After 'Device sample rate changed', set the rate you want in Audio MIDI Setup, then click Start.",
         ],
     ),
     (
         "Clicks, dropouts, rising underruns or drifting Hz",
         &[
-            "Under heavy load, raise Audio setup > Buffer (chunksize) from 128 to 256 or 512.",
+            "Under heavy load, raise Settings > Buffer (chunksize) from 128 to 256 or 512.",
             "Check the engine log (previous run: camilladsp.prev.log):",
             "`~/Library/Application Support/camilla-tap/camilladsp.log`",
         ],
@@ -50,7 +50,7 @@ pub const SECTIONS: &[(&str, &[&str])] = &[
     (
         "USB DAC unplugged / Mac woke from sleep",
         &[
-            "After you press START, auto-recovery retries every 2 s.",
+            "After you press Start, auto-recovery retries every 2 s.",
             "Still silent after 5 s: click Stop Processing, then Start Processing in the menu bar.",
         ],
     ),
