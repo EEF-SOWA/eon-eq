@@ -140,7 +140,7 @@ fn engine_parent(ps: &str) -> Option<u32> {
     }
 }
 
-/// Kills an engine a previous run spawned but couldn't reap (SIGTERM, crash), so it isn't mistaken for a foreign one.
+/// Cleans up an engine and tap left behind by a crashed run; leaves both untouched when another CamillaTap owns them.
 fn kill_orphan(pidfile: &Path) {
     let Some(pid) = std::fs::read_to_string(pidfile)
         .ok()
@@ -164,6 +164,8 @@ fn kill_orphan(pidfile: &Path) {
         None => {}
     }
     let _ = std::fs::remove_file(pidfile);
+    // shortcut: a second instance on another CAMILLA_TAP_PORT has its own pidfile; add a shared lock if multi-port instances coexist
+    tap::destroy_leftovers(tap::TAP_AGGREGATE_UID, tap::TAP_AGGREGATE_NAME);
 }
 
 /// Underrun lines the engine appended to its log after byte `pos`, and the offset to continue from.
@@ -513,7 +515,7 @@ fn apply_tapped(
     };
     let created = tap_slot.lock().unwrap().is_none();
     if created {
-        let _ = tap::destroy_aggregate_by_uid(tap::TAP_AGGREGATE_UID);
+        tap::destroy_leftovers(tap::TAP_AGGREGATE_UID, tap::TAP_AGGREGATE_NAME);
         let apps = call_apps(exclude_call_apps);
         let exclude = match *excluded_cdsp {
             Some(obj) => exclusion_list(obj, &apps),
@@ -631,8 +633,6 @@ fn run(
     mut mute: bool,
     mut exclude_call_apps: bool,
 ) {
-    // an aggregate left behind by a crash would otherwise shadow ours by name
-    let _ = tap::destroy_aggregate_by_uid(tap::TAP_AGGREGATE_UID);
     // our camilladsp's process object once it's out of the tap; None until then and after it dies
     let mut excluded_cdsp: Option<ObjectId> = None;
     let mut ws: Option<Ws> = None;

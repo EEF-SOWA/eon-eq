@@ -45,8 +45,8 @@ const PID_TO_PROCESS: u32 = fourcc(b"id2p");
 const PROCESS_LIST: u32 = fourcc(b"prs#");
 const PROCESS_BUNDLE_ID: u32 = fourcc(b"pbid");
 const NOMINAL_RATE: u32 = fourcc(b"nsrt");
-const UID_TO_TAP: u32 = fourcc(b"uidt");
-const AGGREGATE_TAP_LIST: u32 = fourcc(b"tap#");
+const TAP_LIST: u32 = fourcc(b"tps#");
+const OBJECT_NAME: u32 = fourcc(b"lnam");
 const TAP_UID: u32 = fourcc(b"tuid");
 const TAP_DESCRIPTION: u32 = fourcc(b"tdsc");
 const SCOPE_GLOBAL: u32 = fourcc(b"glob");
@@ -140,8 +140,6 @@ unsafe extern "C" {
         key_callbacks: *const c_void,
         value_callbacks: *const c_void,
     ) -> CFTypeRef;
-    fn CFArrayGetCount(array: CFTypeRef) -> isize;
-    fn CFArrayGetValueAtIndex(array: CFTypeRef, index: isize) -> CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
 }
 
@@ -349,7 +347,6 @@ pub fn request_audio_capture_permission() -> TccStatus {
         let desc = TapDescription::global_excluding_unmuted(&[])?;
         desc.set_private(true);
         desc.set_name(PERMISSION_AGGREGATE_NAME);
-        let _ = destroy_aggregate_by_uid(PERMISSION_AGGREGATE_UID);
         let dev = TapDevice::create(
             &desc,
             &AggregateSpec {
@@ -488,52 +485,18 @@ pub fn process_objects_by_bundle_ids(bundle_ids: &[&str]) -> Vec<ObjectId> {
         .collect()
 }
 
-/// 'uidt': like `device_by_uid`, the qualifier is the address of the CFStringRef.
-fn tap_by_uid(uid: &str) -> Option<ObjectId> {
-    let cf = Cf::string(uid);
-    let qualifier: CFStringRef = cf.0;
-    get_q::<ObjectId, CFStringRef>(SYSTEM_OBJECT, UID_TO_TAP, SCOPE_GLOBAL, Some(&qualifier))
-        .ok()
-        .filter(|&id| id != 0)
-}
-
-/// 'tap#': the UIDs of the taps an aggregate lists; the getter hands us a +1 CFArray of CFStrings.
-fn aggregate_tap_uids(aggregate: ObjectId) -> Vec<String> {
-    let Ok(array) = get::<CFTypeRef>(aggregate, AGGREGATE_TAP_LIST, SCOPE_GLOBAL) else {
-        return Vec::new();
-    };
-    if array.is_null() {
-        return Vec::new();
+/// Destroys a leftover aggregate (`uid`) and any leftover taps named `tap_name` from a crashed run.
+pub fn destroy_leftovers(uid: &str, tap_name: &str) {
+    if let Some(id) = device_by_uid(uid) {
+        // SAFETY: plain call with a device id we looked up by UID
+        unsafe { AudioHardwareDestroyAggregateDevice(id) };
     }
-    let owned = Cf(array);
-    // SAFETY: `owned` is a live CFArray; each index is below its count and holds a CFString
-    unsafe {
-        (0..CFArrayGetCount(owned.0))
-            .filter_map(|i| cf_to_string(CFArrayGetValueAtIndex(owned.0, i)))
-            .collect()
+    for tap in get_ids(SYSTEM_OBJECT, TAP_LIST, SCOPE_GLOBAL) {
+        if get_string(tap, OBJECT_NAME).as_deref() == Some(tap_name) {
+            // SAFETY: plain call with a tap id from CoreAudio's tap list
+            unsafe { AudioHardwareDestroyProcessTap(tap) };
+        }
     }
-}
-
-/// Destroys an aggregate left behind by a crashed run, then the taps it listed (a SIGKILL leaves those too);
-/// Ok(false) when none has `uid`.
-pub fn destroy_aggregate_by_uid(uid: &str) -> Result<bool, String> {
-    let Some(id) = device_by_uid(uid) else {
-        return Ok(false);
-    };
-    let tap_uids = aggregate_tap_uids(id);
-    // SAFETY: plain call with a device id
-    check(
-        unsafe { AudioHardwareDestroyAggregateDevice(id) },
-        "AudioHardwareDestroyAggregateDevice",
-    )?;
-    for tap in tap_uids.iter().filter_map(|u| tap_by_uid(u)) {
-        // SAFETY: plain call with a tap id looked up by a UID our aggregate listed
-        check(
-            unsafe { AudioHardwareDestroyProcessTap(tap) },
-            "AudioHardwareDestroyProcessTap",
-        )?;
-    }
-    Ok(true)
 }
 
 /// An owned (+1) CATapDescription, released on drop.
@@ -832,10 +795,72 @@ mod tests {
         assert_eq!(size_of::<PropertyAddress>(), 12);
     }
 
+    /// Leaks a public tap+aggregate and a bare orphan tap under a test-only name, then verifies
+    /// `destroy_leftovers` removes both. Needs CoreAudio: `cargo test -- --ignored`.
     #[test]
-    fn tap_selectors_match_audio_hardware_h() {
-        assert_eq!(UID_TO_TAP, 0x7569_6474);
-        assert_eq!(AGGREGATE_TAP_LIST, 0x7461_7023);
+    #[ignore]
+    fn coreaudio_destroy_leftovers_removes_leaked_aggregate_and_taps() {
+        const UID: &str = "dev.local.camillatap.test.leftover";
+        const NAME: &str = "CamillaTap Leftover Test";
+        struct Cleanup;
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                destroy_leftovers(UID, NAME);
+            }
+        }
+        let taps_named = || {
+            get_ids(SYSTEM_OBJECT, TAP_LIST, SCOPE_GLOBAL)
+                .into_iter()
+                .filter(|&id| get_string(id, OBJECT_NAME).as_deref() == Some(NAME))
+                .collect::<Vec<_>>()
+        };
+
+        destroy_leftovers(UID, NAME);
+        let _cleanup = Cleanup;
+
+        let make_desc = || {
+            let desc = TapDescription::global_excluding_unmuted(&[]).expect("tap description");
+            desc.set_private(false);
+            desc.set_name(NAME);
+            desc
+        };
+        let dev = TapDevice::create(
+            &make_desc(),
+            &AggregateSpec {
+                uid: UID,
+                name: NAME,
+                private: false,
+                drift: false,
+                main_subdevice: None,
+            },
+        )
+        .expect("create leaked tap device");
+        let orphan = TapGuard::create(&make_desc()).expect("create leaked orphan tap");
+        std::mem::forget(dev);
+        std::mem::forget(orphan);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while device_by_uid(UID).is_none() || taps_named().len() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "leaked aggregate/taps did not appear"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        destroy_leftovers(UID, NAME);
+
+        // AudioHardwareDestroyAggregateDevice is asynchronous
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while device_by_uid(UID).is_some() || !taps_named().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "leftovers remained: agg={:?}, taps={:?}",
+                device_by_uid(UID),
+                taps_named()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 
     #[test]
