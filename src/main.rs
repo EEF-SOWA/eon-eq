@@ -4,6 +4,7 @@ mod eq;
 mod help;
 mod tap;
 mod tray;
+mod usage;
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Pos2, Rect, RichText,
@@ -718,6 +719,7 @@ struct Shared {
     allow_quit: bool,
     /// The menu bar icon exists; without it closing the window quits, since a hidden window couldn't come back.
     has_tray: bool,
+    usage: usage::Usage,
     mode: ViewMode,
     /// Tracked here because eframe doesn't report whether a hidden window is shown again.
     window_visible: bool,
@@ -779,6 +781,7 @@ impl Shared {
             mini_plot: PlotCache::default(),
             allow_quit: false,
             has_tray: false,
+            usage: usage::Usage::default(),
             mode: ViewMode::Full,
             window_visible: true,
             popover_opened_at: None,
@@ -927,6 +930,9 @@ impl Shared {
         if !st.connected {
             self.foreign_attached = false;
         }
+        let engine = self.engine.as_ref().and_then(Engine::child_pid);
+        let dsp = (st.connected && st.state == "Running").then_some(st.load);
+        self.usage.sample(engine, dsp);
         if self.tcc != tap::TccStatus::Granted {
             if self.tcc_requesting.load(Ordering::SeqCst) {
                 // read it again right after the request returns
@@ -2420,9 +2426,6 @@ impl Shared {
                 if let Some(level) = st.buffer_level {
                     parts.push((format!("buf {level}"), INK_DIM));
                 }
-                if st.state == "Running" {
-                    parts.push((format!("{:.1}%", st.load), INK_DIM));
-                }
                 if st.underruns > 0 {
                     parts.push((format!("underruns {}", st.underruns), INK_DIM));
                 }
@@ -2439,6 +2442,14 @@ impl Shared {
                 ui.label(job);
             }
         });
+        ui.label(
+            RichText::new(self.usage.line())
+                .font(mono(11.5))
+                .color(INK_DIM),
+        )
+        .on_hover_text(
+            "CPU (100% = one core) and memory of CamillaTap plus its camilladsp, and the load of the real-time DSP thread",
+        );
 
         // a foreign engine keeps its own output, so the pick would do nothing until Start
         let picker = ui.add_enabled_ui(!self.foreign_attached, |ui| {
@@ -2874,6 +2885,7 @@ fn main() -> eframe::Result {
                     t.update(
                         &st,
                         &sh.s,
+                        &sh.usage,
                         sh.running,
                         sh.foreign_attached,
                         sh.tcc == tap::TccStatus::Granted,

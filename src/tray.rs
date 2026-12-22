@@ -2,6 +2,7 @@
 
 use crate::engine::Status;
 use crate::eq::Settings;
+use crate::usage::Usage;
 use crate::{ACCENT, ERR, INK_DIM, db_text, start_disabled_reason};
 use std::ffi::{c_char, c_void};
 use std::sync::Mutex;
@@ -129,6 +130,7 @@ fn set_check(item: &CheckMenuItem, checked: bool) {
 
 struct Items {
     status: MenuItem,
+    usage: MenuItem,
     dbfs: MenuItem,
     presets: Vec<(String, CheckMenuItem)>,
     eq: CheckMenuItem,
@@ -139,6 +141,7 @@ struct Items {
 pub struct Tray {
     icon: TrayIcon,
     shown: IconState,
+    title: String,
     /// Preset names: the menu is rebuilt when they change.
     layout: Vec<String>,
     items: Items,
@@ -160,13 +163,16 @@ impl Tray {
             .map_err(|e| e.to_string())?;
         // VoiceOver presses the status button itself, whose tray-icon action only opens the menu on left click
         if let Some(item) = icon.ns_status_item() {
-            redirect_ax_press(&*item as *const _ as *mut c_void);
+            let item = &*item as *const _ as *mut c_void;
+            redirect_ax_press(item);
+            use_small_font(item);
         }
         let (menu, items) = build_menu(&[]);
         icon.set_menu(Some(Box::new(menu)));
         Ok(Tray {
             icon,
             shown,
+            title: String::new(),
             layout: Vec::new(),
             items,
         })
@@ -176,6 +182,7 @@ impl Tray {
         &mut self,
         st: &Status,
         s: &Settings,
+        usage: &Usage,
         running: bool,
         foreign: bool,
         tcc_ok: bool,
@@ -198,8 +205,14 @@ impl Tray {
             let _ = self.icon.set_icon(Some(icon(state)));
             self.shown = state;
         }
+        let title = usage.title();
+        if title != self.title {
+            self.icon.set_title(Some(&title));
+            self.title = title;
+        }
         let i = &self.items;
         set_text(&i.status, &status_line(st, running));
+        set_text(&i.usage, &usage.line());
         set_text(&i.dbfs, &dbfs_line(st));
         for (name, item) in &i.presets {
             set_check(item, *name == s.preset);
@@ -276,6 +289,7 @@ pub const QUIT: &str = "quit";
 fn build_menu(presets: &[String]) -> (Menu, Items) {
     let items = Items {
         status: MenuItem::new("Starting…", false, None),
+        usage: MenuItem::new(Usage::default().line(), false, None),
         dbfs: MenuItem::new(dbfs_line(&Status::default()), false, None),
         presets: presets
             .iter()
@@ -291,6 +305,7 @@ fn build_menu(presets: &[String]) -> (Menu, Items) {
     let menu = Menu::new();
     let sep = PredefinedMenuItem::separator;
     let _ = menu.append(&items.status);
+    let _ = menu.append(&items.usage);
     let _ = menu.append(&items.dbfs);
     let _ = menu.append(&sep());
     if !items.presets.is_empty() {
@@ -542,6 +557,34 @@ fn redirect_ax_press(item: *mut c_void) {
             sel_registerName(c"setAction:".as_ptr()),
             sel_registerName(c"press:".as_ptr()),
         );
+    }
+}
+
+/// Gives the NSStatusItem `item`'s button a font small enough for two rows, with equal-width digits.
+fn use_small_font(item: *mut c_void) {
+    type SendFont = unsafe extern "C" fn(*mut c_void, *mut c_void, f64, f64) -> *mut c_void;
+    type SendPtr = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
+    // NSFontWeightMedium
+    const MEDIUM: f64 = 0.23;
+    // SAFETY: objc_msgSend is called through the exact signatures of button,
+    // monospacedDigitSystemFontOfSize:weight: and setFont:
+    unsafe {
+        let send0: Send0 = std::mem::transmute::<unsafe extern "C" fn(), Send0>(objc_msgSend);
+        let send_font: SendFont =
+            std::mem::transmute::<unsafe extern "C" fn(), SendFont>(objc_msgSend);
+        let send_ptr: SendPtr =
+            std::mem::transmute::<unsafe extern "C" fn(), SendPtr>(objc_msgSend);
+        let button = send0(item, sel_registerName(c"button".as_ptr()));
+        if button.is_null() {
+            return;
+        }
+        let font = send_font(
+            objc_getClass(c"NSFont".as_ptr()),
+            sel_registerName(c"monospacedDigitSystemFontOfSize:weight:".as_ptr()),
+            9.0,
+            MEDIUM,
+        );
+        send_ptr(button, sel_registerName(c"setFont:".as_ptr()), font);
     }
 }
 

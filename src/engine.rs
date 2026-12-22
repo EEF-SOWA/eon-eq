@@ -89,6 +89,13 @@ pub struct Engine {
     fast_poll: Arc<AtomicBool>,
 }
 
+impl Engine {
+    /// Pid of the camilladsp we spawned, None while attached to someone else's.
+    pub fn child_pid(&self) -> Option<i32> {
+        self.child.lock().unwrap().as_ref().map(|c| c.id() as i32)
+    }
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
         // fade out through the engine's 400 ms mute ramp so quitting doesn't click
