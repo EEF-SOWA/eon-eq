@@ -10,7 +10,7 @@ use eframe::egui::{
     Sense, Shape, Stroke, TextStyle, Vec2, pos2,
 };
 use engine::{Cmd, Engine, Status};
-use eq::{Band, Kind, Settings};
+use eq::{Band, F_MAX, F_MIN, Kind, Settings};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,8 +40,6 @@ const PALETTE: [Color32; 8] = [
     Color32::from_rgb(0xa5, 0x9c, 0xf0),
     Color32::from_rgb(0xd4, 0x8f, 0xd6),
 ];
-const F_MIN: f64 = 20.0;
-const F_MAX: f64 = 20000.0;
 /// The graphs show ±15 dB.
 const DB_RANGE: f64 = 15.0;
 const GRAB_PX: f32 = 14.0;
@@ -72,7 +70,7 @@ const METER_SCALE: [(f32, &str); 8] = [
 const ZONES: [(f32, f32, Color32); 3] = [(-60.0, -6.0, OK), (-6.0, -2.0, WARN), (-2.0, 0.0, ERR)];
 
 const POP_W: f32 = 330.0;
-/// Full editor size on first open and when it replaces the popover.
+/// Full editor size on first open and when it replaces the popover, also its minimum.
 const FULL_SIZE: [f32; 2] = [860.0, 500.0];
 /// Taller content scrolls between the status row and the footer, so the footer stays on even small screens.
 const POP_MAX_H: f32 = 560.0;
@@ -164,6 +162,36 @@ fn cap(text: &str) -> RichText {
         .font(strong(11.5))
         .color(INK_DIM)
         .extra_letter_spacing(0.8)
+}
+
+/// Label of the main START, STOP, EQ and MUTE buttons.
+fn big(text: &str, color: Color32) -> RichText {
+    RichText::new(text).font(strong(14.5)).color(color)
+}
+
+const EQ_TIP: &str = "A/B compare (B key). Bypass keeps the preamp so loudness stays matched.";
+const MUTE_TIP: &str = "Toggle mute (M key, 400 ms fade)";
+
+fn eq_button(bypass: bool, size: Vec2) -> egui::Button<'static> {
+    if bypass {
+        egui::Button::new(big("BYPASSED", WARN))
+            .fill(ACCENT_DIM)
+            .stroke(Stroke::new(1.0, WARN))
+    } else {
+        egui::Button::new(big("EQ IN", INK))
+    }
+    .min_size(size)
+}
+
+fn mute_button(mute: bool, size: Vec2) -> egui::Button<'static> {
+    if mute {
+        egui::Button::new(big("MUTED", ERR))
+            .fill(ERR_DIM)
+            .stroke(Stroke::new(1.0, ERR))
+    } else {
+        egui::Button::new(big("MUTE", INK))
+    }
+    .min_size(size)
 }
 
 fn theme(ctx: &egui::Context) {
@@ -434,6 +462,10 @@ fn data_dir() -> PathBuf {
     d
 }
 
+fn settings_path() -> PathBuf {
+    data_dir().join("settings.json")
+}
+
 /// Output devices that are loopbacks/aggregates or our own tap, never a sensible default for playback.
 fn is_virtual(name: &str) -> bool {
     name.contains("BlackHole")
@@ -631,7 +663,7 @@ struct Shared {
 
 impl Shared {
     fn new() -> Shared {
-        let (mut s, note, save_blocked) = eq::load_settings(&data_dir().join("settings.json"));
+        let (mut s, note, save_blocked) = eq::load_settings(&settings_path());
         eq::fit_bands(&mut s.bands);
         s.presets
             .values_mut()
@@ -694,7 +726,7 @@ impl Shared {
                 "Not saving: settings.json couldn't be read and would be overwritten".into();
             return true;
         }
-        match eq::save_settings(&data_dir().join("settings.json"), &self.s) {
+        match eq::save_settings(&settings_path(), &self.s) {
             Ok(()) => {
                 self.dirty_save = None;
                 true
@@ -720,11 +752,10 @@ impl Shared {
         if !io_probe_due(same_key, self.io_missed_at.map(|t| t.elapsed())) {
             return self.io_frames.unwrap_or(self.s.chunksize);
         }
-        // no fallback: 0 means the named device couldn't be read
-        let pb = audio::pair_io_buffer_size("", &key.0, 0);
-        let missed = !key.0.is_empty() && pb == 0;
+        let pb = audio::output_buffer_size(&key.0);
+        let missed = !key.0.is_empty() && pb.is_none();
         self.io_missed_at = missed.then(Instant::now);
-        let io_frames = pb.max(key.1);
+        let io_frames = pb.unwrap_or(0).max(key.1);
         self.io_frames = Some(io_frames);
         self.probed_for = Some(key);
         io_frames
@@ -1002,7 +1033,7 @@ impl Shared {
         ctx.request_repaint();
     }
 
-    /// Loads a saved preset, saves and applies it right away (one-click menu bar and popover actions).
+    /// Loads a saved preset, saves and applies it right away.
     fn load_named_preset(&mut self, name: &str) {
         if let Some(p) = self.s.presets.get(name).cloned() {
             self.s.load_preset(&p);
@@ -1062,7 +1093,7 @@ impl Shared {
                 V::Decorations(true),
                 V::WindowLevel(egui::WindowLevel::Normal),
                 V::Resizable(true),
-                V::MinInnerSize(Vec2::new(860.0, 500.0)),
+                V::MinInnerSize(FULL_SIZE.into()),
                 V::InnerSize(FULL_SIZE.into()),
             ] {
                 ctx.send_viewport_cmd(c);
@@ -1183,7 +1214,6 @@ impl Shared {
                 self.help_button(ui);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let big = |t: &str, c: Color32| RichText::new(t).font(strong(14.5)).color(c);
                 if self.running {
                     if ui
                         .add(egui::Button::new(big("STOP", INK)).min_size(Vec2::new(86.0, 30.0)))
@@ -1210,24 +1240,12 @@ impl Shared {
                         self.start();
                     }
                 }
-                let mut b = egui::Button::new(if self.s.bypass {
-                    big("BYPASSED", WARN)
-                } else {
-                    big("EQ IN", INK)
-                })
-                .min_size(Vec2::new(104.0, 30.0));
-                if self.s.bypass {
-                    b = b.fill(ACCENT_DIM).stroke(Stroke::new(1.0, WARN));
-                }
                 if ui
-                    .add(b)
-                    .on_hover_text(
-                        "A/B compare (B key). Bypass keeps the preamp so loudness stays matched.",
-                    )
+                    .add(eq_button(self.s.bypass, Vec2::new(104.0, 30.0)))
+                    .on_hover_text(EQ_TIP)
                     .clicked()
                 {
-                    self.s.bypass = !self.s.bypass;
-                    self.touch();
+                    self.toggle_bypass();
                 }
             });
         });
@@ -1288,19 +1306,11 @@ impl Shared {
             ],
             self.readout,
         );
-        let mut b = egui::Button::new(if self.s.mute {
-            RichText::new("MUTED").font(strong(14.5)).color(ERR)
-        } else {
-            RichText::new("MUTE").font(strong(14.5)).color(INK)
-        })
-        .min_size(Vec2::new(ui.available_width(), 30.0));
-        if self.s.mute {
-            b = b.fill(ERR_DIM).stroke(Stroke::new(1.0, ERR));
-        }
+        let b = mute_button(self.s.mute, Vec2::new(ui.available_width(), 30.0));
         let muted = ui
             .vertical_centered_justified(|ui| {
                 ui.add(b)
-                    .on_hover_text("Toggle mute (M key, 400 ms fade)")
+                    .on_hover_text(MUTE_TIP)
                     .on_disabled_hover_text(read_only)
                     .clicked()
             })
@@ -1308,9 +1318,15 @@ impl Shared {
         if muted && !self.foreign_attached {
             self.toggle_mute();
         }
+        self.clip_counter(ui, st, read_only);
+    }
+
+    /// Red clipped-sample count, shown once there is one; a click resets it.
+    fn clip_counter(&mut self, ui: &mut egui::Ui, st: &Status, read_only: &str) {
         if st.clipped > 0
             && ui
-                .add(
+                .add_enabled(
+                    !self.foreign_attached,
                     egui::Button::new(
                         RichText::new(format!("{} clipped samples — lower the preamp", st.clipped))
                             .small()
@@ -1324,6 +1340,11 @@ impl Shared {
         {
             self.send(Cmd::ResetClipped);
         }
+    }
+
+    fn toggle_bypass(&mut self) {
+        self.s.bypass = !self.s.bypass;
+        self.touch();
     }
 
     fn toggle_mute(&mut self) {
@@ -1488,15 +1509,10 @@ impl Shared {
         changed
     }
 
-    fn presets(&mut self, ui: &mut egui::Ui) -> bool {
-        let mut changed = false;
+    fn presets(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(cap("PRESET"));
-            let modified = self
-                .s
-                .presets
-                .get(&self.s.preset)
-                .is_some_and(|p| !p.matches(&self.s));
+            let modified = self.s.preset_modified();
             let shown = match (self.s.preset.as_str(), modified) {
                 ("", _) => "—".to_string(),
                 (n, true) => format!("{n} *"),
@@ -1509,12 +1525,7 @@ impl Shared {
                     let names: Vec<String> = self.s.presets.keys().cloned().collect();
                     for n in names {
                         if ui.selectable_label(self.s.preset == n, &n).clicked() {
-                            let p = self.s.presets[&n].clone();
-                            self.s.load_preset(&p);
-                            self.s.preset = n.clone();
-                            self.new_preset = n;
-                            self.selected = None;
-                            changed = true;
+                            self.load_named_preset(&n);
                         }
                     }
                 })
@@ -1553,7 +1564,6 @@ impl Shared {
                 self.persist();
             }
         });
-        changed
     }
 
     /// Response curve with draggable band handles. Returns true if the EQ changed.
@@ -1617,7 +1627,7 @@ impl Shared {
                 b.freq = (freq_of_x(r, p.x) * 10.0).round() / 10.0;
                 if b.kind.has_gain() {
                     // the graph's fixed Y range, capped at the gain field's +12 dB so they agree
-                    b.gain = (db_of_y(r, p.y).clamp(-15.0, 12.0) * 10.0).round() / 10.0;
+                    b.gain = (db_of_y(r, p.y).min(eq::GAIN_MAX) * 10.0).round() / 10.0;
                 }
                 changed = true;
             }
@@ -1627,7 +1637,9 @@ impl Shared {
                 && let Some(i) = self.selected
             {
                 let b = &mut self.s.bands[i];
-                b.q = ((b.q * (dy as f64 * 0.004).exp()).clamp(0.1, 20.0) * 100.0).round() / 100.0;
+                b.q = ((b.q * (dy as f64 * 0.004).exp()).clamp(eq::Q_MIN, eq::Q_MAX) * 100.0)
+                    .round()
+                    / 100.0;
                 scroll_q = true;
                 changed = true;
             }
@@ -1783,7 +1795,7 @@ impl Shared {
                             let mut edited = ui
                                 .add(
                                     egui::DragValue::new(&mut b.freq)
-                                        .range(10.0..=(fs / 2.0 - 100.0))
+                                        .range(eq::FREQ_MIN..=eq::freq_max(fs))
                                         .speed(fspeed)
                                         .suffix(" Hz")
                                         .max_decimals(1),
@@ -1794,7 +1806,7 @@ impl Shared {
                                 edited |= ui
                                     .add(
                                         egui::DragValue::new(&mut b.gain)
-                                            .range(-24.0..=12.0)
+                                            .range(eq::GAIN_MIN..=eq::GAIN_MAX)
                                             .speed(0.05)
                                             .suffix(" dB")
                                             .max_decimals(1),
@@ -1808,7 +1820,7 @@ impl Shared {
                             edited |= ui
                                 .add(
                                     egui::DragValue::new(&mut b.q)
-                                        .range(0.1..=20.0)
+                                        .range(eq::Q_MIN..=eq::Q_MAX)
                                         .speed(0.01)
                                         .prefix("Q ")
                                         .max_decimals(2),
@@ -2019,8 +2031,7 @@ impl Shared {
                 )
             });
             if b {
-                self.s.bypass = !self.s.bypass;
-                self.touch();
+                self.toggle_bypass();
             }
             if m && !self.foreign_attached {
                 self.toggle_mute();
@@ -2077,7 +2088,7 @@ impl Shared {
                 changed |= self.setup(ui, &st);
                 changed |= self.tools(ui);
                 ui.add_space(4.0);
-                changed |= self.presets(ui);
+                self.presets(ui);
                 if !self.note.is_empty() {
                     ui.label(RichText::new(&self.note).small().weak());
                 }
@@ -2099,7 +2110,7 @@ impl Shared {
                         changed |= ui
                             .add(
                                 egui::DragValue::new(&mut self.s.preamp)
-                                    .range(-30.0..=0.0)
+                                    .range(eq::PREAMP_MIN..=0.0)
                                     .speed(0.1)
                                     .suffix(" dB"),
                             )
@@ -2375,23 +2386,7 @@ impl Shared {
             &self.hold[1],
             self.readout[1].0,
         );
-        if st.clipped > 0
-            && ui
-                .add_enabled(
-                    !self.foreign_attached,
-                    egui::Button::new(
-                        RichText::new(format!("{} clipped samples — lower the preamp", st.clipped))
-                            .small()
-                            .color(ERR),
-                    )
-                    .frame(false),
-                )
-                .on_hover_text("Click to reset clip counter")
-                .on_disabled_hover_text(read_only)
-                .clicked()
-        {
-            self.send(Cmd::ResetClipped);
-        }
+        self.clip_counter(ui, st, read_only);
 
         let names: Vec<String> = self.s.presets.keys().cloned().collect();
         if names.is_empty() {
@@ -2401,11 +2396,7 @@ impl Shared {
                     .weak(),
             );
         } else {
-            let modified = self
-                .s
-                .presets
-                .get(&self.s.preset)
-                .is_some_and(|p| !p.matches(&self.s));
+            let modified = self.s.preset_modified();
             let mut pick = None;
             ui.horizontal_wrapped(|ui| {
                 for n in &names {
@@ -2437,40 +2428,20 @@ impl Shared {
 
         let (mut bypass, mut mute) = (false, false);
         ui.columns(2, |c| {
-            let big = |t: &str, color: Color32| RichText::new(t).font(strong(14.5)).color(color);
-            let mut b = egui::Button::new(if self.s.bypass {
-                big("BYPASSED", WARN)
-            } else {
-                big("EQ IN", INK)
-            })
-            .min_size(Vec2::new(c[0].available_width(), 34.0));
-            if self.s.bypass {
-                b = b.fill(ACCENT_DIM).stroke(Stroke::new(1.0, WARN));
-            }
+            let size = Vec2::new(c[0].available_width(), 34.0);
             bypass = c[0]
-                .add(b)
-                .on_hover_text(
-                    "A/B compare (B key). Bypass keeps the preamp so loudness stays matched.",
-                )
+                .add(eq_button(self.s.bypass, size))
+                .on_hover_text(EQ_TIP)
                 .clicked();
-            let mut m = egui::Button::new(if self.s.mute {
-                big("MUTED", ERR)
-            } else {
-                big("MUTE", INK)
-            })
-            .min_size(Vec2::new(c[1].available_width(), 34.0));
-            if self.s.mute {
-                m = m.fill(ERR_DIM).stroke(Stroke::new(1.0, ERR));
-            }
+            let m = mute_button(self.s.mute, size);
             mute = c[1]
                 .add_enabled(!self.foreign_attached, m)
-                .on_hover_text("Toggle mute (M key, 400 ms fade)")
+                .on_hover_text(MUTE_TIP)
                 .on_disabled_hover_text(read_only)
                 .clicked();
         });
         if bypass {
-            self.s.bypass = !self.s.bypass;
-            self.touch();
+            self.toggle_bypass();
         }
         if mute && !self.foreign_attached {
             self.toggle_mute();
@@ -2708,7 +2679,7 @@ fn main() -> eframe::Result {
             // an empty icon keeps the bundle's AppIcon.icns in the Dock
             .with_icon(Arc::new(egui::IconData::default()))
             .with_inner_size(FULL_SIZE)
-            .with_min_inner_size([860.0, 500.0])
+            .with_min_inner_size(FULL_SIZE)
             .with_visible(!hidden),
         // winit's default app menu binds Cmd+Q to terminate:, which would quit without stopping the engine
         event_loop_builder: Some(Box::new(|b| {

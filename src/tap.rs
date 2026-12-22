@@ -34,22 +34,22 @@ struct PropertyAddress {
     element: u32,
 }
 
-const fn fourcc(code: &[u8; 4]) -> u32 {
+pub const fn fourcc(code: &[u8; 4]) -> u32 {
     u32::from_be_bytes(*code)
 }
 
-const SYSTEM_OBJECT: ObjectId = 1;
-const DEFAULT_OUTPUT: u32 = fourcc(b"dOut");
+pub const SYSTEM_OBJECT: ObjectId = 1;
+pub const DEFAULT_OUTPUT: u32 = fourcc(b"dOut");
 const UID_TO_DEVICE: u32 = fourcc(b"uidd");
 const PID_TO_PROCESS: u32 = fourcc(b"id2p");
 const PROCESS_LIST: u32 = fourcc(b"prs#");
 const PROCESS_BUNDLE_ID: u32 = fourcc(b"pbid");
 const NOMINAL_RATE: u32 = fourcc(b"nsrt");
 const TAP_LIST: u32 = fourcc(b"tps#");
-const OBJECT_NAME: u32 = fourcc(b"lnam");
+pub const OBJECT_NAME: u32 = fourcc(b"lnam");
 const TAP_UID: u32 = fourcc(b"tuid");
 const TAP_DESCRIPTION: u32 = fourcc(b"tdsc");
-const SCOPE_GLOBAL: u32 = fourcc(b"glob");
+pub const SCOPE_GLOBAL: u32 = fourcc(b"glob");
 const ELEMENT_MAIN: u32 = 0;
 /// kAudioHardwareBadPropertySizeError, used when CoreAudio returns fewer bytes than the type needs.
 const BAD_SIZE: i32 = fourcc(b"!siz") as i32;
@@ -189,7 +189,7 @@ fn class(name: &CStr) -> Id {
 }
 
 /// "560947818 '!obj'" for four-char codes, else the plain number.
-pub fn status_text(status: i32) -> String {
+fn status_text(status: i32) -> String {
     let bytes = status.to_be_bytes();
     if bytes.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
         format!("{status} '{}'", String::from_utf8_lossy(&bytes))
@@ -353,8 +353,6 @@ pub fn request_audio_capture_permission() -> TccStatus {
                 uid: PERMISSION_AGGREGATE_UID,
                 name: PERMISSION_AGGREGATE_NAME,
                 private: true,
-                drift: false,
-                main_subdevice: None,
             },
         )?;
         // a later local, so the IOProc stops before the aggregate and tap go away
@@ -400,33 +398,53 @@ fn get_q<T, Q>(id: ObjectId, selector: u32, scope: u32, qualifier: Option<&Q>) -
     Ok(unsafe { value.assume_init() })
 }
 
-fn get<T>(id: ObjectId, selector: u32, scope: u32) -> Result<T, i32> {
+pub fn get<T>(id: ObjectId, selector: u32, scope: u32) -> Result<T, i32> {
     get_q::<T, ()>(id, selector, scope, None)
 }
 
-/// A property holding packed AudioObjectIDs, read into u64 words so the buffer is suitably aligned.
-fn get_ids(id: ObjectId, selector: u32, scope: u32) -> Vec<ObjectId> {
+/// A variable-size property and its size in bytes, read into u64 words so struct data inside is 8-byte aligned.
+pub fn get_bytes(id: ObjectId, selector: u32, scope: u32) -> Option<(Vec<u64>, usize)> {
     let addr = address(selector, scope);
     let mut size = 0u32;
     // SAFETY: only writes the u32 size
     if unsafe { AudioObjectGetPropertyDataSize(id, &addr, 0, null(), &mut size) } != 0 {
-        return Vec::new();
+        return None;
     }
     let mut buf = vec![0u64; (size as usize).div_ceil(8)];
     // SAFETY: `buf` holds at least `size` bytes
     let status = unsafe {
         AudioObjectGetPropertyData(id, &addr, 0, null(), &mut size, buf.as_mut_ptr().cast())
     };
-    if status != 0 {
+    (status == 0).then_some((buf, size as usize))
+}
+
+/// A property holding packed AudioObjectIDs; empty when it can't be read.
+pub fn get_ids(id: ObjectId, selector: u32, scope: u32) -> Vec<ObjectId> {
+    let Some((buf, size)) = get_bytes(id, selector, scope) else {
         return Vec::new();
-    }
+    };
     // SAFETY: the u64 words hold `size` bytes of packed u32 ids
-    unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<ObjectId>(), size as usize / 4) }
-        .to_vec()
+    unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<ObjectId>(), size / 4) }.to_vec()
+}
+
+/// Sets a fixed-size global property; `what` names the change in the error.
+pub fn set<T>(id: ObjectId, selector: u32, value: &T, what: &str) -> Result<(), String> {
+    // SAFETY: passes a pointer to one `T` with its size
+    let status = unsafe {
+        AudioObjectSetPropertyData(
+            id,
+            &address(selector, SCOPE_GLOBAL),
+            0,
+            null(),
+            size_of::<T>() as u32,
+            (value as *const T).cast(),
+        )
+    };
+    check(status, what)
 }
 
 /// A CFString property; the getter hands us a +1 copy, released here.
-fn get_string(id: ObjectId, selector: u32) -> Option<String> {
+pub fn get_string(id: ObjectId, selector: u32) -> Option<String> {
     let s: CFStringRef = get(id, selector, SCOPE_GLOBAL).ok()?;
     if s.is_null() {
         return None;
@@ -625,19 +643,12 @@ impl TapGuard {
 
     /// 'tdsc': the data is the address of the CATapDescription pointer, sized as a pointer.
     pub fn set_description(&self, desc: &TapDescription) -> Result<(), String> {
-        let ptr: Id = desc.0;
-        // SAFETY: passes a pointer to one object pointer with its size
-        let status = unsafe {
-            AudioObjectSetPropertyData(
-                self.id,
-                &address(TAP_DESCRIPTION, SCOPE_GLOBAL),
-                0,
-                null(),
-                size_of::<Id>() as u32,
-                (&ptr as *const Id).cast(),
-            )
-        };
-        check(status, "set kAudioTapPropertyDescription")
+        set(
+            self.id,
+            TAP_DESCRIPTION,
+            &desc.0,
+            "set kAudioTapPropertyDescription",
+        )
     }
 }
 
@@ -652,32 +663,17 @@ pub struct AggregateSpec<'a> {
     pub uid: &'a str,
     pub name: &'a str,
     pub private: bool,
-    /// Drift-compensate the tap against the main sub-device's clock.
-    pub drift: bool,
-    /// Also the clock master; None makes a tap-only aggregate.
-    pub main_subdevice: Option<&'a str>,
 }
 
-/// Leaves "tapautostart" unset: the tap runs only while someone does IO on the aggregate.
+/// A tap-only aggregate. Leaves "tapautostart" unset: the tap runs only while someone does IO on the aggregate.
 fn aggregate_dictionary(spec: &AggregateSpec, tap_uid: &str) -> Cf {
-    let tap = Cf::dict(vec![
-        ("uid", Cf::string(tap_uid)),
-        ("drift", Cf::number(spec.drift.into())),
-    ]);
-    let mut pairs = vec![
+    let tap = Cf::dict(vec![("uid", Cf::string(tap_uid)), ("drift", Cf::number(0))]);
+    Cf::dict(vec![
         ("uid", Cf::string(spec.uid)),
         ("name", Cf::string(spec.name)),
         ("private", Cf::number(spec.private.into())),
         ("taps", Cf::array(vec![tap])),
-    ];
-    if let Some(sub) = spec.main_subdevice {
-        pairs.push((
-            "subdevices",
-            Cf::array(vec![Cf::dict(vec![("uid", Cf::string(sub))])]),
-        ));
-        pairs.push(("master", Cf::string(sub)));
-    }
-    Cf::dict(pairs)
+    ])
 }
 
 /// An aggregate device, destroyed on drop.
@@ -830,8 +826,6 @@ mod tests {
                 uid: UID,
                 name: NAME,
                 private: false,
-                drift: false,
-                main_subdevice: None,
             },
         )
         .expect("create leaked tap device");

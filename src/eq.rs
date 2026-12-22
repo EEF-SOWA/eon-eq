@@ -4,6 +4,23 @@ use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::path::Path;
 
+/// The response curves' frequency axis.
+pub const F_MIN: f64 = 20.0;
+pub const F_MAX: f64 = 20000.0;
+
+// what the editor offers and the engine config is held to
+pub const FREQ_MIN: f64 = 10.0;
+pub const GAIN_MIN: f64 = -24.0;
+pub const GAIN_MAX: f64 = 12.0;
+pub const Q_MIN: f64 = 0.1;
+pub const Q_MAX: f64 = 20.0;
+pub const PREAMP_MIN: f64 = -30.0;
+
+/// Highest band frequency at sample rate `fs`, just under Nyquist.
+pub fn freq_max(fs: f64) -> f64 {
+    (fs / 2.0 - 100.0).max(FREQ_MIN)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Kind {
     Peaking,
@@ -61,9 +78,9 @@ impl Band {
     /// Q <= 0 or a frequency at or past Nyquist (an old 48 kHz band after a switch to a 44.1 kHz output, a REW import).
     pub fn sane(&self, fs: f64) -> Band {
         Band {
-            freq: self.freq.clamp(10.0, (fs / 2.0 - 100.0).max(10.0)),
-            gain: self.gain.clamp(-24.0, 12.0),
-            q: self.q.clamp(0.1, 20.0),
+            freq: self.freq.clamp(FREQ_MIN, freq_max(fs)),
+            gain: self.gain.clamp(GAIN_MIN, GAIN_MAX),
+            q: self.q.clamp(Q_MIN, Q_MAX),
             ..self.clone()
         }
     }
@@ -145,6 +162,12 @@ impl Settings {
             auto_preamp: self.auto_preamp,
             preamp: self.preamp,
         }
+    }
+    /// The loaded preset exists and the EQ was edited since.
+    pub fn preset_modified(&self) -> bool {
+        self.presets
+            .get(&self.preset)
+            .is_some_and(|p| !p.matches(self))
     }
     pub fn load_preset(&mut self, p: &Preset) {
         (self.bands, self.auto_preamp, self.preamp) = (p.bands.clone(), p.auto_preamp, p.preamp);
@@ -309,7 +332,7 @@ pub fn response(bands: &[Band], fs: f64, points: usize) -> Vec<[f64; 2]> {
         .collect();
     (0..points)
         .map(|i| {
-            let f = 20.0 * 1000f64.powf(i as f64 / (points - 1) as f64);
+            let f = F_MIN * (F_MAX / F_MIN).powf(i as f64 / (points - 1) as f64);
             let w = 2.0 * PI * f / fs;
             [f, cs.iter().map(|c| mag_db(c, w)).sum()]
         })
@@ -341,7 +364,7 @@ pub fn effective_preamp(s: &Settings) -> f64 {
     if s.auto_preamp {
         auto_preamp(&s.bands, s.samplerate as f64)
     } else {
-        s.preamp.clamp(-30.0, 0.0)
+        s.preamp.clamp(PREAMP_MIN, 0.0)
     }
 }
 

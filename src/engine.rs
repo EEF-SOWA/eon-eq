@@ -12,17 +12,19 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tungstenite::{Message, WebSocket};
 
-/// Websocket port; CAMILLA_TAP_PORT overrides it (e.g. when another engine owns 1235).
+const DEFAULT_PORT: u16 = 1235;
+
+/// Websocket port; CAMILLA_TAP_PORT overrides it (e.g. when another engine owns the default).
 pub fn port() -> u16 {
     std::env::var("CAMILLA_TAP_PORT")
         .ok()
         .and_then(|p| p.parse().ok())
-        .unwrap_or(1235)
+        .unwrap_or(DEFAULT_PORT)
 }
 
 /// Engine log in `dir`; non-default ports get their own so two instances never share a log or pidfile.
 pub fn log_path(dir: &Path, port: u16) -> PathBuf {
-    if port == 1235 {
+    if port == DEFAULT_PORT {
         dir.join("camilladsp.log")
     } else {
         dir.join(format!("camilladsp-{port}.log"))
@@ -527,8 +529,6 @@ fn apply_tapped(
                 uid: tap::TAP_AGGREGATE_UID,
                 name: tap::TAP_AGGREGATE_NAME,
                 private: false,
-                drift: false,
-                main_subdevice: None,
             },
         )?;
         let mut slot = tap_slot.lock().unwrap();
@@ -764,7 +764,7 @@ fn run(
                     if ch.is_none() && last_spawn.elapsed() > Duration::from_secs(3) {
                         last_spawn = Instant::now();
                         match find_binary() {
-                            None => set_err("camilladsp not found in PATH or ~/.local/bin".into()),
+                            None => set_err("camilladsp not found in PATH, ~/.local/bin, /opt/homebrew/bin or /usr/local/bin".into()),
                             Some(bin) => {
                                 // keep the previous engine's log (crash, underruns) instead of truncating it;
                                 // an empty one (failed spawn) must not replace it
