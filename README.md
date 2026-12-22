@@ -29,4 +29,4 @@ Spawns `camilladsp -w -p 1235` and drives it over the websocket. `CAMILLA_TAP_PO
 Files live in `~/Library/Application Support/camilla-tap/`: `settings.json`, `camilladsp.log` (previous run: `camilladsp.prev.log`), `camilladsp.pid`, and `camillatap.yml` from Tools › Export config.
 
 ## Tests
-`cargo test` runs the unit tests. `cargo test -- --ignored camilladsp_accepts_generated_config` checks generated configs with `camilladsp -c`. The other ignored tests read real CoreAudio devices or create a live tap; run them by hand only.
+`cargo test` runs the unit tests. `cargo test -- --ignored camilladsp_accepts_generated_config` checks generated configs with `camilladsp -c`. The other ignored tests read real CoreAudio devices or create a live tap; run them by hand only. Quit CamillaTap before running `smoke_silent_engine` or `coreaudio_config_runs`: they replace its live tap, and they need Audio Capture permission for the terminal that runs them.
