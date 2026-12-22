@@ -21,10 +21,15 @@ const PERMISSION_AGGREGATE_NAME: &str = "CamillaTap Permission";
 /// Calls stay out of the EQ (and keep their own echo cancellation) when excluded from the tap.
 pub const CALL_APP_BUNDLE_IDS: &[&str] = &[
     "com.apple.FaceTime",
+    // plays FaceTime and iPhone call audio
+    "com.apple.avconferenced",
     "us.zoom.xos",
     "com.hnc.Discord",
     "com.microsoft.teams2",
     "com.tinyspeck.slackmacgap",
+    "net.whatsapp.WhatsApp",
+    "ru.keepcoder.Telegram",
+    "com.kakao.KakaoTalkMac",
 ];
 
 #[repr(C)]

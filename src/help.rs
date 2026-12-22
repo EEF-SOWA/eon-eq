@@ -26,10 +26,10 @@ pub const SECTIONS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "Calls (FaceTime, Zoom, Discord, Teams, Slack)",
+        "Calls (FaceTime, Zoom, Discord, Teams, Slack, WhatsApp, Telegram, KakaoTalk)",
         &[
             "With 'Exclude call apps' on (Audio setup), call audio skips the EQ and plays directly, so echo cancellation keeps working.",
-            "A call app opened after START is picked up at the next START or when you toggle the checkbox.",
+            "A call app opened while the EQ runs is picked up within about 2 s. Everything else that app plays skips the EQ too.",
         ],
     ),
     (

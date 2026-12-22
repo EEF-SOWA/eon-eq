@@ -395,8 +395,9 @@ fn exclusion_list(cdsp: ObjectId, call_apps: &[ObjectId]) -> Vec<ObjectId> {
     list
 }
 
-// shortcut: call apps are looked up when the tap is created or the toggle changes, so one launched later stays
-// in the EQ until the next Start or toggle; watch 'prs#' if that matters.
+/// How often running call apps are looked up again (a scan takes about 2 ms).
+const CALL_APP_SCAN: Duration = Duration::from_secs(2);
+
 fn call_apps(exclude: bool) -> Vec<ObjectId> {
     if exclude {
         tap::process_objects_by_bundle_ids(tap::CALL_APP_BUNDLE_IDS)
@@ -423,9 +424,9 @@ fn drop_tap(tap_slot: &Mutex<Option<TapDevice>>, status: &Mutex<Status>) {
 fn update_exclusions(
     tap_slot: &Mutex<Option<TapDevice>>,
     cdsp: ObjectId,
-    exclude_call_apps: bool,
+    call_apps: &[ObjectId],
 ) -> Result<(), String> {
-    let desc = tap_description(&exclusion_list(cdsp, &call_apps(exclude_call_apps)))?;
+    let desc = tap_description(&exclusion_list(cdsp, call_apps))?;
     let slot = tap_slot.lock().unwrap();
     let dev = slot.as_ref().ok_or("The process tap is gone")?;
     desc.set_uuid(&dev.tap_uid)?;
@@ -561,7 +562,9 @@ fn apply_tapped(
     if excluding {
         let excluded = wait_for_process_object(pid)
             .ok_or_else(|| "camilladsp has no CoreAudio process object".to_string())
-            .and_then(|obj| update_exclusions(tap_slot, obj, exclude_call_apps).map(|()| obj));
+            .and_then(|obj| {
+                update_exclusions(tap_slot, obj, &call_apps(exclude_call_apps)).map(|()| obj)
+            });
         match excluded {
             Ok(obj) => *excluded_cdsp = Some(obj),
             Err(_) => {
@@ -635,6 +638,9 @@ fn run(
 ) {
     // our camilladsp's process object once it's out of the tap; None until then and after it dies
     let mut excluded_cdsp: Option<ObjectId> = None;
+    // call apps as of the last scan that changed the tap
+    let mut known_call_apps: Vec<ObjectId> = Vec::new();
+    let mut last_call_scan = Instant::now();
     let mut ws: Option<Ws> = None;
     let mut last_config: Option<String> = None;
     // commands left over after a reconnect folded the rest into its replay
@@ -887,7 +893,7 @@ fn run(
                     let active = tap.lock().unwrap().is_some();
                     match excluded_cdsp {
                         Some(obj) if active => {
-                            update_exclusions(&tap, obj, v).map(|()| Value::Null)
+                            update_exclusions(&tap, obj, &call_apps(v)).map(|()| Value::Null)
                         }
                         // the next tap is created with the new setting
                         _ => continue,
@@ -898,6 +904,18 @@ fn run(
                 Ok(_) => status.lock().unwrap().error.clear(),
                 Err(e) if e.starts_with("ws ") => failed = true,
                 Err(e) => set_err(e),
+            }
+        }
+        // a call app opened or quit since the last scan; a failed rewrite is retried at the next one
+        if exclude_call_apps
+            && last_call_scan.elapsed() >= CALL_APP_SCAN
+            && let Some(obj) = excluded_cdsp
+            && tap.lock().unwrap().is_some()
+        {
+            last_call_scan = Instant::now();
+            let apps = call_apps(true);
+            if apps != known_call_apps && update_exclusions(&tap, obj, &apps).is_ok() {
+                known_call_apps = apps;
             }
         }
         // a foreign engine doesn't write our log

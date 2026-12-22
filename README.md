@@ -16,7 +16,7 @@ System audio → process tap (`CamillaTap Input`) → camilladsp (preamp + 8-ban
 - Start creates a public global tap that mutes tapped audio at the source while it's read, plus a tap-only aggregate device `CamillaTap Input` (UID `dev.local.camillatap.tap`) that camilladsp captures from.
 - camilladsp stays muted until its own process is excluded from the tap, so it never hears itself. If that fails, processing stops with an error instead of feeding back.
 - **Stop** and **Quit** destroy the tap at once, so audio plays straight to the output again.
-- Call apps (FaceTime, Zoom, Discord, Teams, Slack and their helper processes) are excluded by default, so calls skip the EQ.
+- Call apps (FaceTime, Zoom, Discord, Teams, Slack, WhatsApp, Telegram, KakaoTalk and their helper processes) are excluded by default, so calls and anything else those apps play skip the EQ. One opened while the EQ runs is picked up within about 2 s.
 - With **Follow macOS default output** (default on) the output and sample rate track the macOS default output every 2 s.
 
 ## Menu bar
