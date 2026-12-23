@@ -387,11 +387,6 @@ pub fn target_level_with_io(chunksize: u32, samplerate: u32, io_frames: u32) -> 
         .clamp(chunksize, chunksize.saturating_mul(6))
 }
 
-/// Fixed rate-adjust interval for small chunks, where the buffer is shallowest.
-pub fn adjust_interval(chunksize: u32) -> Option<u32> {
-    (chunksize > 0 && chunksize <= 256).then_some(3)
-}
-
 /// Full CamillaDSP v5 config: the process tap aggregate in, the DAC out, preamp + biquads on both channels.
 /// Tests only; the app passes the devices' probed IO buffer to `build_config_with_io`.
 #[cfg(test)]
@@ -439,25 +434,19 @@ pub fn build_config_with_io(s: &Settings, io_frames: u32) -> Value {
         "pipeline": [{"type": "Filter", "channels": [0, 1], "names": names}],
     });
     if !s.bypass && boost_exceeds_preamp(s) {
-        // one per channel: a single compressor sums the channels it monitors, which squashes mono by 6 dB;
-        // each turns both channels down together, so the stereo image stays put
-        for (ch, name) in ["limit_left", "limit_right"].into_iter().enumerate() {
-            config["processors"][name] = json!({"type": "Compressor", "parameters": {
-                "channels": 2, "monitor_channels": [ch],
-                "attack": 0.001, "attack_unit": "s", "release": 0.15, "release_unit": "s", "threshold": -2.0, "factor": 20.0,
-            }});
-            if let Some(steps) = config["pipeline"].as_array_mut() {
-                steps.push(json!({"type": "Processor", "name": name}));
-            }
+        // delays the sound by the attack time, so it's already turned down when a peak arrives;
+        // a peak at exactly 0 dB counts as clipped on integer DAC formats
+        config["processors"]["limiter"] = json!({"type": "LookaheadLimiter", "parameters": {
+            "channels": 2, "limit": -0.1, "attack": 1.0, "attack_unit": "ms", "release": 150.0, "release_unit": "ms",
+        }});
+        if let Some(steps) = config["pipeline"].as_array_mut() {
+            steps.push(json!({"type": "Processor", "name": "limiter"}));
         }
     }
     // the default target is one chunk, which underran 16-18/min on sustained CoreAudio at chunksize 64
     if s.chunksize > 0 {
         config["devices"]["target_level"] =
             json!(target_level_with_io(s.chunksize, s.samplerate, io_frames));
-        if let Some(interval) = adjust_interval(s.chunksize) {
-            config["devices"]["adjust_interval_s"] = json!(interval);
-        }
     }
     config
 }
@@ -496,7 +485,10 @@ pub fn parse_rew(text: &str) -> (Vec<Band>, Option<f64>) {
     for line in text.lines() {
         let t: Vec<&str> = line.split_whitespace().collect();
         if t.first().is_some_and(|w| w.eq_ignore_ascii_case("preamp:")) {
-            preamp = t.get(1).and_then(|v| v.parse().ok());
+            preamp = t
+                .get(1)
+                .and_then(|v| v.parse().ok())
+                .filter(|v: &f64| v.is_finite());
             continue;
         }
         let Some(pos) = t.iter().position(|w| *w == "ON" || *w == "OFF") else {
@@ -524,7 +516,9 @@ pub fn parse_rew(text: &str) -> (Vec<Band>, Option<f64>) {
         };
         let Some(freq) = val("Fc") else { continue };
         // "BW Oct N" → Q = sqrt(2^N) / (2^N - 1)
-        let q = val("Q").or_else(|| val("Oct").map(|n| 2f64.powf(n).sqrt() / (2f64.powf(n) - 1.0)));
+        let q = val("Q")
+            .or_else(|| val("Oct").map(|n| 2f64.powf(n).sqrt() / (2f64.powf(n) - 1.0)))
+            .filter(|q| q.is_finite());
         bands.push(Band {
             on: t[pos] == "ON",
             kind,
@@ -770,6 +764,13 @@ mod tests {
         );
     }
 
+    /// JSON has no infinity: it saves as null, and settings.json with a null number doesn't load again.
+    #[test]
+    fn import_drops_infinite_numbers() {
+        let (b, pre) = parse_rew("Preamp: -inf dB\nFilter 1: ON PK Fc 100 Hz Gain 3 dB BW Oct 0");
+        assert_eq!((b[0].q, pre), (0.707, None));
+    }
+
     #[test]
     fn peak_limiter_runs_only_when_the_bands_outgrow_the_preamp() {
         let mut s = Settings {
@@ -786,17 +787,9 @@ mod tests {
         let c = build_config(&s);
         assert_eq!(
             c["pipeline"].as_array().unwrap()[1..],
-            [
-                json!({"type": "Processor", "name": "limit_left"}),
-                json!({"type": "Processor", "name": "limit_right"}),
-            ]
+            [json!({"type": "Processor", "name": "limiter"})]
         );
-        for (name, ch) in [("limit_left", 0), ("limit_right", 1)] {
-            assert_eq!(
-                c["processors"][name]["parameters"]["monitor_channels"],
-                json!([ch])
-            );
-        }
+        assert_eq!(c["processors"]["limiter"]["type"], "LookaheadLimiter");
         let limited = |s: &Settings| build_config(s).get("processors").is_some();
         // bypass, enough manual preamp, auto preamp and a cut-only EQ all stay untouched
         s.bypass = true;
@@ -832,17 +825,17 @@ mod tests {
     }
 
     #[test]
-    fn low_chunksize_tunes_rate_adjust() {
-        for (chunksize, samplerate, target, adjust) in [
-            (16, 48000, 96, Some(3)),
-            (64, 48000, 192, Some(3)),
-            (128, 48000, 256, Some(3)),
-            (256, 48000, 512, Some(3)),
-            (1024, 48000, 2048, None),
-            (64, 96000, 384, Some(3)),
-            (128, 96000, 384, Some(3)),
-            (256, 96000, 512, Some(3)),
-            (1024, 96000, 2048, None),
+    fn target_level_follows_chunksize_and_rate() {
+        for (chunksize, samplerate, target) in [
+            (16, 48000, 96),
+            (64, 48000, 192),
+            (128, 48000, 256),
+            (256, 48000, 512),
+            (1024, 48000, 2048),
+            (64, 96000, 384),
+            (128, 96000, 384),
+            (256, 96000, 512),
+            (1024, 96000, 2048),
         ] {
             let s = Settings {
                 chunksize,
@@ -853,11 +846,6 @@ mod tests {
             assert_eq!(
                 d["target_level"],
                 json!(target),
-                "{chunksize} at {samplerate}"
-            );
-            assert_eq!(
-                d.get("adjust_interval_s"),
-                adjust.as_ref().map(|a| json!(a)).as_ref(),
                 "{chunksize} at {samplerate}"
             );
         }

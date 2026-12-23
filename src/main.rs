@@ -1409,7 +1409,7 @@ impl Shared {
         let mut changed = false;
         let curves = self.curves.get(&self.s);
         let (pre, limiter) = (curves.pre, curves.can_clip && !self.s.bypass);
-        ui.label(cap("Preamp"));
+        let name = ui.label(cap("Preamp")).id;
         ui.horizontal(|ui| {
             changed |= ui
                 .checkbox(&mut self.s.auto_preamp, "Auto")
@@ -1428,6 +1428,7 @@ impl Shared {
                                 .speed(0.1)
                                 .suffix(" dB"),
                         )
+                        .labelled_by(name)
                         .on_hover_text("Manual preamp (-30 to 0 dB)")
                         .changed();
                 }
@@ -1513,21 +1514,14 @@ impl Shared {
                         .on_hover_text("Processing rate; follows the output device when you pick it or with Follow macOS default output");
                     ui.end_row();
                     ui.label("Buffer (chunksize)");
-                    let cs_tip = if eq::adjust_interval(self.s.chunksize).is_some() {
-                        let io_frames = self.io_frames.unwrap_or(self.s.chunksize);
-                        format!(
-                            "Frames per processing chunk; smaller means lower latency. Rate adjust \
-                             auto-tuned: target buffer {} frames at {} Hz (the larger of 4 ms and two \
-                             {io_frames}-frame IO buffers, at most 6 chunks), adjusted every 3 s. \
-                             Raise to 128-256 if underruns occur.",
-                            eq::target_level_with_io(self.s.chunksize, self.s.samplerate, io_frames),
-                            self.s.samplerate
-                        )
-                    } else {
-                        "Frames per processing chunk; smaller means lower latency. \
-                         Engine defaults for rate adjust."
-                            .to_string()
-                    };
+                    let io_frames = self.io_frames.unwrap_or(self.s.chunksize);
+                    let cs_tip = format!(
+                        "Frames per processing chunk; smaller means lower latency. Target buffer {} \
+                         frames at {} Hz (the larger of 4 ms and two {io_frames}-frame IO buffers, at \
+                         most 6 chunks). Raise it if underruns occur.",
+                        eq::target_level_with_io(self.s.chunksize, self.s.samplerate, io_frames),
+                        self.s.samplerate
+                    );
                     egui::ComboBox::from_id_salt("cs")
                         .selected_text(self.s.chunksize.to_string())
                         .show_ui(ui, |ui| {
@@ -2096,16 +2090,18 @@ fn knob(
     number: impl for<'a> FnOnce(egui::DragValue<'a>) -> egui::DragValue<'a>,
 ) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
+    let name = ui.horizontal(|ui| {
         // a number with a unit is taller than one without
         ui.set_min_height(27.0);
-        ui.label(cap(label));
+        let name = ui.label(cap(label)).id;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             changed |= ui
                 .add(number(egui::DragValue::new(value).range(range.clone())))
+                .labelled_by(name)
                 .on_hover_text(tip)
                 .changed();
         });
+        name
     });
     ui.spacing_mut().slider_width = ui.available_width();
     changed
@@ -2114,6 +2110,7 @@ fn knob(
                 .logarithmic(log)
                 .show_value(false),
         )
+        .labelled_by(name.inner)
         .on_hover_text(tip)
         .changed()
 }
@@ -3084,6 +3081,25 @@ fn main() -> eframe::Result {
 mod tests {
     use super::*;
     use egui::{Event, Key, Modifiers};
+
+    #[test]
+    fn voiceover_reads_the_name_of_a_knob() {
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        ctx.enable_accesskit();
+        let mut gain = 0.0;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            knob(ui, "Gain", "", &mut gain, -24.0..=12.0, false, |v| v);
+        });
+        // egui panics when texture uploads are dropped unseen
+        out.textures_delta.clear();
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+        for role in [egui::Role::SpinButton, egui::Role::Slider] {
+            let (_, node) = nodes.iter().find(|(_, n)| n.role() == role).unwrap();
+            let label = nodes.iter().find(|(id, _)| *id == node.labelled_by()[0]);
+            assert_eq!(label.unwrap().1.value(), Some("Gain"), "{role:?}");
+        }
+    }
 
     fn key(key: Key, pressed: bool, repeat: bool, modifiers: Modifiers) -> Event {
         Event::Key {
