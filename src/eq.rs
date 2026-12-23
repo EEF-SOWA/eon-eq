@@ -76,7 +76,7 @@ impl Default for Band {
 
 impl Band {
     /// The band as the engine runs it, held to the editor's ranges: camilladsp rejects the whole config for a
-    /// Q <= 0 or a frequency at or past Nyquist (an old 48 kHz band after a switch to a 44.1 kHz output, a REW import).
+    /// Q <= 0 or a frequency at or past Nyquist (an old 48 kHz band after a switch to a 44.1 kHz output, an import).
     pub fn sane(&self, fs: f64) -> Band {
         Band {
             freq: self.freq.clamp(FREQ_MIN, freq_max(fs)),
@@ -451,7 +451,7 @@ pub fn build_config_with_io(s: &Settings, io_frames: u32) -> Value {
     config
 }
 
-/// The EQ as Equalizer APO text, which `parse_rew` reads back.
+/// The EQ as Equalizer APO text, which `parse_apo` reads back.
 pub fn to_apo(s: &Settings) -> String {
     let mut text = format!(
         "Preamp: {} dB
@@ -477,9 +477,9 @@ pub fn to_apo(s: &Settings) -> String {
     text
 }
 
-/// Parses REW "Export filter settings as text" / Equalizer APO lines.
+/// Parses Equalizer APO lines.
 /// Returns the bands and the preamp line if present.
-pub fn parse_rew(text: &str) -> (Vec<Band>, Option<f64>) {
+pub fn parse_apo(text: &str) -> (Vec<Band>, Option<f64>) {
     let mut bands = Vec::new();
     let mut preamp = None;
     for line in text.lines() {
@@ -497,10 +497,10 @@ pub fn parse_rew(text: &str) -> (Vec<Band>, Option<f64>) {
         if !t[0].starts_with("Filter") {
             continue;
         }
-        // shortcut: every shelf variant imports as Q 0.707 (REW LS/HS are fixed-slope, LSC/HSC conventions differ);
+        // shortcut: shelves without a Q import as Q 0.707 (LS/HS are fixed-slope, LSC/HSC conventions differ);
         // approximate, map slope/corner exactly if shelf imports sound off.
         let kind = match t.get(pos + 1).copied().unwrap_or("") {
-            "PK" | "PEQ" | "Modal" => Kind::Peaking,
+            "PK" | "PEQ" => Kind::Peaking,
             "LS" | "LSC" | "LSQ" => Kind::Lowshelf,
             "HS" | "HSC" | "HSQ" => Kind::Highshelf,
             "LP" | "LPQ" => Kind::Lowpass,
@@ -581,11 +581,11 @@ mod tests {
     }
 
     #[test]
-    fn parses_rew_and_apo_lines() {
-        let txt = "Filter Settings file\n\nEqualiser: Generic\nFilter  1: ON  PK       Fc   63.0 Hz  Gain  -3.50 dB  Q  4.000\n\
+    fn parses_apo_lines() {
+        let txt = "# comment\n\nDevice: all\nFilter  1: ON  PK       Fc   63.0 Hz  Gain  -3.50 dB  Q  4.000\n\
                    Filter  2: OFF LS       Fc   105 Hz  Gain   2.0 dB\nFilter  3: ON  None\n\
                    Preamp: -6.2 dB\nFilter 4: ON HPQ Fc 25 Hz Q 0.5\nFilter 6: ON PEQ Fc 100 Hz Gain 1.0 dB BW Oct 1.0\nFilter 5: ON PK Fc x Hz Gain 1 dB Q 1";
-        let (b, pre) = parse_rew(txt);
+        let (b, pre) = parse_apo(txt);
         assert_eq!(pre, Some(-6.2));
         assert_eq!(b.len(), 4);
         assert!((b[3].q - std::f64::consts::SQRT_2).abs() < 1e-3);
@@ -633,7 +633,7 @@ mod tests {
             ),
             "{text}"
         );
-        let (bands, preamp) = parse_rew(&text);
+        let (bands, preamp) = parse_apo(&text);
         assert_eq!(bands, s.bands);
         assert_eq!(preamp, Some(effective_preamp(&s)));
     }
@@ -767,7 +767,7 @@ mod tests {
     /// JSON has no infinity: it saves as null, and settings.json with a null number doesn't load again.
     #[test]
     fn import_drops_infinite_numbers() {
-        let (b, pre) = parse_rew("Preamp: -inf dB\nFilter 1: ON PK Fc 100 Hz Gain 3 dB BW Oct 0");
+        let (b, pre) = parse_apo("Preamp: -inf dB\nFilter 1: ON PK Fc 100 Hz Gain 3 dB BW Oct 0");
         assert_eq!((b[0].q, pre), (0.707, None));
     }
 

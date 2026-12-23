@@ -1671,8 +1671,8 @@ impl Shared {
     fn more_menu(&mut self, ui: &mut egui::Ui) -> bool {
         let mut changed = false;
         if ui
-            .button("Import REW / EqAPO…")
-            .on_hover_text("Paste REW or Equalizer APO filter text (up to 8 bands)")
+            .button("Import EqAPO…")
+            .on_hover_text("Paste Equalizer APO filter text (up to 8 bands)")
             .clicked()
         {
             self.import_text = Some(String::new());
@@ -2442,22 +2442,22 @@ impl Shared {
             .show(&ctx, |ui| changed |= self.setup(ui, &st));
         self.show_settings = open;
 
-        // REW import window
+        // EqAPO import window
         if let Some(text) = &mut self.import_text {
             let mut open = true;
             let mut done = false;
-            egui::Window::new("Import REW / EqAPO filters")
+            egui::Window::new("Import EqAPO filters")
                 .open(&mut open)
                 .default_width(520.0)
                 .show(&ctx, |ui| {
-                    ui.label("In REW: EQ window › Export filter settings as text. Paste the file contents here:");
+                    ui.label("Paste Equalizer APO filter text here:");
                     ui.add(
                         egui::TextEdit::multiline(text)
                             .desired_rows(12)
                             .code_editor()
                             .desired_width(f32::INFINITY),
                     );
-                    let (mut bands, preamp) = eq::parse_rew(text);
+                    let (mut bands, preamp) = eq::parse_apo(text);
                     let more = if bands.len() > eq::N_BANDS {
                         " — only the first 8 are used"
                     } else {
