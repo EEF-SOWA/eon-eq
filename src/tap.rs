@@ -5,6 +5,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::mem::{MaybeUninit, size_of};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub type ObjectId = u32;
 type CFTypeRef = *const c_void;
@@ -51,6 +52,7 @@ const PROCESS_LIST: u32 = fourcc(b"prs#");
 const PROCESS_BUNDLE_ID: u32 = fourcc(b"pbid");
 const NOMINAL_RATE: u32 = fourcc(b"nsrt");
 const TAP_LIST: u32 = fourcc(b"tps#");
+const SERVICE_RESTARTED: u32 = fourcc(b"srst");
 pub const OBJECT_NAME: u32 = fourcc(b"lnam");
 const TAP_UID: u32 = fourcc(b"tuid");
 const TAP_DESCRIPTION: u32 = fourcc(b"tdsc");
@@ -74,6 +76,9 @@ type IoProc = unsafe extern "C" fn(
     *const c_void,
     *mut c_void,
 ) -> i32;
+
+type PropertyListener =
+    unsafe extern "C" fn(ObjectId, u32, *const PropertyAddress, *mut c_void) -> i32;
 
 #[link(name = "CoreAudio", kind = "framework")]
 unsafe extern "C" {
@@ -99,6 +104,12 @@ unsafe extern "C" {
         qualifier: *const c_void,
         size: u32,
         data: *const c_void,
+    ) -> i32;
+    fn AudioObjectAddPropertyListener(
+        id: ObjectId,
+        address: *const PropertyAddress,
+        listener: PropertyListener,
+        client_data: *mut c_void,
     ) -> i32;
     fn AudioHardwareCreateProcessTap(desc: *mut c_void, out_tap_id: *mut ObjectId) -> i32;
     fn AudioHardwareDestroyProcessTap(tap_id: ObjectId) -> i32;
@@ -506,6 +517,31 @@ pub fn process_objects_by_bundle_ids(bundle_ids: &[&str]) -> Vec<ObjectId> {
             get_string(p, PROCESS_BUNDLE_ID).is_some_and(|b| matches_bundle_id(&b, bundle_ids))
         })
         .collect()
+}
+
+/// coreaudiod restarted since the engine loop last looked, so every object id read before is stale.
+pub static COREAUDIO_RESTARTED: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" fn on_service_restarted(
+    _id: ObjectId,
+    _count: u32,
+    _addresses: *const PropertyAddress,
+    _client: *mut c_void,
+) -> i32 {
+    COREAUDIO_RESTARTED.store(true, Ordering::SeqCst);
+    0
+}
+
+/// Sets `COREAUDIO_RESTARTED` whenever coreaudiod restarts ('srst').
+pub fn watch_coreaudio_restarts() -> Result<(), String> {
+    let addr = address(SERVICE_RESTARTED, SCOPE_GLOBAL);
+    // SAFETY: the listener is a static function that ignores its client data
+    check(
+        unsafe {
+            AudioObjectAddPropertyListener(SYSTEM_OBJECT, &addr, on_service_restarted, null_mut())
+        },
+        "AudioObjectAddPropertyListener",
+    )
 }
 
 /// Destroys a leftover aggregate (`uid`) and any leftover taps named `tap_name` from a crashed run.

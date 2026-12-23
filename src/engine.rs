@@ -633,7 +633,19 @@ fn run(
     // state from the last full pass; camilladsp keeps reporting its last levels after Stop
     let mut running = false;
     let set_err = |e: String| status.lock().unwrap().error = e;
+    let _ = tap::watch_coreaudio_restarts();
     loop {
+        // the auto-restart below then makes a new tap without camilladsp in it
+        if tap::COREAUDIO_RESTARTED.swap(false, Ordering::SeqCst) {
+            let old = tap.lock().unwrap().take();
+            if old.is_some() {
+                // its ids may belong to someone else's devices now: destroy it by UID and name instead
+                std::mem::forget(old);
+                tap::destroy_leftovers(tap::TAP_AGGREGATE_UID, tap::TAP_AGGREGATE_NAME);
+                status.lock().unwrap().tap_active = false;
+            }
+            excluded_cdsp = None;
+        }
         if ws.is_none() {
             // the first pass after a (re)connect is a full one
             pass = 0;
@@ -1465,24 +1477,35 @@ mod tests {
         );
         e.tx.send(Cmd::Apply(crate::eq::build_config(&st).to_string()))
             .unwrap();
-        let t = Instant::now();
-        let s = loop {
-            let s = e.status.lock().unwrap().clone();
-            if s.state == "Running" || t.elapsed() > Duration::from_secs(8) {
-                break s;
-            }
-            thread::sleep(Duration::from_millis(100));
+        let tap_uid = || e.tap.lock().unwrap().as_ref().map(|t| t.tap_uid.clone());
+        // runs until the engine is up on a tap other than `old`
+        let runs_on_new_tap = |old: Option<String>| {
+            let t = Instant::now();
+            let s = loop {
+                let s = e.status.lock().unwrap().clone();
+                let new_tap = tap_uid().is_some_and(|uid| Some(uid) != old);
+                if (s.state == "Running" && new_tap) || t.elapsed() > Duration::from_secs(8) {
+                    break s;
+                }
+                thread::sleep(Duration::from_millis(100));
+            };
+            assert_ne!(tap_uid(), old);
+            assert_eq!(
+                s.state, "Running",
+                "err={} reason={}",
+                s.error, s.stop_reason
+            );
+            assert!(
+                s.error.is_empty() && s.stop_reason == "None",
+                "err={} reason={}",
+                s.error,
+                s.stop_reason
+            );
         };
-        assert_eq!(
-            s.state, "Running",
-            "err={} reason={}",
-            s.error, s.stop_reason
-        );
-        assert!(
-            s.error.is_empty() && s.stop_reason == "None",
-            "err={} reason={}",
-            s.error,
-            s.stop_reason
-        );
+        runs_on_new_tap(None);
+        // what the listener does when coreaudiod restarts
+        let old = tap_uid();
+        tap::COREAUDIO_RESTARTED.store(true, Ordering::SeqCst);
+        runs_on_new_tap(old);
     }
 }
