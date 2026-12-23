@@ -493,6 +493,11 @@ fn apply_tapped(
                 .into(),
         );
     };
+    // deleted from outside, by another copy of the app or in Audio MIDI Setup: forget it and make a new one
+    if tap::device_by_uid(tap::TAP_AGGREGATE_UID).is_none() {
+        std::mem::forget(tap_slot.lock().unwrap().take());
+        status.lock().unwrap().tap_active = false;
+    }
     let created = tap_slot.lock().unwrap().is_none();
     if created {
         tap::destroy_leftovers(tap::TAP_AGGREGATE_UID, tap::TAP_AGGREGATE_NAME);
@@ -1506,6 +1511,10 @@ mod tests {
         // what the listener does when coreaudiod restarts
         let old = tap_uid();
         tap::COREAUDIO_RESTARTED.store(true, Ordering::SeqCst);
+        runs_on_new_tap(old);
+        // another copy of the app starting up deletes our tap
+        let old = tap_uid();
+        tap::destroy_leftovers(tap::TAP_AGGREGATE_UID, tap::TAP_AGGREGATE_NAME);
         runs_on_new_tap(old);
     }
 }
