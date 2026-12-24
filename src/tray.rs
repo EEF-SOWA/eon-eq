@@ -6,9 +6,9 @@ use crate::tap::{MsgId, MsgSetBool, MsgSetId, class, msg, sel};
 use crate::usage::Usage;
 use crate::{ACCENT, ERR, INK_DIM, db_text, engine_error, engine_state, start_disabled_reason};
 use std::ffi::{c_char, c_void};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::{Arc, Mutex};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{
     Icon, MouseButton, MouseButtonState, Rect, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
@@ -140,16 +140,21 @@ fn icon(state: IconState, levels: [u8; 3]) -> Icon {
     Icon::from_rgba(rgba, ICON_W as u32, ICON_H as u32).expect("38x20 RGBA")
 }
 
-/// Sets text/checked/enabled only when they differ, so an idle menu costs no AppKit calls.
-fn set_text(item: &MenuItem, text: &str) {
-    if item.text() != text {
+/// Sets text/checked/enabled only when our cached value differs, avoiding AppKit FFI calls when idle.
+fn set_text(item: &MenuItem, cached: &mut String, text: &str) {
+    if cached != text {
         item.set_text(text);
+        cached.clear();
+        cached.push_str(text);
     }
 }
 
-fn set_check(item: &CheckMenuItem, checked: bool) {
-    if item.is_checked() != checked {
-        item.set_checked(checked);
+fn set_check(item: &CheckMenuItem, cached: &mut bool, checked: bool, force: bool) {
+    if force || *cached != checked {
+        if item.is_checked() != checked {
+            item.set_checked(checked);
+        }
+        *cached = checked;
     }
 }
 
@@ -164,6 +169,19 @@ struct Items {
     start: MenuItem,
 }
 
+#[derive(Default)]
+struct MenuCache {
+    status: String,
+    usage: String,
+    app: String,
+    dbfs: String,
+    start: String,
+    start_enabled: Option<bool>,
+    eq: bool,
+    mute: bool,
+    preset: String,
+}
+
 pub struct Tray {
     icon: TrayIcon,
     shown: (IconState, [u8; 3]),
@@ -171,6 +189,7 @@ pub struct Tray {
     /// Preset names: the menu is rebuilt when they change.
     layout: Vec<String>,
     items: Items,
+    cache: MenuCache,
 }
 
 impl Tray {
@@ -178,8 +197,15 @@ impl Tray {
         let shown = (IconState::Warning, [0; 3]);
         // the handler runs while AppKit still dispatches the press, so Control is read from that very event
         TrayIconEvent::set_event_handler(Some(|ev| {
-            CLICKS.lock().unwrap().record(ev, control_held)
+            if CLICKS.lock().unwrap().record(ev, control_held) {
+                wake_timer();
+            }
         }));
+        MenuEvent::set_event_handler(Some(Arc::new(|ev| {
+            MENU_DIRTY.store(true, Ordering::Release);
+            MENU_EVENTS.lock().unwrap().push(ev.id.0);
+            wake_timer();
+        })));
         let icon = TrayIconBuilder::new()
             .with_icon(icon(shown.0, shown.1))
             .with_tooltip("CamillaTap")
@@ -200,6 +226,7 @@ impl Tray {
             tooltip: String::new(),
             layout: Vec::new(),
             items,
+            cache: MenuCache::default(),
         })
     }
 
@@ -211,11 +238,18 @@ impl Tray {
         running: bool,
         tcc_ok: bool,
     ) {
-        let names: Vec<String> = s.presets.keys().cloned().collect();
-        if self.layout != names {
+        let presets_changed = self.layout.len() != s.presets.len()
+            || self
+                .layout
+                .iter()
+                .zip(s.presets.keys())
+                .any(|(a, b)| a != b);
+        if presets_changed {
+            let names: Vec<String> = s.presets.keys().cloned().collect();
             let (menu, items) = build_menu(&names);
             self.icon.set_menu(Some(Box::new(menu)));
             (self.items, self.layout) = (items, names);
+            self.cache = MenuCache::default();
         }
         let state = icon_state(
             running,
@@ -225,37 +259,47 @@ impl Tray {
             !st.error.is_empty(),
             tcc_ok,
         );
-        let shown = (state, bar_levels(usage.gauges().map(|g| g.2)));
+        let shown = (state, bar_levels(usage.fills()));
         if shown != self.shown {
             let _ = self.icon.set_icon(Some(icon(shown.0, shown.1)));
             self.shown = shown;
         }
         let tooltip = usage.line();
         if tooltip != self.tooltip {
-            let _ = self.icon.set_tooltip(Some(&tooltip));
-            self.tooltip = tooltip;
+            let _ = self.icon.set_tooltip(Some(tooltip));
+            self.tooltip.clear();
+            self.tooltip.push_str(tooltip);
         }
         let i = &self.items;
-        set_text(&i.status, &status_line(st, running));
-        set_text(&i.usage, &usage.line());
-        set_text(&i.app, &usage.app_line());
-        set_text(&i.dbfs, &dbfs_line(st));
-        for (name, item) in &i.presets {
-            set_check(item, *name == s.preset);
+        let c = &mut self.cache;
+        // muda toggles a clicked CheckMenuItem before emitting MenuEvent, so resync checkmarks after any menu click
+        let menu_dirty = MENU_DIRTY.swap(false, Ordering::AcqRel);
+        set_text(&i.status, &mut c.status, &status_line(st, running));
+        set_text(&i.usage, &mut c.usage, usage.line());
+        set_text(&i.app, &mut c.app, usage.app_line());
+        set_text(&i.dbfs, &mut c.dbfs, &dbfs_line(st));
+        if menu_dirty || c.preset != s.preset {
+            for (name, item) in &i.presets {
+                let checked = *name == s.preset;
+                if item.is_checked() != checked {
+                    item.set_checked(checked);
+                }
+            }
+            c.preset.clear();
+            c.preset.push_str(&s.preset);
         }
-        set_check(&i.eq, !s.bypass);
-        set_check(&i.mute, s.mute);
-        set_text(
-            &i.start,
-            if running {
-                "Stop Processing"
-            } else {
-                "Start Processing"
-            },
-        );
+        set_check(&i.eq, &mut c.eq, !s.bypass, menu_dirty);
+        set_check(&i.mute, &mut c.mute, s.mute, menu_dirty);
+        let start_label = if running {
+            "Stop Processing"
+        } else {
+            "Start Processing"
+        };
+        set_text(&i.start, &mut c.start, start_label);
         let can = running || start_disabled_reason(st.connected, &s.playback, tcc_ok).is_none();
-        if i.start.is_enabled() != can {
+        if c.start_enabled != Some(can) {
             i.start.set_enabled(can);
+            c.start_enabled = Some(can);
         }
     }
 
@@ -267,7 +311,20 @@ impl Tray {
         }
         last
     }
+
+    /// Drains queued menu item clicks.
+    pub fn take_menu_events() -> Vec<String> {
+        let mut q = MENU_EVENTS.lock().unwrap();
+        if q.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut *q)
+        }
+    }
 }
+
+static MENU_EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static MENU_DIRTY: AtomicBool = AtomicBool::new(false);
 
 /// Left-button state kept by tray-icon's event handler, which replaces its event channel.
 struct Clicks {
@@ -279,7 +336,8 @@ struct Clicks {
 
 impl Clicks {
     /// `ctrl` reads the modifiers of the event being dispatched; it's only asked on a left press.
-    fn record(&mut self, ev: TrayIconEvent, ctrl: impl FnOnce() -> bool) {
+    /// Returns true when a left click release was recorded.
+    fn record(&mut self, ev: TrayIconEvent, ctrl: impl FnOnce() -> bool) -> bool {
         if let TrayIconEvent::Click {
             rect,
             button: MouseButton::Left,
@@ -289,10 +347,14 @@ impl Clicks {
         {
             match button_state {
                 MouseButtonState::Down => self.ctrl_down = ctrl(),
-                MouseButtonState::Up if !self.ctrl_down => self.last = Some(rect),
+                MouseButtonState::Up if !self.ctrl_down => {
+                    self.last = Some(rect);
+                    return true;
+                }
                 MouseButtonState::Up => {}
             }
         }
+        false
     }
 }
 
@@ -527,6 +589,7 @@ static AX_PRESSED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn ax_press(_this: *mut c_void, _cmd: *mut c_void, _sender: *mut c_void) {
     AX_PRESSED.store(true, Ordering::Relaxed);
+    wake_timer();
 }
 
 /// A new object whose `press:` action records an accessibility press. Never released: NSButton holds its
@@ -596,6 +659,7 @@ unsafe extern "C" {
     static kCFRunLoopCommonModes: *const c_void;
     fn CFRelease(cf: *const c_void);
     fn CFRunLoopGetMain() -> *mut c_void;
+    fn CFRunLoopWakeUp(run_loop: *mut c_void);
     fn CFAbsoluteTimeGetCurrent() -> f64;
     fn CFRunLoopTimerCreate(
         allocator: *const c_void,
@@ -606,10 +670,26 @@ unsafe extern "C" {
         callout: extern "C" fn(*mut c_void, *mut c_void),
         context: *mut TimerContext,
     ) -> *mut c_void;
+    fn CFRunLoopTimerSetNextFireDate(timer: *mut c_void, fire_date: f64);
+    fn CFRunLoopTimerSetTolerance(timer: *mut c_void, tolerance: f64);
     fn CFRunLoopAddTimer(run_loop: *mut c_void, timer: *mut c_void, mode: *const c_void);
 }
 
 type Tick = Box<dyn FnMut()>;
+
+static TIMER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Fires the main run-loop timer right away so tray and menu clicks have zero polling latency.
+pub fn wake_timer() {
+    let timer = TIMER.load(Ordering::Acquire);
+    if !timer.is_null() {
+        // SAFETY: `timer` is the app-lifetime CFRunLoopTimer installed on the main run loop
+        unsafe {
+            CFRunLoopTimerSetNextFireDate(timer, CFAbsoluteTimeGetCurrent());
+            CFRunLoopWakeUp(CFRunLoopGetMain());
+        }
+    }
+}
 
 extern "C" fn fire(_timer: *mut c_void, info: *mut c_void) {
     // SAFETY: `info` is the leaked Tick from `every`, only touched on the main thread
@@ -638,6 +718,9 @@ pub fn every(secs: f64, f: impl FnMut() + 'static) {
             fire,
             &mut ctx,
         );
+        // let macOS coalesce idle timer wakeups for battery/CPU efficiency
+        CFRunLoopTimerSetTolerance(timer, (secs * 0.2).min(0.25));
+        TIMER.store(timer, Ordering::Release);
         CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
     }
 }

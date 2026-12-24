@@ -60,8 +60,22 @@ pub fn min_output_buffer_size(name: &str) -> Option<u32> {
 }
 
 /// Name of the macOS default output device (System Settings › Sound › Output).
+#[cfg(test)]
 pub fn default_output_name() -> Option<String> {
     get_string(crate::tap::default_output()?, OBJECT_NAME)
+}
+
+/// (id, name, nominal rate) of the macOS default output device in one `default_output()` lookup.
+pub fn default_output_info() -> (Option<ObjectId>, Option<String>, Option<u32>) {
+    let Some(id) = crate::tap::default_output() else {
+        return (None, None, None);
+    };
+    (Some(id), get_string(id, OBJECT_NAME), rounded_rate(id))
+}
+
+/// Nominal sample rate of a known CoreAudio device id without re-querying `dOut`.
+pub fn rate_of(id: ObjectId) -> Option<u32> {
+    rounded_rate(id)
 }
 
 /// Nominal rate ('nsrt') in whole Hz, None when unreadable or not positive.
@@ -77,6 +91,7 @@ pub fn device_sample_rate(name: &str) -> Option<u32> {
 }
 
 /// Nominal sample rate of the macOS default output device.
+#[cfg(test)]
 pub fn default_output_rate() -> Option<u32> {
     rounded_rate(crate::tap::default_output()?)
 }

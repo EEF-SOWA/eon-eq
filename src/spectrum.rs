@@ -5,6 +5,9 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 // shortcut: one 8192-point FFT (5.9 Hz bins at 48 kHz), upgrade to multi-resolution if the lows look stepped
 const N: usize = 8192;
+const HALF: usize = N / 2;
+const MASK: usize = N - 1;
+const _: () = assert!(N.is_power_of_two());
 /// The graph shows this many dB below full scale.
 pub const RANGE_DB: f32 = 90.0;
 /// Lifts the highs so music, which falls about this much per octave, reads flat.
@@ -31,10 +34,25 @@ impl Ring {
         }
     }
 
+    #[cfg(test)]
     pub fn push(&self, v: f32) {
         let i = self.pos.load(Ordering::Relaxed);
-        self.buf[i % N].store(v.to_bits(), Ordering::Relaxed);
+        self.buf[i & MASK].store(v.to_bits(), Ordering::Relaxed);
         self.pos.store(i.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Writes `count` mono samples produced by `sample` with one Release barrier at the end of the block.
+    #[inline]
+    pub fn push_block(&self, count: usize, mut sample: impl FnMut(usize) -> f32) {
+        if count == 0 {
+            return;
+        }
+        let mut i = self.pos.load(Ordering::Relaxed);
+        for frame in 0..count {
+            self.buf[i & MASK].store(sample(frame).to_bits(), Ordering::Relaxed);
+            i = i.wrapping_add(1);
+        }
+        self.pos.store(i, Ordering::Release);
     }
 
     pub fn set_rate(&self, hz: u32) {
@@ -42,21 +60,49 @@ impl Ring {
     }
 
     /// Oldest to newest into `out`; the write position it was read at.
+    #[cfg(test)]
     fn latest(&self, out: &mut [f32]) -> usize {
         let end = self.pos.load(Ordering::Acquire);
-        for (k, o) in out.iter_mut().enumerate() {
-            *o = f32::from_bits(self.buf[(end + k) % N].load(Ordering::Relaxed));
+        let start = end & MASK;
+        let first = N - start;
+        for (dst, src) in out[..first].iter_mut().zip(&self.buf[start..]) {
+            *dst = f32::from_bits(src.load(Ordering::Relaxed));
+        }
+        for (dst, src) in out[first..].iter_mut().zip(&self.buf[..start]) {
+            *dst = f32::from_bits(src.load(Ordering::Relaxed));
         }
         end
     }
+
+    /// Windowed real samples packed as even -> `re`, odd -> `im` for an N/2-point real-to-complex FFT.
+    fn latest_packed_windowed(
+        &self,
+        window: &[f32],
+        re: &mut [f32],
+        im: &mut [f32],
+        end: usize,
+    ) {
+        let start = end & MASK;
+        let mut idx = start;
+        let mut w = 0;
+        for k in 0..HALF {
+            let even = f32::from_bits(self.buf[idx].load(Ordering::Relaxed)) * window[w];
+            idx = (idx + 1) & MASK;
+            let odd = f32::from_bits(self.buf[idx].load(Ordering::Relaxed)) * window[w + 1];
+            idx = (idx + 1) & MASK;
+            re[k] = even;
+            im[k] = odd;
+            w += 2;
+        }
+    }
 }
 
-/// In-place radix-2 FFT; `tw[k]` is e^(-2πik/n) for k < n/2.
-fn fft(re: &mut [f32], im: &mut [f32], tw: &[(f32, f32)]) {
-    let n = re.len();
+/// In-place radix-2 FFT of length `m` (power of two); `tw` holds e^(-2πik/N) for k < N/2, strided by `N / len`.
+fn fft_radix2(re: &mut [f32], im: &mut [f32], tw: &[(f32, f32)]) {
+    let m = re.len();
     let mut j = 0;
-    for i in 1..n {
-        let mut bit = n >> 1;
+    for i in 1..m {
+        let mut bit = m >> 1;
         while j & bit != 0 {
             j ^= bit;
             bit >>= 1;
@@ -68,9 +114,9 @@ fn fft(re: &mut [f32], im: &mut [f32], tw: &[(f32, f32)]) {
         }
     }
     let mut len = 2;
-    while len <= n {
-        let (half, step) = (len / 2, n / len);
-        for start in (0..n).step_by(len) {
+    while len <= m {
+        let (half, step) = (len / 2, N / len);
+        for start in (0..m).step_by(len) {
             for k in 0..half {
                 let (c, s) = tw[k * step];
                 let (a, b) = (start + k, start + k + half);
@@ -84,31 +130,100 @@ fn fft(re: &mut [f32], im: &mut [f32], tw: &[(f32, f32)]) {
     }
 }
 
-/// Power (1.0 = a full-scale sine) at each of `points`' frequencies from the spectrum `power` (bins of `rate / N`
-/// Hz): the loudest bin a column covers, or a blend of its two neighbours where columns are narrower than a bin.
-fn columns(power: &[f32], rate: f32, points: &[[f64; 2]], out: &mut Vec<f32>) {
-    // a full-scale sine through the Hann window peaks at N/4
-    let full_scale = (N as f32 / 4.0).powi(2);
-    let bin = |f: f64| (f as f32 * N as f32 / rate).min(power.len() as f32 - 1.0);
-    out.clear();
-    out.extend((0..points.len()).map(|i| {
-        let f = points[i][0];
-        let lo = points
-            .get(i.wrapping_sub(1))
-            .map_or(f, |p| (p[0] * f).sqrt());
-        let hi = points.get(i + 1).map_or(f, |p| (p[0] * f).sqrt());
-        if f as f32 >= rate / 2.0 {
-            return 0.0;
+/// Power spectrum `|X[k]|^2` for k = 0..N/2 of an N-point real sequence packed into `(re, im)` (even/odd).
+/// Runs an N/2-point complex FFT and unpacks the conjugate-symmetric bins in one pass.
+fn rfft_power(re: &mut [f32], im: &mut [f32], tw: &[(f32, f32)], power: &mut [f32]) {
+    fft_radix2(re, im, tw);
+    let dc = re[0] + im[0];
+    power[0] = dc * dc;
+    let mid = HALF / 2;
+    // k = N/4: W_N^(N/4) = -i, so X[N/4] = re[N/4] - i*im[N/4]
+    power[mid] = re[mid] * re[mid] + im[mid] * im[mid];
+    for k in 1..mid {
+        let j = HALF - k;
+        let (rk, ik) = (re[k], im[k]);
+        let (rj, ij) = (re[j], im[j]);
+        // even part Z_e[k] and odd part Z_o[k]
+        let er = 0.5 * (rk + rj);
+        let ei = 0.5 * (ik - ij);
+        let or = 0.5 * (ik + ij);
+        let oi = 0.5 * (rj - rk);
+        let (c, s) = tw[k];
+        // W_N^k * Z_o[k]
+        let tr = or * c - oi * s;
+        let ti = or * s + oi * c;
+        let (xr, xi) = (er + tr, ei + ti);
+        power[k] = xr * xr + xi * xi;
+        // X[N/2 - k] = conj(Z_e[k] - W_N^k * Z_o[k])
+        let (yr, yi) = (er - tr, ei - ti);
+        power[j] = yr * yr + yi * yi;
+    }
+}
+
+/// Precomputed bin lookup for one graph column.
+#[derive(Clone, Copy)]
+enum ColBin {
+    AboveNyquist,
+    MaxRange(usize, usize),
+    Interp(usize, f32),
+}
+
+/// Cached column mapping and tilt for a fixed `(sample_rate, points)` grid.
+struct GridCache {
+    key: (u32, usize, u64, u64),
+    bins: Vec<ColBin>,
+    tilt: Vec<f32>,
+}
+
+impl GridCache {
+    fn build(rate: f32, points: &[[f64; 2]]) -> Self {
+        let key = grid_key(rate, points);
+        let max_bin = (HALF - 1) as f32;
+        let bin = |f: f64| (f as f32 * N as f32 / rate).min(max_bin);
+        let mut bins = Vec::with_capacity(points.len());
+        let mut tilt = Vec::with_capacity(points.len());
+        for i in 0..points.len() {
+            let f = points[i][0];
+            tilt.push(TILT_DB_OCT * (f as f32 / TILT_PIVOT_HZ).log2());
+            if f as f32 >= rate / 2.0 {
+                bins.push(ColBin::AboveNyquist);
+                continue;
+            }
+            let lo = points
+                .get(i.wrapping_sub(1))
+                .map_or(f, |p| (p[0] * f).sqrt());
+            let hi = points.get(i + 1).map_or(f, |p| (p[0] * f).sqrt());
+            let (a, b) = (bin(lo).ceil() as usize, bin(hi).floor() as usize);
+            if a <= b {
+                bins.push(ColBin::MaxRange(a, b));
+            } else {
+                let x = bin(f);
+                bins.push(ColBin::Interp(x.floor() as usize, x.fract()));
+            }
         }
-        let (a, b) = (bin(lo).ceil() as usize, bin(hi).floor() as usize);
-        let p = if a <= b {
-            power[a..=b].iter().copied().fold(0.0, f32::max)
-        } else {
-            let x = bin(f);
-            let (k, t) = (x.floor() as usize, x.fract());
-            power[k] * (1.0 - t) + power[(k + 1).min(power.len() - 1)] * t
+        Self { key, bins, tilt }
+    }
+}
+
+fn grid_key(rate: f32, points: &[[f64; 2]]) -> (u32, usize, u64, u64) {
+    let first = points.first().map_or(0, |p| p[0].to_bits());
+    let last = points.last().map_or(0, |p| p[0].to_bits());
+    (rate.to_bits(), points.len(), first, last)
+}
+
+/// Power (1.0 = a full-scale sine) at each column using precomputed bin lookups.
+fn columns_cached(power: &[f32], bins: &[ColBin], out: &mut Vec<f32>) {
+    // a full-scale sine through the Hann window peaks at N/4
+    const INV_FULL_SCALE: f32 = 1.0 / ((N as f32 / 4.0) * (N as f32 / 4.0));
+    let last = power.len() - 1;
+    out.clear();
+    out.extend(bins.iter().map(|&b| {
+        let p = match b {
+            ColBin::AboveNyquist => return 0.0,
+            ColBin::MaxRange(a, hi) => power[a..=hi].iter().copied().fold(0.0, f32::max),
+            ColBin::Interp(k, t) => power[k] * (1.0 - t) + power[(k + 1).min(last)] * t,
         };
-        p / full_scale
+        p * INV_FULL_SCALE
     }));
 }
 
@@ -118,6 +233,9 @@ pub struct Analyzer {
     tw: Vec<(f32, f32)>,
     re: Vec<f32>,
     im: Vec<f32>,
+    power: Vec<f32>,
+    grid: Option<GridCache>,
+    scratch: Vec<f32>,
     live: Vec<f32>,
     shown: Vec<f32>,
     seen: usize,
@@ -129,11 +247,14 @@ impl Analyzer {
         let angle = |k: usize| 2.0 * PI * k as f32 / N as f32;
         Analyzer {
             window: (0..N).map(|k| 0.5 - 0.5 * angle(k).cos()).collect(),
-            tw: (0..N / 2)
+            tw: (0..HALF)
                 .map(|k| (angle(k).cos(), -angle(k).sin()))
                 .collect(),
-            re: vec![0.0; N],
-            im: vec![0.0; N],
+            re: vec![0.0; HALF],
+            im: vec![0.0; HALF],
+            power: vec![0.0; HALF],
+            grid: None,
+            scratch: Vec::new(),
             live: Vec::new(),
             shown: Vec::new(),
             seen: 0,
@@ -145,7 +266,7 @@ impl Analyzer {
     /// response curve's points, so each value sits at a frequency the EQ gain is already known for.
     pub fn update(&mut self, ring: &Ring, points: &[[f64; 2]], dt: f32) {
         let rate = ring.rate.load(Ordering::Relaxed) as f32;
-        let pos = self.re_fill(ring);
+        let pos = ring.pos.load(Ordering::Acquire);
         self.stale = if pos == self.seen {
             self.stale + dt
         } else {
@@ -153,13 +274,15 @@ impl Analyzer {
         };
         if pos != self.seen && rate > 0.0 {
             self.seen = pos;
-            self.im.fill(0.0);
-            fft(&mut self.re, &mut self.im, &self.tw);
-            for k in 0..N / 2 {
-                self.re[k] = self.re[k] * self.re[k] + self.im[k] * self.im[k];
+            ring.latest_packed_windowed(&self.window, &mut self.re, &mut self.im, pos);
+            rfft_power(&mut self.re, &mut self.im, &self.tw, &mut self.power);
+            let key = grid_key(rate, points);
+            if self.grid.as_ref().is_none_or(|g| g.key != key) {
+                self.grid = Some(GridCache::build(rate, points));
             }
-            columns(&self.re[..N / 2], rate, points, &mut self.live);
-            self.smooth_and_tilt(points);
+            let grid = self.grid.as_ref().unwrap();
+            columns_cached(&self.power, &grid.bins, &mut self.scratch);
+            smooth_and_tilt(&self.scratch, &grid.tilt, &mut self.live);
         } else if self.stale > STALE_S {
             self.live.clear();
         }
@@ -167,37 +290,6 @@ impl Analyzer {
         self.shown.resize(points.len(), SILENT_DB);
         for (s, &l) in self.shown.iter_mut().zip(&self.live) {
             *s = l.max(*s - RELEASE_DB_S * dt);
-        }
-    }
-
-    /// Windowed samples into `re`; the ring position they end at.
-    fn re_fill(&mut self, ring: &Ring) -> usize {
-        let pos = ring.pos.load(Ordering::Acquire);
-        if pos != self.seen {
-            ring.latest(&mut self.re);
-            for (v, w) in self.re.iter_mut().zip(&self.window) {
-                *v *= w;
-            }
-        }
-        pos
-    }
-
-    /// `live` from power to dB: a 7-column triangle (about 1/6 octave) takes the grass off the highs, then the
-    /// tilt. Averaging power, not dB, keeps a lone tone within 7 dB of its level.
-    fn smooth_and_tilt(&mut self, points: &[[f64; 2]]) {
-        const W: [f32; 7] = [1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0];
-        let raw = self.live.clone();
-        for (i, v) in self.live.iter_mut().enumerate() {
-            let (mut sum, mut weight) = (0.0, 0.0);
-            for (k, w) in W.iter().enumerate() {
-                if let Some(d) = (i + k).checked_sub(3).and_then(|j| raw.get(j)) {
-                    sum += d * w;
-                    weight += w;
-                }
-            }
-            let octaves = (points[i][0] as f32 / TILT_PIVOT_HZ).log2();
-            // an overflow to inf would never fall again
-            *v = (10.0 * (sum / weight).log10()).clamp(SILENT_DB, 60.0) + TILT_DB_OCT * octaves;
         }
     }
 
@@ -212,15 +304,31 @@ impl Analyzer {
     }
 }
 
+/// `raw` (power) -> `out` (dB): a 7-column triangle (about 1/6 octave) takes the grass off the highs,
+/// then the precomputed tilt. Averaging power, not dB, keeps a lone tone within 7 dB of its level.
+fn smooth_and_tilt(raw: &[f32], tilt: &[f32], out: &mut Vec<f32>) {
+    const W: [f32; 7] = [1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0];
+    out.resize(raw.len(), SILENT_DB);
+    for (i, (dst, &t)) in out.iter_mut().zip(tilt).enumerate() {
+        let (mut sum, mut weight) = (0.0, 0.0);
+        for (k, &w) in W.iter().enumerate() {
+            if let Some(&d) = (i + k).checked_sub(3).and_then(|j| raw.get(j)) {
+                sum += d * w;
+                weight += w;
+            }
+        }
+        // an overflow to inf would never fall again
+        *dst = (10.0 * (sum / weight).log10()).clamp(SILENT_DB, 60.0) + t;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn tone(ring: &Ring, hz: f32, samples: usize) {
         ring.set_rate(48000);
-        for n in 0..samples {
-            ring.push((2.0 * PI * hz * n as f32 / 48000.0).sin());
-        }
+        ring.push_block(samples, |n| (2.0 * PI * hz * n as f32 / 48000.0).sin());
     }
 
     fn points() -> Vec<[f64; 2]> {
@@ -239,17 +347,67 @@ mod tests {
     }
 
     #[test]
+    fn ring_push_block_matches_push() {
+        let a = Ring::new();
+        let b = Ring::new();
+        for n in 0..N + 37 {
+            a.push(n as f32 * 0.25);
+        }
+        b.push_block(N - 13, |n| n as f32 * 0.25);
+        b.push_block(50, |n| (N - 13 + n) as f32 * 0.25);
+        let (mut oa, mut ob) = (vec![0.0; N], vec![0.0; N]);
+        assert_eq!(a.latest(&mut oa), b.latest(&mut ob));
+        assert_eq!(oa, ob);
+    }
+
+    #[test]
+    fn real_fft_matches_direct_dft_on_multi_tone_signal() {
+        let ring = Ring::new();
+        ring.set_rate(48000);
+        ring.push_block(N, |n| {
+            let t = n as f32 / 48000.0;
+            0.6 * (2.0 * PI * 440.0 * t).sin()
+                + 0.3 * (2.0 * PI * 3000.0 * t).cos()
+                + 0.1 * (2.0 * PI * 12000.0 * t).sin()
+        });
+        let mut a = Analyzer::new();
+        let pos = ring.pos.load(Ordering::Acquire);
+        ring.latest_packed_windowed(&a.window, &mut a.re, &mut a.im, pos);
+        rfft_power(&mut a.re, &mut a.im, &a.tw, &mut a.power);
+
+        // Compare against direct DFT at DC, Nyquist/2, and the three tone bins
+        let mut samples = vec![0.0; N];
+        ring.latest(&mut samples);
+        for (s, w) in samples.iter_mut().zip(&a.window) {
+            *s *= *w;
+        }
+        for k in [0usize, 1, 75, 512, 2048, HALF - 1] {
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            for (n, &x) in samples.iter().enumerate() {
+                let ang = -2.0 * std::f64::consts::PI * (k * n) as f64 / N as f64;
+                re += x as f64 * ang.cos();
+                im += x as f64 * ang.sin();
+            }
+            let expected = (re * re + im * im) as f32;
+            let tol = expected.abs() * 1e-4 + 1e-2;
+            assert!(
+                (a.power[k] - expected).abs() < tol,
+                "bin {k}: got {} expected {expected}",
+                a.power[k]
+            );
+        }
+    }
+
+    #[test]
     fn full_scale_sine_reads_0_dbfs_at_its_own_column() {
         let (ring, mut a, pts) = (Ring::new(), Analyzer::new(), points());
         tone(&ring, 1000.0, N);
-        a.re_fill(&ring);
-        a.im.fill(0.0);
-        fft(&mut a.re, &mut a.im, &a.tw);
-        let power: Vec<f32> = (0..N / 2)
-            .map(|k| a.re[k].powi(2) + a.im[k].powi(2))
-            .collect();
+        let pos = ring.pos.load(Ordering::Acquire);
+        ring.latest_packed_windowed(&a.window, &mut a.re, &mut a.im, pos);
+        rfft_power(&mut a.re, &mut a.im, &a.tw, &mut a.power);
+        let grid = GridCache::build(48000.0, &pts);
         let mut db = Vec::new();
-        columns(&power, 48000.0, &pts, &mut db);
+        columns_cached(&a.power, &grid.bins, &mut db);
         db.iter_mut().for_each(|p| *p = 10.0 * p.log10());
         let (i, peak) = db
             .iter()
@@ -290,7 +448,7 @@ mod tests {
         let pts = points();
         for bad in [f32::INFINITY, f32::NAN, 1e30, 3e38] {
             let (ring, mut a) = (Ring::new(), Analyzer::new());
-            let silence = |n: usize| (0..n).for_each(|_| ring.push(0.0));
+            let silence = |n: usize| ring.push_block(n, |_| 0.0);
             ring.set_rate(48000);
             silence(N / 2);
             ring.push(bad);

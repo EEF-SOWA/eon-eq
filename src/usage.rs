@@ -1,12 +1,12 @@
 //! CPU and memory of the whole Mac, plus CamillaTap's own and its camilladsp's DSP load, for the menu bar.
 
 use std::ffi::{c_char, c_void};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// Slow enough that reading the numbers doesn't show up in them.
-const EVERY: Duration = Duration::from_secs(2);
+pub const EVERY: Duration = Duration::from_secs(2);
 
-#[derive(Default)]
 pub struct Usage {
     /// Percent of one core, as Activity Monitor counts it.
     cpu: f32,
@@ -14,8 +14,9 @@ pub struct Usage {
     ram: u64,
     /// camilladsp's processing load in percent, while it runs.
     dsp: Option<f32>,
-    /// (pid, CPU ns since its start) at the last sample.
-    seen: Vec<(i32, u64)>,
+    /// (pid, CPU ns since its start) at the last sample (at most self + engine).
+    seen: [(i32, u64); 2],
+    seen_len: usize,
     at: Option<Instant>,
     /// Percent of the whole Mac.
     sys_cpu: f32,
@@ -24,29 +25,63 @@ pub struct Usage {
     mem_total: u64,
     /// Host CPU ticks at the last sample.
     ticks: Option<[u32; 4]>,
+    // Pre-formatted outputs updated only once per EVERY, avoiding per-frame allocations.
+    gauges: [(&'static str, String, f32); 3],
+    line: String,
+    app_line: String,
+}
+
+impl Default for Usage {
+    fn default() -> Self {
+        let mut u = Self {
+            cpu: 0.0,
+            ram: 0,
+            dsp: None,
+            seen: [(0, 0); 2],
+            seen_len: 0,
+            at: None,
+            sys_cpu: 0.0,
+            mem_used: 0,
+            mem_total: 0,
+            ticks: None,
+            gauges: [
+                ("CPU", String::new(), 0.0),
+                ("RAM", String::new(), 0.0),
+                ("DSP", String::new(), 0.0),
+            ],
+            line: String::new(),
+            app_line: String::new(),
+        };
+        u.refresh_cache();
+        u
+    }
 }
 
 impl Usage {
-    pub fn sample(&mut self, engine: Option<i32>, dsp: Option<f32>) {
+    /// Refreshes cached metrics when `EVERY` has elapsed; returns true if a new sample was taken.
+    pub fn sample(&mut self, engine: Option<i32>, dsp: Option<f32>) -> bool {
         let elapsed = self.at.map(|t| t.elapsed());
         if elapsed.is_some_and(|e| e < EVERY) {
-            return;
+            return false;
         }
         self.at = Some(Instant::now());
         self.dsp = dsp;
         self.ram = 0;
-        let mut now = Vec::new();
+        let mut now = [(0i32, 0u64); 2];
+        let mut len = 0;
         for pid in [Some(std::process::id() as i32), engine]
             .into_iter()
             .flatten()
         {
             if let Some((ns, bytes)) = process_usage(pid) {
-                now.push((pid, ns));
+                now[len] = (pid, ns);
+                len += 1;
                 self.ram += bytes;
             }
         }
-        self.cpu = elapsed.map_or(0.0, |e| cpu_percent(&self.seen, &now, e));
+        self.cpu = elapsed.map_or(0.0, |e| cpu_percent(&self.seen[..self.seen_len], &now[..len], e));
         self.seen = now;
+        self.seen_len = len;
         let ticks = host_cpu_ticks();
         self.sys_cpu = self
             .ticks
@@ -54,10 +89,16 @@ impl Usage {
             .map_or(0.0, |(before, now)| host_cpu_percent(before, now));
         self.ticks = ticks;
         (self.mem_used, self.mem_total) = memory();
+        self.refresh_cache();
+        true
     }
 
-    /// (label, text, fill 0..=1) for the whole Mac's CPU and RAM and the DSP load.
-    pub fn gauges(&self) -> [(&'static str, String, f32); 3] {
+    pub fn next_sample_in(&self) -> Duration {
+        self.at
+            .map_or(Duration::ZERO, |t| EVERY.saturating_sub(t.elapsed()))
+    }
+
+    fn refresh_cache(&mut self) {
         const GIB: f64 = (1u64 << 30) as f64;
         let fill = |f: f32| {
             if f.is_finite() {
@@ -66,38 +107,42 @@ impl Usage {
                 0.0
             }
         };
-        [
-            (
-                "CPU",
-                format!("{:.0}%", self.sys_cpu),
-                fill(self.sys_cpu / 100.0),
-            ),
+        let cpu_s = format!("{:.0}%", self.sys_cpu);
+        let ram_s = format!(
+            "{:.1}/{:.0} GB",
+            self.mem_used as f64 / GIB,
+            self.mem_total as f64 / GIB
+        );
+        let dsp_s = self.dsp.map_or_else(|| "–".into(), |d| format!("{d:.1}%"));
+        self.line = format!("CPU {cpu_s} · RAM {ram_s} · DSP {dsp_s}");
+        self.app_line = format!("CamillaTap CPU {:.1}% · {} MB", self.cpu, self.ram >> 20);
+        self.gauges = [
+            ("CPU", cpu_s, fill(self.sys_cpu / 100.0)),
             (
                 "RAM",
-                format!(
-                    "{:.1}/{:.0} GB",
-                    self.mem_used as f64 / GIB,
-                    self.mem_total as f64 / GIB
-                ),
+                ram_s,
                 fill((self.mem_used as f64 / self.mem_total as f64) as f32),
             ),
-            (
-                "DSP",
-                self.dsp.map_or("–".into(), |d| format!("{d:.1}%")),
-                fill(self.dsp.unwrap_or(0.0) / 100.0),
-            ),
-        ]
+            ("DSP", dsp_s, fill(self.dsp.unwrap_or(0.0) / 100.0)),
+        ];
     }
 
-    pub fn line(&self) -> String {
-        self.gauges()
-            .map(|(name, value, _)| format!("{name} {value}"))
-            .join(" · ")
+    /// (label, text, fill 0..=1) for the whole Mac's CPU and RAM and the DSP load.
+    pub fn gauges(&self) -> &[(&'static str, String, f32); 3] {
+        &self.gauges
+    }
+
+    pub fn fills(&self) -> [f32; 3] {
+        [self.gauges[0].2, self.gauges[1].2, self.gauges[2].2]
+    }
+
+    pub fn line(&self) -> &str {
+        &self.line
     }
 
     /// What CamillaTap and its engine cost by themselves.
-    pub fn app_line(&self) -> String {
-        format!("CamillaTap CPU {:.1}% · {} MB", self.cpu, self.ram >> 20)
+    pub fn app_line(&self) -> &str {
+        &self.app_line
     }
 }
 
@@ -172,7 +217,7 @@ struct RusageInfo {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Timebase {
     numer: u32,
     denom: u32,
@@ -195,60 +240,78 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+/// Cached process-lifetime host Mach port, avoiding repeated port refcount bumps and syscalls.
+fn host_port() -> u32 {
+    static HOST: OnceLock<u32> = OnceLock::new();
+    // SAFETY: returns the process's host send right once for the lifetime of the process
+    *HOST.get_or_init(|| unsafe { mach_host_self() })
+}
+
+/// Cached (total_ram_bytes, page_size_bytes): boot-time constants on macOS.
+fn host_mem_constants() -> (u64, u64) {
+    static CONSTS: OnceLock<(u64, u64)> = OnceLock::new();
+    *CONSTS.get_or_init(|| {
+        const SC_PAGESIZE: i32 = 29;
+        let mut total = 0u64;
+        let mut len = size_of::<u64>();
+        // SAFETY: reads hw.memsize into total and _SC_PAGESIZE once
+        let page = unsafe {
+            sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                (&raw mut total).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            );
+            sysconf(SC_PAGESIZE)
+        };
+        (total, page.max(0) as u64)
+    })
+}
+
+fn timebase() -> Option<Timebase> {
+    static TB: OnceLock<Option<Timebase>> = OnceLock::new();
+    *TB.get_or_init(|| {
+        let mut tb = Timebase::default();
+        // SAFETY: writes one Timebase struct
+        let ok = unsafe { mach_timebase_info(&mut tb) == 0 && tb.denom != 0 };
+        ok.then_some(tb)
+    })
+}
+
 /// The whole Mac's CPU ticks since boot: user, system, idle, nice.
 fn host_cpu_ticks() -> Option<[u32; 4]> {
     const HOST_CPU_LOAD_INFO: i32 = 3;
     let mut ticks = [0u32; 4];
     let mut count = 4;
     // SAFETY: the kernel writes at most `count` u32s into `ticks`
-    let ok = unsafe {
-        host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, &mut ticks, &mut count) == 0
-    };
+    let ok =
+        unsafe { host_statistics(host_port(), HOST_CPU_LOAD_INFO, &mut ticks, &mut count) == 0 };
     ok.then_some(ticks)
 }
 
 /// (used, total) RAM of the Mac in bytes; 0 for whatever can't be read.
 fn memory() -> (u64, u64) {
     const HOST_VM_INFO64: i32 = 4;
-    const SC_PAGESIZE: i32 = 29;
+    let (total, page) = host_mem_constants();
     let mut vm = VmStatistics64::default();
     let mut count = (size_of::<VmStatistics64>() / size_of::<u32>()) as u32;
-    let mut total = 0u64;
-    let mut len = size_of::<u64>();
-    // SAFETY: each call writes at most the size it's given into a matching struct or integer
-    let (ok, page) = unsafe {
-        sysctlbyname(
-            c"hw.memsize".as_ptr(),
-            (&raw mut total).cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        );
-        (
-            host_statistics64(mach_host_self(), HOST_VM_INFO64, &mut vm, &mut count) == 0,
-            sysconf(SC_PAGESIZE),
-        )
-    };
+    // SAFETY: writes at most `count` u32s into `vm`
+    let ok = unsafe { host_statistics64(host_port(), HOST_VM_INFO64, &mut vm, &mut count) == 0 };
     let pages = u64::from(vm.internal_page_count).saturating_sub(u64::from(vm.purgeable_count))
         + u64::from(vm.wire_count)
         + u64::from(vm.compressor_page_count);
-    let used = if ok {
-        pages.saturating_mul(page.max(0) as u64)
-    } else {
-        0
-    };
+    let used = if ok { pages.saturating_mul(page) } else { 0 };
     (used, total)
 }
 
 /// (CPU ns since start, physical footprint in bytes); None once the process is gone.
 fn process_usage(pid: i32) -> Option<(u64, u64)> {
     const RUSAGE_INFO_V0: i32 = 0;
+    let tb = timebase()?;
     let mut r = RusageInfo::default();
-    let mut tb = Timebase::default();
-    // SAFETY: both calls only write the struct they're given, laid out as in the SDK headers
-    let ok = unsafe {
-        proc_pid_rusage(pid, RUSAGE_INFO_V0, &mut r) == 0 && mach_timebase_info(&mut tb) == 0
-    };
+    // SAFETY: writes one RusageInfo matching the SDK header layout
+    let ok = unsafe { proc_pid_rusage(pid, RUSAGE_INFO_V0, &mut r) == 0 };
     // the times are in mach ticks, which aren't nanoseconds on Apple silicon
     ok.then(|| {
         let ns =
@@ -313,10 +376,12 @@ mod tests {
             mem_total: 16 << 30,
             ..Usage::default()
         };
+        u.refresh_cache();
         assert_eq!(u.line(), "CPU 23% · RAM 11.0/16 GB · DSP 1.3%");
         assert_eq!(u.app_line(), "CamillaTap CPU 2.8% · 92 MB");
         assert_eq!(u.gauges()[1].2, 0.6875);
         u.dsp = None;
+        u.refresh_cache();
         assert_eq!(u.gauges()[2], ("DSP", "–".into(), 0.0));
         assert_eq!(Usage::default().gauges()[1].2, 0.0);
     }

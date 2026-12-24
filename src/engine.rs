@@ -8,8 +8,8 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use tungstenite::{Message, WebSocket};
@@ -74,6 +74,7 @@ pub enum Cmd {
     ResetClipped,
     RefreshDevices,
     SetExcludeCallApps(bool),
+    Wake,
 }
 
 #[derive(Default, Clone)]
@@ -105,17 +106,23 @@ pub struct Engine {
     /// Our process tap, also dropped here on quit so system audio is never left muted.
     tap: Arc<Mutex<Option<OwnedTap>>>,
     stop: Arc<AtomicBool>,
-    /// Levels at ~60 Hz while the window shows a running engine; everything at ~10 Hz otherwise.
+    /// Levels at ~30 Hz while the window shows active audio; ~1 Hz while hidden/stopped.
     fast_poll: Arc<AtomicBool>,
     /// The tapped audio for the spectrum analyzer, filled while `analyze` is set and the engine runs.
     pub spectrum: Arc<Ring>,
     analyze: Arc<AtomicBool>,
+    /// Wakes the UI when engine state or audio activity changes while the UI is sleeping.
+    wake_ui: Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl Engine {
     /// Pid of the camilladsp we spawned, None while there is none.
     pub fn child_pid(&self) -> Option<i32> {
         self.child.lock().unwrap().as_ref().map(|c| c.id() as i32)
+    }
+
+    pub fn set_wake_ui(&self, f: impl Fn() + Send + Sync + 'static) {
+        let _ = self.wake_ui.set(Box::new(f));
     }
 }
 
@@ -185,12 +192,17 @@ fn kill_orphan(pidfile: &Path) {
 /// Underrun lines the engine appended to its log after byte `pos`, and the offset to continue from.
 /// A log shorter than `pos` was truncated or replaced, so it's read from the start.
 fn count_underruns(log: &Path, pos: u64) -> (u64, u64) {
+    // skip open+read when nothing was appended (the common case)
+    let Ok(meta) = std::fs::metadata(log) else {
+        return (0, pos);
+    };
+    let len = meta.len();
+    if len == pos {
+        return (0, pos);
+    }
     let mut buf = Vec::new();
-    let mut start = pos;
+    let start = if len < pos { 0 } else { pos };
     let read = std::fs::File::open(log).and_then(|mut f| {
-        if f.metadata()?.len() < pos {
-            start = 0;
-        }
         f.seek(SeekFrom::Start(start))?;
         f.read_to_end(&mut buf)
     });
@@ -233,6 +245,7 @@ fn fold_queued(
             Cmd::Apply(x) => (apply, stop) = (Some(x), false),
             Cmd::Stop => (*config, apply, stop) = (None, None, true),
             Cmd::Mute(m) => *mute = m,
+            Cmd::Wake => {}
             other => rest.push(other),
         }
     }
@@ -244,7 +257,7 @@ fn fold_queued(
 
 /// Whether a successful `cmd` takes the engine's error off the screen; these two say nothing about it.
 fn clears_error(cmd: &Cmd) -> bool {
-    !matches!(cmd, Cmd::Mute(_) | Cmd::ResetClipped)
+    !matches!(cmd, Cmd::Mute(_) | Cmd::ResetClipped | Cmd::Wake)
 }
 
 /// A loopback port nobody listens on right now.
@@ -295,15 +308,15 @@ fn connect(port: u16) -> Option<Ws> {
     let stream =
         TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(300))
             .ok()?;
+    let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
     let (mut ws, _) = tungstenite::client(format!("ws://127.0.0.1:{port}"), stream).ok()?;
     call(&mut ws, json!({"command": "GetVersion"})).ok()?;
     Some(ws)
 }
 
-/// Sends one command and returns the reply's text.
-fn send_text(ws: &mut Ws, msg: Message) -> Result<tungstenite::Utf8Bytes, String> {
-    ws.send(msg).map_err(|e| format!("ws send: {e}"))?;
+/// Reads the next text reply from `ws`, ignoring pings/pongs.
+fn read_text(ws: &mut Ws) -> Result<tungstenite::Utf8Bytes, String> {
     loop {
         match ws.read().map_err(|e| format!("ws read: {e}"))? {
             Message::Text(t) => return Ok(t),
@@ -312,6 +325,37 @@ fn send_text(ws: &mut Ws, msg: Message) -> Result<tungstenite::Utf8Bytes, String
         }
     }
 }
+
+/// Sends one command and returns the reply's text.
+fn send_text(ws: &mut Ws, msg: Message) -> Result<tungstenite::Utf8Bytes, String> {
+    ws.send(msg).map_err(|e| format!("ws send: {e}"))?;
+    read_text(ws)
+}
+
+/// Sends a batch of static commands in one TCP flush and returns their replies in order.
+fn send_pipeline<const M: usize>(
+    ws: &mut Ws,
+    cmds: [&'static str; M],
+) -> Result<[tungstenite::Utf8Bytes; M], String> {
+    for cmd in cmds {
+        ws.write(Message::Text(tungstenite::Utf8Bytes::from_static(cmd)))
+            .map_err(|e| format!("ws send: {e}"))?;
+    }
+    ws.flush().map_err(|e| format!("ws send: {e}"))?;
+    let mut out = Vec::with_capacity(M);
+    for _ in 0..M {
+        out.push(read_text(ws)?);
+    }
+    Ok(out.try_into().unwrap())
+}
+
+const CMD_LEVELS: &str = r#"{"command":"GetSignalLevels"}"#;
+const CMD_STATE: &str = r#"{"command":"GetState"}"#;
+const CMD_STOP_REASON: &str = r#"{"command":"GetStopReason"}"#;
+const CMD_LOAD: &str = r#"{"command":"GetProcessingLoad"}"#;
+const CMD_CLIPPED: &str = r#"{"command":"GetClippedSamples"}"#;
+const CMD_CAPTURE_RATE: &str = r#"{"command":"GetCaptureRate"}"#;
+const CMD_BUFFER_LEVEL: &str = r#"{"command":"GetBufferLevel"}"#;
 
 /// Sends one command and returns its `value`, or the engine's error text.
 fn call(ws: &mut Ws, msg: Value) -> Result<Value, String> {
@@ -358,13 +402,41 @@ fn numbers<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<f32>, D::Error> {
         .collect())
 }
 
-/// The ~60 Hz level poll: a fixed request and a typed reply, so it allocates no JSON tree either way.
+/// The fast level poll: a fixed request and a typed reply, so it allocates no JSON tree either way.
 fn signal_levels(ws: &mut Ws) -> Result<Levels, String> {
-    const GET_LEVELS: &str = r#"{"command":"GetSignalLevels"}"#;
     parse_reply(&send_text(
         ws,
-        Message::Text(tungstenite::Utf8Bytes::from_static(GET_LEVELS)),
+        Message::Text(tungstenite::Utf8Bytes::from_static(CMD_LEVELS)),
     )?)
+}
+
+fn levels_audible(levels: &Levels) -> bool {
+    levels
+        .capture_peak
+        .iter()
+        .chain(&levels.playback_peak)
+        .any(|&p| p > -60.0)
+}
+
+fn copy_vec(dst: &mut Vec<f32>, src: &[f32]) {
+    dst.clear();
+    dst.extend_from_slice(src);
+}
+
+fn set_str(dst: &mut String, src: &str) -> bool {
+    if dst == src {
+        return false;
+    }
+    dst.clear();
+    dst.push_str(src);
+    true
+}
+
+fn parse_stop_reason(reply: &str) -> Result<String, String> {
+    let v: Value = parse_reply(reply)?;
+    Ok(v.as_str()
+        .map(String::from)
+        .unwrap_or_else(|| v.to_string()))
 }
 
 fn optional_number<T: TryFrom<u64>>(reply: Result<Value, String>) -> Result<Option<T>, String> {
@@ -610,6 +682,8 @@ struct Applier {
     exclude_call_apps: bool,
     /// Our camilladsp's process object once it's out of the tap; None until then and after it dies.
     excluded_cdsp: Option<ObjectId>,
+    /// Call apps currently excluded from the live tap.
+    known_call_apps: Vec<ObjectId>,
     tap: Arc<Mutex<Option<OwnedTap>>>,
     child: Arc<Mutex<Option<Child>>>,
     status: Arc<Mutex<Status>>,
@@ -635,6 +709,7 @@ impl Applier {
         if tap::tcc_preflight() != TccStatus::Granted {
             drop_tap(&self.tap, &self.status);
             self.excluded_cdsp = None;
+            self.known_call_apps.clear();
             return Err(TCC_REQUIRED.into());
         }
         // only Engine::drop takes the child while its websocket is up
@@ -661,7 +736,7 @@ impl Applier {
             let apps = call_apps(self.exclude_call_apps);
             let exclude = match self.excluded_cdsp {
                 Some(obj) => exclusion_list(obj, &apps),
-                None => apps,
+                None => apps.clone(),
             };
             let dev = TapDevice::create(
                 &tap_description(&exclude)?,
@@ -680,6 +755,7 @@ impl Applier {
                 spectrum: None,
                 dev,
             });
+            self.known_call_apps = apps;
             self.status.lock().unwrap().tap_active = true;
         }
         // the slot lock is released here: Engine::drop needs it while we wait
@@ -708,17 +784,19 @@ impl Applier {
             return r;
         }
         if excluding {
+            let apps = call_apps(self.exclude_call_apps);
             let excluded = wait_for_process_object(pid)
                 .ok_or_else(|| "camilladsp has no CoreAudio process object".to_string())
-                .and_then(|obj| {
-                    update_exclusions(&self.tap, obj, &call_apps(self.exclude_call_apps))
-                        .map(|()| obj)
-                });
+                .and_then(|obj| update_exclusions(&self.tap, obj, &apps).map(|()| obj));
             match excluded {
-                Ok(obj) => self.excluded_cdsp = Some(obj),
+                Ok(obj) => {
+                    self.excluded_cdsp = Some(obj);
+                    self.known_call_apps = apps;
+                }
                 Err(e) => {
                     let _ = call(w, json!({"command": "Stop"}));
                     drop_tap(&self.tap, &self.status);
+                    self.known_call_apps.clear();
                     self.last_config = None;
                     let _ = call(w, json!({"command": "SetMute", "value": self.mute}));
                     return Err(format!("{EXCLUDE_FAILED} ({e})"));
@@ -751,11 +829,15 @@ fn record_apply(last_config: &mut Option<SavedConfig>, config: Config, r: &Resul
 
 impl Engine {
     pub fn set_fast_poll(&self, fast: bool) {
-        self.fast_poll.store(fast, Ordering::Relaxed);
+        if self.fast_poll.swap(fast, Ordering::Relaxed) != fast && fast {
+            let _ = self.tx.send(Cmd::Wake);
+        }
     }
 
     pub fn set_analyze(&self, on: bool) {
-        self.analyze.store(on, Ordering::Relaxed);
+        if self.analyze.swap(on, Ordering::Relaxed) != on {
+            let _ = self.tx.send(Cmd::Wake);
+        }
     }
 
     pub fn start(log: PathBuf, mute: bool, exclude_call_apps: bool) -> Engine {
@@ -768,12 +850,14 @@ impl Engine {
         let fast_poll = Arc::new(AtomicBool::new(false));
         let spectrum = Arc::new(Ring::new());
         let analyze = Arc::new(AtomicBool::new(false));
+        let wake_ui = Arc::new(OnceLock::new());
         let applier = Applier {
             last_config: None,
             failed: false,
             mute,
             exclude_call_apps,
             excluded_cdsp: None,
+            known_call_apps: Vec::new(),
             tap: tap.clone(),
             child: child.clone(),
             status: status.clone(),
@@ -781,7 +865,8 @@ impl Engine {
         };
         let f = fast_poll.clone();
         let scope = (spectrum.clone(), analyze.clone());
-        thread::spawn(move || run(rx, applier, f, scope, log));
+        let wake = wake_ui.clone();
+        thread::spawn(move || run(rx, applier, f, scope, wake, log));
         tx.send(Cmd::RefreshDevices).ok();
         Engine {
             tx,
@@ -792,6 +877,7 @@ impl Engine {
             fast_poll,
             spectrum,
             analyze,
+            wake_ui,
         }
     }
 }
@@ -807,13 +893,31 @@ fn sync_spectrum(tap_slot: &Mutex<Option<OwnedTap>>, ring: &Arc<Ring>, want: boo
     }
 }
 
-/// (full poll, next pass) for `pass`. Fast: levels every pass (~60 Hz), everything else every 6th (~10 Hz).
-/// Slow: everything every pass (~10 Hz), and the count restarts so going fast again begins with a full pass.
+const FAST_POLL_MS: u64 = 33;
+const SILENT_POLL_MS: u64 = 250;
+const IDLE_POLL_MS: u64 = 1000;
+/// Full diagnostics every 15th fast pass (~2 Hz at 33 ms); slow passes are always full.
+const FAST_FULL_EVERY: u32 = 15;
+/// After this much silence with the window open, drop from 30 Hz to 4 Hz until sound returns.
+const SILENT_AFTER: Duration = Duration::from_secs(2);
+
+/// (full poll, next pass) for `pass`. Fast: levels every pass (~30 Hz), everything else every 15th (~2 Hz).
+/// Slow: everything every pass (1 Hz hidden, 4 Hz silent), and the count restarts so going fast begins with a full pass.
 fn poll_step(pass: u32, fast: bool) -> (bool, u32) {
     if fast {
-        (pass.is_multiple_of(6), pass.wrapping_add(1))
+        (pass.is_multiple_of(FAST_FULL_EVERY), pass.wrapping_add(1))
     } else {
         (true, 0)
+    }
+}
+
+fn poll_sleep(fast: bool, silent: bool) -> Duration {
+    if !fast {
+        Duration::from_millis(IDLE_POLL_MS)
+    } else if silent {
+        Duration::from_millis(SILENT_POLL_MS)
+    } else {
+        Duration::from_millis(FAST_POLL_MS)
     }
 }
 
@@ -822,11 +926,15 @@ fn run(
     mut a: Applier,
     fast_poll: Arc<AtomicBool>,
     (spectrum, analyze): (Arc<Ring>, Arc<AtomicBool>),
+    wake_ui: Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>,
     log: PathBuf,
 ) {
     let status = a.status.clone();
-    // call apps as of the last scan that changed the tap
-    let mut known_call_apps: Vec<ObjectId> = Vec::new();
+    let notify_ui = || {
+        if let Some(f) = wake_ui.get() {
+            f();
+        }
+    };
     let mut last_call_scan = Instant::now();
     let mut ws: Option<Ws> = None;
     // of the engine we spawned last
@@ -837,15 +945,23 @@ fn run(
     // when the engine was spawned or its websocket broke
     let mut silent_since = Instant::now();
     let mut last_restart = Instant::now() - Duration::from_secs(10);
+    // when audio was last above -60 dBFS, so a silent open window drops to 4 Hz polling
+    let mut last_audible = Instant::now();
+    // whether the previous poll saw audio above -60 dBFS, so any silence->audio transition wakes the UI at once
+    let mut prev_audible = false;
     // an existing log belongs to an earlier run; only count what our engine appends
     let mut log_pos = std::fs::metadata(&log).map_or(0, |m| m.len());
     let mut underruns = 0;
-    // see poll_step; a (re)connect resets it to 0
+    // see poll_step; a (re)connect or Apply/Stop resets it to 0
     let mut pass: u32 = 0;
     // state from the last full pass; camilladsp keeps reporting its last levels after Stop
     let mut running = false;
-    let set_err = |e: String| status.lock().unwrap().error = e;
+    let set_err = |e: String| {
+        status.lock().unwrap().error = e;
+        notify_ui();
+    };
     let _ = tap::watch_coreaudio_restarts();
+    let process_watch_ok = tap::watch_process_list().is_ok();
     loop {
         // the auto-restart below then makes a new tap without camilladsp in it
         if tap::COREAUDIO_RESTARTED.swap(false, Ordering::SeqCst) {
@@ -857,10 +973,13 @@ fn run(
                 status.lock().unwrap().tap_active = false;
             }
             a.excluded_cdsp = None;
+            a.known_call_apps.clear();
         }
         if ws.is_none() {
             // the first pass after a (re)connect is a full one
             pass = 0;
+            running = false;
+            prev_audible = false;
             {
                 let mut st = status.lock().unwrap();
                 st.connected = false;
@@ -872,6 +991,7 @@ fn run(
                 st.capture_rms.clear();
                 st.playback_rms.clear();
             }
+            notify_ui();
             ws = port.and_then(connect);
             match &mut ws {
                 Some(w) => {
@@ -879,6 +999,7 @@ fn run(
                     st.connected = true;
                     st.error.clear();
                     drop(st);
+                    notify_ui();
                     let queued;
                     (pending, queued) =
                         fold_queued(rx.try_iter().collect(), &mut a.last_config, &mut a.mute);
@@ -936,22 +1057,31 @@ fn run(
         }
         let w = ws.as_mut().unwrap();
         let mut failed = false;
-        let fast = fast_poll.load(Ordering::Relaxed);
-        let full;
-        (full, pass) = poll_step(pass, fast);
+        let mut state_mutated = false;
         let mut cmds = std::mem::take(&mut pending);
         cmds.extend(rx.try_iter());
         drop_stale_applies(&mut cmds);
         for cmd in cmds {
+            if matches!(cmd, Cmd::Wake) {
+                continue;
+            }
             let clears = clears_error(&cmd);
             let r = match cmd {
                 Cmd::Apply(c) => {
+                    pass = 0;
+                    last_audible = Instant::now();
+                    prev_audible = false;
+                    state_mutated = true;
                     let r = a.apply(w, c);
                     last_restart = Instant::now();
                     r
                 }
                 Cmd::Stop => {
+                    pass = 0;
+                    prev_audible = false;
+                    state_mutated = true;
                     a.last_config = None;
+                    a.known_call_apps.clear();
                     let r = call(w, json!({"command": "Stop"}));
                     drop_tap(&a.tap, &status);
                     r
@@ -964,6 +1094,7 @@ fn run(
                     let r = call(w, json!({"command": "ResetClippedSamples"}));
                     if r.is_ok() {
                         status.lock().unwrap().clipped = 0;
+                        state_mutated = true;
                     }
                     r
                 }
@@ -977,6 +1108,7 @@ fn run(
                     if let Ok(v) = pb {
                         status.lock().unwrap().playback_devices =
                             filter_playback_devices(device_names(v)).into();
+                        state_mutated = true;
                     }
                     // a rescan says nothing about the engine, so it must not clear its error
                     continue;
@@ -986,78 +1118,187 @@ fn run(
                     let active = a.tap.lock().unwrap().is_some();
                     match a.excluded_cdsp {
                         Some(obj) if active => {
-                            update_exclusions(&a.tap, obj, &call_apps(v)).map(|()| Value::Null)
+                            let apps = call_apps(v);
+                            let r = update_exclusions(&a.tap, obj, &apps).map(|()| Value::Null);
+                            if r.is_ok() {
+                                a.known_call_apps = apps;
+                            }
+                            r
                         }
                         // the next tap is created with the new setting
                         _ => continue,
                     }
                 }
+                Cmd::Wake => unreachable!(),
             };
             match r {
-                Ok(_) if clears => status.lock().unwrap().error.clear(),
+                Ok(_) if clears => {
+                    let mut st = status.lock().unwrap();
+                    if !st.error.is_empty() {
+                        st.error.clear();
+                        state_mutated = true;
+                    }
+                }
                 Ok(_) => {}
                 Err(e) if e.starts_with("ws ") => failed = true,
                 Err(e) => set_err(e),
             }
         }
-        // a call app opened or quit since the last scan; a failed rewrite is retried at the next one
+        // Only scan CoreAudio processes when the 'prs#' listener fired (or 2 s fallback if unavailable),
+        // and only clear PROCESSES_CHANGED when we actually have a live tap to update.
         if a.exclude_call_apps
-            && last_call_scan.elapsed() >= CALL_APP_SCAN
             && let Some(obj) = a.excluded_cdsp
             && a.tap.lock().unwrap().is_some()
         {
-            last_call_scan = Instant::now();
-            let apps = call_apps(true);
-            if apps != known_call_apps && update_exclusions(&a.tap, obj, &apps).is_ok() {
-                known_call_apps = apps;
+            let call_scan_due = if process_watch_ok {
+                last_call_scan.elapsed() >= Duration::from_millis(250)
+                    && tap::PROCESSES_CHANGED.swap(false, Ordering::AcqRel)
+            } else {
+                last_call_scan.elapsed() >= CALL_APP_SCAN
+            };
+            if call_scan_due {
+                last_call_scan = Instant::now();
+                let apps = call_apps(true);
+                if apps != a.known_call_apps {
+                    if update_exclusions(&a.tap, obj, &apps).is_ok() {
+                        a.known_call_apps = apps;
+                    } else if process_watch_ok {
+                        // transient failure: retry on the next eligible pass
+                        tap::PROCESSES_CHANGED.store(true, Ordering::Release);
+                    }
+                }
             }
         }
-        if full {
+        let fast = fast_poll.load(Ordering::Relaxed);
+        let was_silent = last_audible.elapsed() >= SILENT_AFTER;
+        let full;
+        (full, pass) = poll_step(pass, fast && running && !was_silent);
+        if full && running {
             let (n, pos) = count_underruns(&log, log_pos);
             (underruns, log_pos) = (underruns + n, pos);
         }
+        let mut woke_audio = false;
         let polled = (|| -> Result<Option<(String, String)>, String> {
-            let levels = signal_levels(w)?;
-            let state = if full {
-                Some(call(w, json!({"command": "GetState"}))?)
-            } else {
-                None
-            };
-            if let Some(s) = &state {
-                running = s.as_str() == Some("Running");
-            }
-            {
-                // no channels reads as silence in the meters
-                let levels = if running { levels } else { Levels::default() };
+            if !full {
+                let levels = signal_levels(w)?;
+                let audible = levels_audible(&levels);
+                if audible {
+                    if !prev_audible {
+                        woke_audio = true;
+                    }
+                    last_audible = Instant::now();
+                }
+                prev_audible = audible;
                 let mut st = status.lock().unwrap();
-                st.capture_peak = levels.capture_peak;
-                st.playback_peak = levels.playback_peak;
-                st.capture_rms = levels.capture_rms;
-                st.playback_rms = levels.playback_rms;
-            }
-            let Some(state) = state else {
+                copy_vec(&mut st.capture_peak, &levels.capture_peak);
+                copy_vec(&mut st.playback_peak, &levels.playback_peak);
+                copy_vec(&mut st.capture_rms, &levels.capture_rms);
+                copy_vec(&mut st.playback_rms, &levels.playback_rms);
                 return Ok(None);
+            }
+            // Full pass: pipeline the needed queries into one TCP flush to minimize kernel round-trips.
+            let (state, reason, levels, load, clipped, capture_rate, buffer_level) = if running {
+                let [r_state, r_levels, r_load, r_clip, r_rate, r_buf] = send_pipeline(
+                    w,
+                    [
+                        CMD_STATE,
+                        CMD_LEVELS,
+                        CMD_LOAD,
+                        CMD_CLIPPED,
+                        CMD_CAPTURE_RATE,
+                        CMD_BUFFER_LEVEL,
+                    ],
+                )?;
+                let state: String = parse_reply(&r_state)?;
+                let levels: Levels = parse_reply(&r_levels)?;
+                let load: f64 = parse_reply(&r_load)?;
+                let clipped: u64 = parse_reply(&r_clip)?;
+                let capture_rate = optional_number(parse_reply(&r_rate))?;
+                let buffer_level = optional_number(parse_reply(&r_buf))?;
+                // stop_reason is only consulted when the engine isn't Running
+                let reason = if state == "Running" {
+                    "None".to_string()
+                } else {
+                    parse_stop_reason(&send_text(
+                        w,
+                        Message::Text(tungstenite::Utf8Bytes::from_static(CMD_STOP_REASON)),
+                    )?)?
+                };
+                (
+                    state,
+                    reason,
+                    levels,
+                    load,
+                    clipped,
+                    capture_rate,
+                    buffer_level,
+                )
+            } else {
+                let [r_state, r_reason] = send_pipeline(w, [CMD_STATE, CMD_STOP_REASON])?;
+                let state: String = parse_reply(&r_state)?;
+                let reason = parse_stop_reason(&r_reason)?;
+                if state == "Inactive" {
+                    (state, reason, Levels::default(), 0.0, 0, None, None)
+                } else {
+                    let [r_levels, r_load, r_clip, r_rate, r_buf] = send_pipeline(
+                        w,
+                        [
+                            CMD_LEVELS,
+                            CMD_LOAD,
+                            CMD_CLIPPED,
+                            CMD_CAPTURE_RATE,
+                            CMD_BUFFER_LEVEL,
+                        ],
+                    )?;
+                    (
+                        state,
+                        reason,
+                        parse_reply(&r_levels)?,
+                        parse_reply(&r_load)?,
+                        parse_reply(&r_clip)?,
+                        optional_number(parse_reply(&r_rate))?,
+                        optional_number(parse_reply(&r_buf))?,
+                    )
+                }
             };
-            let reason = call(w, json!({"command": "GetStopReason"}))?;
-            let load = call(w, json!({"command": "GetProcessingLoad"}))?;
-            let clipped = call(w, json!({"command": "GetClippedSamples"}))?;
-            let capture_rate = optional_number(call(w, json!({"command": "GetCaptureRate"})))?;
-            let buffer_level = optional_number(call(w, json!({"command": "GetBufferLevel"})))?;
-            let state = state.as_str().unwrap_or("?");
+            running = state == "Running";
             let (capture_rate, buffer_level) =
-                diagnostics_for_state(state, capture_rate, buffer_level);
+                diagnostics_for_state(&state, capture_rate, buffer_level);
+            let audible = running && levels_audible(&levels);
+            if audible {
+                if !prev_audible {
+                    woke_audio = true;
+                }
+                last_audible = Instant::now();
+            }
+            prev_audible = audible;
             let mut st = status.lock().unwrap();
-            st.state = state.into();
-            st.stop_reason = reason
-                .as_str()
-                .map(String::from)
-                .unwrap_or_else(|| reason.to_string());
-            st.load = load.as_f64().unwrap_or(0.0) as f32;
+            let mut changed = set_str(&mut st.state, &state);
+            changed |= set_str(&mut st.stop_reason, &reason);
+            changed |= st.capture_rate != capture_rate
+                || st.buffer_level != buffer_level
+                || st.clipped != clipped
+                || st.underruns != underruns;
+            st.load = load as f32;
             st.capture_rate = capture_rate;
             st.buffer_level = buffer_level;
-            st.clipped = clipped.as_u64().unwrap_or(0);
+            st.clipped = clipped;
             st.underruns = underruns;
-            Ok(Some((st.state.clone(), st.stop_reason.clone())))
+            if running {
+                copy_vec(&mut st.capture_peak, &levels.capture_peak);
+                copy_vec(&mut st.playback_peak, &levels.playback_peak);
+                copy_vec(&mut st.capture_rms, &levels.capture_rms);
+                copy_vec(&mut st.playback_rms, &levels.playback_rms);
+            } else {
+                st.capture_peak.clear();
+                st.playback_peak.clear();
+                st.capture_rms.clear();
+                st.playback_rms.clear();
+            }
+            if changed {
+                state_mutated = true;
+            }
+            Ok(Some((state, reason)))
         })();
         // the tap mutes the system while anyone reads it, so we only read along with a running camilladsp
         let want = analyze.load(Ordering::Relaxed) && running && !failed && polled.is_ok();
@@ -1079,8 +1320,12 @@ fn run(
                 }
                 PollAction::Retry => {
                     last_restart = Instant::now();
+                    pass = 0;
                     match a.apply(w, c) {
-                        Ok(_) => status.lock().unwrap().error.clear(),
+                        Ok(_) => {
+                            status.lock().unwrap().error.clear();
+                            state_mutated = true;
+                        }
                         Err(e) if e.starts_with("ws ") => failed = true,
                         // e.g. the USB DAC is still unplugged: show it and retry every 2 s
                         Err(e) => set_err(e),
@@ -1089,12 +1334,23 @@ fn run(
                 PollAction::Nothing => {}
             }
         }
+        if state_mutated || woke_audio {
+            notify_ui();
+        }
         if failed || polled.is_err() {
             ws = None;
             silent_since = Instant::now();
             continue;
         }
-        thread::sleep(Duration::from_millis(if fast { 16 } else { 100 }));
+        let sleep = poll_sleep(
+            fast_poll.load(Ordering::Relaxed) && running,
+            last_audible.elapsed() >= SILENT_AFTER,
+        );
+        match rx.recv_timeout(sleep) {
+            Ok(cmd) => pending.push(cmd),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
     }
 }
 
@@ -1357,23 +1613,60 @@ mod tests {
     }
 
     #[test]
-    fn poll_cadence_is_full_every_6th_fast_pass_and_every_slow_one() {
+    fn poll_cadence_is_full_every_15th_fast_pass_and_every_slow_one() {
         let mut pass = 0;
         let mut fulls = Vec::new();
-        for _ in 0..13 {
+        for _ in 0..31 {
             let full;
             (full, pass) = poll_step(pass, true);
             fulls.push(full);
         }
-        let expect: Vec<bool> = (0..13).map(|i| i % 6 == 0).collect();
+        let expect: Vec<bool> = (0..31).map(|i| i % FAST_FULL_EVERY == 0).collect();
         assert_eq!(fulls, expect);
-        assert_eq!(pass, 13);
+        assert_eq!(pass, 31);
         // slow passes are all full and restart the count
         assert_eq!(poll_step(pass, false), (true, 0));
         assert_eq!(poll_step(4, false), (true, 0));
         // resuming fast after a slow pass, or after a reconnect's reset to 0, starts with a full pass
         assert_eq!(poll_step(0, true), (true, 1));
         assert_eq!(poll_step(1, true), (false, 2));
+        // adaptive sleep intervals
+        assert_eq!(poll_sleep(true, false), Duration::from_millis(FAST_POLL_MS));
+        assert_eq!(
+            poll_sleep(true, true),
+            Duration::from_millis(SILENT_POLL_MS)
+        );
+        assert_eq!(
+            poll_sleep(false, false),
+            Duration::from_millis(IDLE_POLL_MS)
+        );
+    }
+
+    #[test]
+    fn send_pipeline_batches_commands_in_order() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let mut ws = tungstenite::accept(server.accept().unwrap().0).unwrap();
+            while let Ok(Message::Text(t)) = ws.read() {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                let reply = match v["command"].as_str().unwrap() {
+                    "GetVersion" => r#"{"result":"Ok","value":"5.0"}"#,
+                    "GetState" => r#"{"result":"Ok","value":"Running"}"#,
+                    "GetProcessingLoad" => r#"{"result":"Ok","value":1.5}"#,
+                    "GetClippedSamples" => r#"{"result":"Ok","value":7}"#,
+                    _ => r#"{"result":"Ok"}"#,
+                };
+                ws.send(Message::text(reply)).unwrap();
+            }
+        });
+        let mut ws = connect(port).unwrap();
+        let [s, l, c] = send_pipeline(&mut ws, [CMD_STATE, CMD_LOAD, CMD_CLIPPED]).unwrap();
+        assert_eq!(parse_reply::<String>(&s).unwrap(), "Running");
+        assert_eq!(parse_reply::<f64>(&l).unwrap(), 1.5);
+        assert_eq!(parse_reply::<u64>(&c).unwrap(), 7);
+        drop(ws);
+        srv.join().unwrap();
     }
 
     #[test]

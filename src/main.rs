@@ -17,7 +17,7 @@ use std::fs::{File, TryLockError};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 // Cool slate surfaces; amber is the only accent, band hues share one lightness.
@@ -53,10 +53,10 @@ const METER_HEAD: f32 = 18.0;
 const METER_FOOT: f32 = 30.0;
 const HOLD_S: f32 = 2.0;
 const DECAY_DB_S: f32 = 15.0;
-// meter bars fall 20 dB in 0.3 s (exponential in amplitude): fast enough to follow music, slow enough to hide the 60 Hz steps
+// meter bars fall 20 dB in 0.3 s (exponential in amplitude): fast enough to follow music, slow enough to stay smooth
 const RELEASE_DB_S: f32 = 20.0 / 0.3;
-// matches the engine's ~60 Hz level polling while the window shows a running engine
-const ANIMATE_FRAME: Duration = Duration::from_millis(16);
+// matches the engine's ~30 Hz level polling while animating; user input still repaints at display refresh rate
+const ANIMATE_FRAME: Duration = Duration::from_millis(33);
 /// The dBFS numbers change at 10 Hz: readable, and their text isn't laid out anew every frame.
 const READOUT_EVERY: Duration = Duration::from_millis(100);
 /// The meter scale's dB marks and labels.
@@ -234,22 +234,18 @@ fn theme(ctx: &egui::Context) {
         "GeistMono",
         include_bytes!("../assets/fonts/GeistMono-Regular.otf"),
     );
-    // egui's own fonts stay behind ours as glyph fallbacks
-    let mut strong_stack = vec!["MonaSansCondensed".to_owned()];
-    strong_stack.extend(fonts.families[&FontFamily::Proportional].iter().cloned());
+    // GeistMono covers all UI math/arrow glyphs (e.g. ↗); system_fonts handles any other Unicode names on demand
+    fonts.families.insert(
+        FontFamily::Name("strong".into()),
+        vec!["MonaSansCondensed".to_owned(), "GeistMono".to_owned()],
+    );
+    fonts.families.insert(
+        FontFamily::Proportional,
+        vec!["MonaSans".to_owned(), "GeistMono".to_owned()],
+    );
     fonts
         .families
-        .insert(FontFamily::Name("strong".into()), strong_stack);
-    for (family, name) in [
-        (FontFamily::Proportional, "MonaSans"),
-        (FontFamily::Monospace, "GeistMono"),
-    ] {
-        fonts
-            .families
-            .get_mut(&family)
-            .unwrap()
-            .insert(0, name.to_owned());
-    }
+        .insert(FontFamily::Monospace, vec!["GeistMono".to_owned()]);
     ctx.set_fonts(fonts);
 
     // one fixed look: the palette is tuned for a dim studio, not for macOS light mode
@@ -362,6 +358,8 @@ fn grid_color(spacing: f32) -> Option<Color32> {
 /// A strip of quads between `pts` and the line at `zero`; a polygon fill would need the shape to be convex.
 fn wash(pts: &[Pos2], zero: f32, tint: Color32) -> egui::Mesh {
     let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(pts.len() * 2);
+    mesh.indices.reserve(pts.len().saturating_sub(1) * 6);
     for (i, q) in pts.iter().enumerate() {
         mesh.colored_vertex(*q, tint);
         mesh.colored_vertex(pos2(q.x, zero), tint);
@@ -515,6 +513,10 @@ impl PeakHold {
 
     fn get(&self, ch: usize) -> f32 {
         self.held.get(ch).map_or(-1000.0, |h| h.0)
+    }
+
+    fn active(&self) -> bool {
+        self.held.iter().any(|&(db, _)| db > -60.0)
     }
 }
 
@@ -714,9 +716,15 @@ struct Shared {
     dragging: Option<usize>,
     new_preset: String,
     history: History,
-    /// macOS default output, refreshed every 2 s; playback follows it when `follow_default_output` is on.
+    /// macOS default output, refreshed on CoreAudio 'dOut' notifications (rate checked every 2 s).
     default_output: Option<String>,
+    default_output_id: Option<tap::ObjectId>,
+    default_output_watch_ok: bool,
     output_checked: Instant,
+    /// Reusable buffer for `tick_into`, so reading engine status allocates nothing per frame.
+    status_buf: Status,
+    /// Shared with the engine thread's UI-wake callback so hidden windows aren't woken unnecessarily.
+    ui_awake: Arc<AtomicBool>,
     /// Peak hold for IN and OUT, and when it last advanced.
     hold: [PeakHold; 2],
     hold_tick: Instant,
@@ -761,6 +769,9 @@ impl Shared {
         );
         // the editor below the graph starts on a band that's in use
         let selected = s.bands.iter().position(|b| b.on);
+        let default_output_watch_ok = tap::watch_default_output().is_ok();
+        tap::DEFAULT_OUTPUT_CHANGED.store(false, Ordering::Release);
+        let (default_output_id, default_output, last_default_rate) = audio::default_output_info();
         Shared {
             new_preset: s.preset.clone(),
             history: History::new(&s),
@@ -781,12 +792,16 @@ impl Shared {
             tcc: tap::tcc_preflight(),
             tcc_checked: Instant::now(),
             tcc_requesting: Arc::new(AtomicBool::new(false)),
-            last_default_rate: audio::default_output_rate(),
+            last_default_rate,
             autostart_checked: false,
             selected,
             dragging: None,
-            default_output: audio::default_output_name(),
+            default_output,
+            default_output_id,
+            default_output_watch_ok,
             output_checked: Instant::now(),
+            status_buf: Status::default(),
+            ui_awake: Arc::new(AtomicBool::new(true)),
             hold: Default::default(),
             hold_tick: Instant::now(),
             bars: Default::default(),
@@ -878,8 +893,10 @@ impl Shared {
     /// Fast level polling only pays off while the window shows our engine running (`engine_running`: connected
     /// and in state Running), the same condition that animates the meters. Start goes fast via the next tick.
     fn sync_poll_rate(&self, engine_running: bool) {
+        let visible = self.window_visible && !self.covered;
+        self.ui_awake.store(visible, Ordering::Relaxed);
         if let Some(e) = &self.engine {
-            let shown = self.window_visible && !self.covered && self.running && engine_running;
+            let shown = visible && self.running && engine_running;
             e.set_fast_poll(shown);
             e.set_analyze(shown && self.s.analyzer && self.mode == ViewMode::Full);
         }
@@ -921,11 +938,12 @@ impl Shared {
 
     /// Engine status, permission recheck, first-run output pick, following the macOS output, autostart and due
     /// flushes. Runs every frame and on the menu bar timer, so all of it keeps working with the window hidden.
-    fn tick(&mut self) -> Status {
-        let st: Status = match &self.engine {
-            None => Status::default(),
-            Some(e) => e.status.lock().unwrap().clone(),
-        };
+    /// Copies into `st` in place to avoid allocating `Status` vectors and strings on every frame.
+    fn tick_into(&mut self, st: &mut Status) {
+        match &self.engine {
+            None => *st = Status::default(),
+            Some(e) => st.clone_from(&e.status.lock().unwrap()),
+        }
         let engine = self.engine.as_ref().and_then(Engine::child_pid);
         let dsp = (st.connected && st.state == "Running").then_some(st.load);
         self.usage.sample(engine, dsp);
@@ -946,10 +964,18 @@ impl Shared {
             }
             self.touch();
         }
-        if self.output_checked.elapsed() >= Duration::from_secs(2) {
-            self.default_output = audio::default_output_name();
+        let default_changed = tap::DEFAULT_OUTPUT_CHANGED.swap(false, Ordering::AcqRel);
+        if default_changed || self.output_checked.elapsed() >= Duration::from_secs(2) {
             self.output_checked = Instant::now();
-            let default_rate = audio::default_output_rate();
+            let default_rate = if default_changed || !self.default_output_watch_ok {
+                let (id, name, rate) = audio::default_output_info();
+                self.default_output_id = id;
+                self.default_output = name;
+                rate
+            } else {
+                // device id didn't change: only query its sample rate without re-reading CFString name
+                self.default_output_id.and_then(audio::rate_of)
+            };
             let update = follow_output_update(
                 self.s.follow_default_output,
                 self.default_output.as_deref(),
@@ -991,9 +1017,8 @@ impl Shared {
         self.history
             .record(&self.s, Instant::now(), self.dragging.is_some());
         self.flush();
-        // runs on every frame and on the menu bar timer, so an engine error or disconnect drops back to 10 Hz
+        // runs on every frame and on the menu bar timer, so an engine error or disconnect drops back to idle
         self.sync_poll_rate(st.connected && st.state == "Running");
-        st
     }
 
     /// The user picked an output: macOS plays there too, and the sample rate follows the device.
@@ -1001,9 +1026,12 @@ impl Shared {
         if let Err(e) = audio::set_default_output_by_name(&self.s.playback) {
             self.note = e;
         }
-        self.default_output = audio::default_output_name();
+        tap::DEFAULT_OUTPUT_CHANGED.store(false, Ordering::Release);
+        let (id, name, rate) = audio::default_output_info();
+        self.default_output_id = id;
+        self.default_output = name;
         self.output_checked = Instant::now();
-        self.last_default_rate = audio::default_output_rate();
+        self.last_default_rate = rate;
         if let Some(r) = audio::device_sample_rate(&self.s.playback) {
             self.s.samplerate = r;
         }
@@ -1160,6 +1188,7 @@ impl Shared {
                 }
                 self.mode = ViewMode::Popover;
                 self.window_visible = true;
+                self.ui_awake.store(true, Ordering::Relaxed);
                 self.popover_opened_at = Some(Instant::now());
                 // lists earbuds connected since the last scan in the popover's output picker
                 self.send(Cmd::RefreshDevices);
@@ -1193,6 +1222,7 @@ impl Shared {
         }
         self.mode = ViewMode::Full;
         self.window_visible = true;
+        self.ui_awake.store(true, Ordering::Relaxed);
         tray::activate_app();
         ctx.request_repaint();
     }
@@ -1228,7 +1258,7 @@ impl Shared {
             let mut rate_warn = false;
             if st.connected {
                 let mut first = true;
-                let mut item = |ui: &mut egui::Ui, text: String, warn: bool| {
+                let mut item = |ui: &mut egui::Ui, text: &str, warn: bool| {
                     if !std::mem::take(&mut first) {
                         // with item spacing, about the three monospace spaces the joined string used
                         ui.add_space(14.0);
@@ -1241,21 +1271,21 @@ impl Shared {
                 if let Some(rate) = st.capture_rate {
                     if rate_mismatch(rate, configured) {
                         rate_warn = true;
-                        item(ui, format!("{rate} Hz ≠ {configured} Hz"), true).on_hover_ui(|ui| {
+                        item(ui, &format!("{rate} Hz ≠ {configured} Hz"), true).on_hover_ui(|ui| {
                             ui.label(format!(
                                 "Measured capture rate is {rate} Hz but the configured rate is {configured} Hz. \
                                  Set both devices to the same rate in Audio MIDI Setup."
                             ));
                         });
                     } else {
-                        item(ui, format!("{rate} Hz"), false).on_hover_text(
+                        item(ui, &format!("{rate} Hz"), false).on_hover_text(
                             "Measured capture rate from the process tap; should match the configured sample rate",
                         );
                     }
                 }
                 item(ui, self.usage.line(), false).on_hover_text(USAGE_TIP);
                 if st.underruns > 0 {
-                    item(ui, format!("underruns {}", st.underruns), false).on_hover_text(
+                    item(ui, &format!("underruns {}", st.underruns), false).on_hover_text(
                         "Playback buffer underruns since engine start. If rising, increase Buffer (chunksize).",
                     );
                 }
@@ -1845,7 +1875,8 @@ impl Shared {
                     pos2(r.left() + x * r.width(), r.top() + down * r.height())
                 };
                 let live = || c.full_x.iter().zip(self.analyzer.db()).zip(&c.full);
-                let pre: Vec<Pos2> = live().map(|((&x, &db), _)| at(x, db as f64)).collect();
+                let mut pre = Vec::with_capacity(c.full.len());
+                pre.extend(live().map(|((&x, &db), _)| at(x, db as f64)));
                 let under = ui.painter_at(r);
                 under.add(Shape::mesh(wash(
                     &pre,
@@ -1857,12 +1888,11 @@ impl Shared {
                     Stroke::new(1.0, INK_DIM.gamma_multiply(0.35)),
                 ));
                 if !s.mute {
-                    let post = live()
-                        .map(|((&x, &db), p)| {
-                            let eq = if s.bypass { 0.0 } else { p[1] };
-                            at(x, db as f64 + eq + c.pre)
-                        })
-                        .collect();
+                    let mut post = Vec::with_capacity(c.full.len());
+                    post.extend(live().map(|((&x, &db), p)| {
+                        let eq = if s.bypass { 0.0 } else { p[1] };
+                        at(x, db as f64 + eq + c.pre)
+                    }));
                     under.add(Shape::line(
                         post,
                         Stroke::new(1.0, INK.gamma_multiply(0.55)),
@@ -2124,24 +2154,46 @@ fn knob(
         .changed()
 }
 
+/// Precomputed normalized `(x, y)` unit curves for each `(Kind, cut)`, avoiding 168 biquad evals per frame.
+fn kind_glyph_unit(kind: Kind, cut: bool) -> &'static [[f32; 2]; 21] {
+    static TABLE: OnceLock<[[[f32; 2]; 21]; 10]> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        std::array::from_fn(|slot| {
+            let k = Kind::ALL[slot / 2];
+            let is_cut = slot % 2 == 1;
+            let shape = Band {
+                on: true,
+                kind: k,
+                freq: 632.0,
+                gain: if is_cut { -12.0 } else { 12.0 },
+                q: if k == Kind::Peaking { 1.4 } else { 0.7 },
+            };
+            std::array::from_fn(|i| {
+                let x = i as f32 / 20.0;
+                let f = F_MIN * (F_MAX / F_MIN).powf(x as f64);
+                let db = eq::band_db_at(&shape, 48000.0, f);
+                [x, (db as f32 / 12.0).clamp(-1.0, 1.0)]
+            })
+        })
+    });
+    let idx = match kind {
+        Kind::Peaking => 0,
+        Kind::Lowshelf => 1,
+        Kind::Highshelf => 2,
+        Kind::Lowpass => 3,
+        Kind::Highpass => 4,
+    };
+    &table[idx * 2 + usize::from(cut)]
+}
+
 /// The filter type as a tiny response curve in `r`, drawn as a cut when the band cuts.
 fn kind_glyph(b: &Band, r: Rect, color: Color32) -> Shape {
-    let shape = Band {
-        freq: 632.0,
-        gain: if b.gain < 0.0 { -12.0 } else { 12.0 },
-        q: if b.kind == Kind::Peaking { 1.4 } else { 0.7 },
-        ..b.clone()
-    };
-    let points = (0..=20)
-        .map(|k| {
-            let x = k as f32 / 20.0;
-            let db = eq::band_db_at(&shape, 48000.0, freq_of_x(r, r.left() + x * r.width()));
-            pos2(
-                r.left() + x * r.width(),
-                r.center().y - (db as f32 / 12.0).clamp(-1.0, 1.0) * r.height() / 2.0,
-            )
-        })
-        .collect();
+    let unit = kind_glyph_unit(b.kind, b.gain < 0.0);
+    let mut points = Vec::with_capacity(unit.len());
+    let (left, w, cy, hh) = (r.left(), r.width(), r.center().y, r.height() * 0.5);
+    for &[x, y] in unit {
+        points.push(pos2(left + x * w, cy - y * hh));
+    }
     Shape::line(points, Stroke::new(1.5, color))
 }
 
@@ -2375,8 +2427,24 @@ fn hide_shortcut(events: &[egui::Event]) -> bool {
 }
 
 impl Shared {
+    fn idle_repaint_delay(&self) -> Duration {
+        let debounce = [self.dirty_eq, self.dirty_save]
+            .into_iter()
+            .flatten()
+            .map(|t| Duration::from_millis(100).saturating_sub(t.elapsed()))
+            .min();
+        if let Some(d) = debounce {
+            return d.max(Duration::from_millis(16));
+        }
+        // engine thread wakes us immediately on status/audio changes; otherwise only refresh usage/TCC/rate every 2 s
+        self.usage
+            .next_sample_in()
+            .clamp(Duration::from_millis(100), usage::EVERY)
+    }
+
     fn frame(&mut self, ui: &mut egui::Ui) {
-        let st = self.tick();
+        let mut st = std::mem::take(&mut self.status_buf);
+        self.tick_into(&mut st);
         let mut changed = false;
 
         let ctx = ui.ctx().clone();
@@ -2425,19 +2493,22 @@ impl Shared {
             let points = &self.curves.get(&self.s).full;
             self.analyzer.update(&e.spectrum, points, dt);
         }
-        // smooth meters while something is on them; silence and a stopped engine repaint at 10 Hz
-        let moving = scope && self.analyzer.moving()
-            || self
-                .bars
-                .iter()
-                .any(|(peaks, _)| peaks.iter().any(|&p| p > -60.0));
-        let animate =
-            moving && self.window_visible && self.running && st.connected && st.state == "Running";
+        // smooth meters while something is on them (and let a stopped spectrum finish decaying);
+        // otherwise sleep until the next 2 s usage sample or an immediate wake from the engine thread
+        let moving = self
+            .bars
+            .iter()
+            .any(|(peaks, _)| peaks.iter().any(|&p| p > -60.0))
+            || self.hold.iter().any(PeakHold::active);
+        let animate = self.window_visible
+            && (scope && self.analyzer.moving()
+                || moving && self.running && st.connected && st.state == "Running");
 
         if self.mode == ViewMode::Popover {
             self.popover_ui(ui, &st);
             self.flush();
-            repaint(&ctx, animate);
+            repaint(&ctx, animate, self.idle_repaint_delay());
+            self.status_buf = st;
             return;
         }
 
@@ -2569,7 +2640,8 @@ impl Shared {
             self.touch();
         }
         self.flush();
-        repaint(&ctx, animate);
+        repaint(&ctx, animate, self.idle_repaint_delay());
+        self.status_buf = st;
     }
 
     /// The compact menu bar popover: status, quick fixes, mini curve, meters, presets and the main toggles.
@@ -2763,6 +2835,7 @@ impl Shared {
         let tip = format!("{USAGE_TIP}\n{}", self.usage.app_line());
         ui.columns(3, |c| {
             for (ui, (name, value, fill)) in c.iter_mut().zip(self.usage.gauges()) {
+                let fill = *fill;
                 Frame::new()
                     .fill(RAISED)
                     .corner_radius(8)
@@ -2771,7 +2844,7 @@ impl Shared {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.set_width(ui.available_width());
                         ui.label(cap(name));
-                        ui.label(RichText::new(value).font(mono(12.5)).color(INK));
+                        ui.label(RichText::new(value.as_str()).font(mono(12.5)).color(INK));
                         let (bar, _) = ui.allocate_exact_size(
                             Vec2::new(ui.available_width(), 3.0),
                             Sense::hover(),
@@ -2931,12 +3004,12 @@ fn popover_recheck_in(focused: bool, since_open: Duration) -> Option<Duration> {
     (!focused && since_open < POPOVER_GRACE).then(|| POPOVER_GRACE - since_open)
 }
 
-/// Next frame in ANIMATE_FRAME while meters animate, else in 100 ms for steady meters without input.
-fn repaint(ctx: &egui::Context, animate: bool) {
+/// Next frame in ANIMATE_FRAME while meters/spectrum animate, else `idle_wait` (woken sooner on input or engine events).
+fn repaint(ctx: &egui::Context, animate: bool, idle_wait: Duration) {
     if animate {
         ctx.request_repaint_after(ANIMATE_FRAME);
     } else {
-        ctx.request_repaint_after(Duration::from_millis(100));
+        ctx.request_repaint_after(idle_wait);
     }
 }
 
@@ -2960,6 +3033,8 @@ impl eframe::App for App {
         });
         // the poll rate follows in this pass's `ui`, or on the menu bar timer when eframe skips it
         sh.covered = !visible;
+        sh.ui_awake
+            .store(sh.window_visible && visible, Ordering::Relaxed);
         let to_tray = close && sh.has_tray && !sh.allow_quit;
         if to_tray {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -3033,6 +3108,18 @@ fn main() -> eframe::Result {
     let mut shared = Shared::new();
     let hidden = std::env::args().any(|a| a == "--background") || shared.s.start_hidden;
     shared.window_visible = !hidden;
+    let mut wgpu_setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    wgpu_setup.instance_descriptor.backends = egui_wgpu::wgpu::Backends::METAL;
+    wgpu_setup.power_preference = egui_wgpu::wgpu::PowerPreference::LowPower;
+    wgpu_setup.device_descriptor = Arc::new(|_adapter| egui_wgpu::wgpu::DeviceDescriptor {
+        label: Some("camillatap wgpu device"),
+        required_limits: egui_wgpu::wgpu::Limits {
+            max_texture_dimension_2d: 8192,
+            ..egui_wgpu::wgpu::Limits::default()
+        },
+        memory_hints: egui_wgpu::wgpu::MemoryHints::MemoryUsage,
+        ..Default::default()
+    });
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             // an empty icon keeps the bundle's AppIcon.icns in the Dock
@@ -3040,6 +3127,11 @@ fn main() -> eframe::Result {
             .with_inner_size(FULL_SIZE)
             .with_min_inner_size(FULL_SIZE)
             .with_visible(!hidden),
+        wgpu_options: egui_wgpu::WgpuConfiguration {
+            surface: egui_wgpu::SurfaceConfig::LOW_LATENCY,
+            wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(wgpu_setup),
+            ..Default::default()
+        },
         // winit's default app menu binds Cmd+Q to terminate:, which would quit without stopping the engine
         event_loop_builder: Some(Box::new(|b| {
             use winit::platform::macos::EventLoopBuilderExtMacOS;
@@ -3052,6 +3144,17 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             theme(&cc.egui_ctx);
+            {
+                let wake_ctx = cc.egui_ctx.clone();
+                let awake = shared.ui_awake.clone();
+                if let Some(e) = &shared.engine {
+                    e.set_wake_ui(move || {
+                        if awake.load(Ordering::Relaxed) {
+                            wake_ctx.request_repaint();
+                        }
+                    });
+                }
+            }
             let sh = Arc::new(Mutex::new(shared));
             let mut tray = match tray::Tray::new() {
                 Ok(t) => Some(t),
@@ -3062,7 +3165,8 @@ fn main() -> eframe::Result {
             };
             sh.lock().unwrap().has_tray = tray.is_some();
             let (ctx, timer_sh) = (cc.egui_ctx.clone(), sh.clone());
-            tray::every(0.25, move || {
+            // 1 Hz coalesced timer for background status/usage; tray & menu clicks wake it immediately.
+            tray::every(1.0, move || {
                 // the window's frame holds the lock; this tick just waits for the next one
                 let Ok(mut sh) = timer_sh.try_lock() else {
                     return;
@@ -3071,11 +3175,13 @@ fn main() -> eframe::Result {
                     // Close wasn't processed (e.g. no frame ran); everything is already saved and stopped
                     std::process::exit(0);
                 }
-                let st = sh.tick();
-                while let Ok(ev) = tray_icon::menu::MenuEvent::receiver().try_recv() {
-                    sh.menu_event(ev.id.as_ref(), &ctx);
+                let mut st = std::mem::take(&mut sh.status_buf);
+                sh.tick_into(&mut st);
+                for id in tray::Tray::take_menu_events() {
+                    sh.menu_event(&id, &ctx);
                 }
                 if sh.allow_quit {
+                    sh.status_buf = st;
                     return;
                 }
                 if let Some(r) = tray.as_ref().and_then(tray::Tray::take_left_click) {
@@ -3091,6 +3197,7 @@ fn main() -> eframe::Result {
                         sh.tcc == tap::TccStatus::Granted,
                     );
                 }
+                sh.status_buf = st;
             });
             Ok(Box::new(App {
                 sh,

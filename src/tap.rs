@@ -524,6 +524,10 @@ pub fn process_objects_by_bundle_ids(bundle_ids: &[&str]) -> Vec<ObjectId> {
 
 /// coreaudiod restarted since the engine loop last looked, so every object id read before is stale.
 pub static COREAUDIO_RESTARTED: AtomicBool = AtomicBool::new(false);
+/// CoreAudio's process list ('prs#') changed since the engine loop last scanned call apps.
+pub static PROCESSES_CHANGED: AtomicBool = AtomicBool::new(true);
+/// macOS default output device ('dOut') changed since the UI last read it.
+pub static DEFAULT_OUTPUT_CHANGED: AtomicBool = AtomicBool::new(true);
 
 unsafe extern "C" fn on_service_restarted(
     _id: ObjectId,
@@ -532,6 +536,28 @@ unsafe extern "C" fn on_service_restarted(
     _client: *mut c_void,
 ) -> i32 {
     COREAUDIO_RESTARTED.store(true, Ordering::SeqCst);
+    PROCESSES_CHANGED.store(true, Ordering::Release);
+    DEFAULT_OUTPUT_CHANGED.store(true, Ordering::Release);
+    0
+}
+
+unsafe extern "C" fn on_processes_changed(
+    _id: ObjectId,
+    _count: u32,
+    _addresses: *const PropertyAddress,
+    _client: *mut c_void,
+) -> i32 {
+    PROCESSES_CHANGED.store(true, Ordering::Release);
+    0
+}
+
+unsafe extern "C" fn on_default_output_changed(
+    _id: ObjectId,
+    _count: u32,
+    _addresses: *const PropertyAddress,
+    _client: *mut c_void,
+) -> i32 {
+    DEFAULT_OUTPUT_CHANGED.store(true, Ordering::Release);
     0
 }
 
@@ -544,6 +570,35 @@ pub fn watch_coreaudio_restarts() -> Result<(), String> {
             AudioObjectAddPropertyListener(SYSTEM_OBJECT, &addr, on_service_restarted, null_mut())
         },
         "AudioObjectAddPropertyListener",
+    )
+}
+
+/// Sets `PROCESSES_CHANGED` whenever an audio process starts or exits ('prs#').
+pub fn watch_process_list() -> Result<(), String> {
+    let addr = address(PROCESS_LIST, SCOPE_GLOBAL);
+    // SAFETY: the listener is a static function that ignores its client data
+    check(
+        unsafe {
+            AudioObjectAddPropertyListener(SYSTEM_OBJECT, &addr, on_processes_changed, null_mut())
+        },
+        "AudioObjectAddPropertyListener(prs#)",
+    )
+}
+
+/// Sets `DEFAULT_OUTPUT_CHANGED` whenever macOS switches the default output device ('dOut').
+pub fn watch_default_output() -> Result<(), String> {
+    let addr = address(DEFAULT_OUTPUT, SCOPE_GLOBAL);
+    // SAFETY: the listener is a static function that ignores its client data
+    check(
+        unsafe {
+            AudioObjectAddPropertyListener(
+                SYSTEM_OBJECT,
+                &addr,
+                on_default_output_changed,
+                null_mut(),
+            )
+        },
+        "AudioObjectAddPropertyListener(dOut)",
     )
 }
 
@@ -801,8 +856,17 @@ unsafe extern "C" fn spectrum_proc(
     unsafe {
         let ring = &*client.cast::<Ring>();
         let count = *input.cast::<u32>() as usize;
+        if count == 0 {
+            return 0;
+        }
         let buffers = std::slice::from_raw_parts(input.byte_add(8).cast::<AudioBuffer>(), count);
         // shortcut: assumes Float32 samples (what process taps deliver), check 'sfmt' if a tap ever reports otherwise
+        if count == 1 && buffers[0].channels == 2 && !buffers[0].data.is_null() {
+            let n = buffers[0].size as usize / 8;
+            let samples = std::slice::from_raw_parts(buffers[0].data.cast::<f32>(), n * 2);
+            ring.push_block(n, |f| 0.5 * (samples[f * 2] + samples[f * 2 + 1]));
+            return 0;
+        }
         let frames = |b: &AudioBuffer| b.size as usize / 4 / (b.channels as usize).max(1);
         let live = || {
             buffers
@@ -810,7 +874,12 @@ unsafe extern "C" fn spectrum_proc(
                 .filter(|b| b.channels > 0 && !b.data.is_null())
         };
         let channels: u32 = live().map(|b| b.channels).sum();
-        for frame in 0..live().map(frames).min().unwrap_or(0) {
+        if channels == 0 {
+            return 0;
+        }
+        let inv_ch = 1.0 / channels as f32;
+        let n = live().map(frames).min().unwrap_or(0);
+        ring.push_block(n, |frame| {
             let mut sum = 0.0;
             for b in live() {
                 let ch = b.channels as usize;
@@ -819,8 +888,8 @@ unsafe extern "C" fn spectrum_proc(
                     sum += *samples.add(c);
                 }
             }
-            ring.push(sum / channels as f32);
-        }
+            sum * inv_ch
+        });
     }
     0
 }
