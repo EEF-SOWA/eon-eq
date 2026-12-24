@@ -18,7 +18,7 @@ System audio → process tap (`CamillaTap Input`) → camilladsp (AsyncSinc resa
 
 ## How it works
 - Start creates a public global tap that mutes tapped audio at the source while it's read, plus a tap-only aggregate device `CamillaTap Input` (UID `dev.local.camillatap.tap`) that camilladsp captures from.
-- camilladsp stays muted until its own process is excluded from the tap, so it never hears itself. If that fails, processing stops with an error instead of feeding back.
+- The tap is created with camilladsp's own process already excluded, so it never hears itself. If that fails, processing doesn't start and shows an error.
 - **Stop** and **Quit** destroy the tap at once, so audio plays straight to the output again.
 - Call apps (FaceTime, Zoom, Discord, Teams, Slack, WhatsApp, Telegram, KakaoTalk and their helper processes) are excluded by default, so calls and anything else those apps play skip the EQ. One opened while the EQ runs is picked up within about 2 s.
 - **Undo** and **Redo** (Cmd+Z, Shift+Cmd+Z) cover EQ and preamp edits and preset loads, up to 100 steps until you quit. **More › Copy as EqAPO** puts the EQ on the clipboard as Equalizer APO text, which **Import** reads back.

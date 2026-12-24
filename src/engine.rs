@@ -25,7 +25,7 @@ fn log_level(value: Option<&str>) -> &'static str {
 const UNDERRUN: &str = "Playback interrupted, no data available";
 const TCC_REQUIRED: &str = "Audio Capture permission is required before starting";
 const EXCLUDE_FAILED: &str =
-    "Couldn't exclude camilladsp from process tap; stopped to prevent feedback";
+    "Couldn't exclude camilladsp from process tap; not started to prevent feedback";
 
 /// A camilladsp config and the preamp in dB its `Volume` filter reads from the Aux1 fader.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +49,10 @@ struct OwnedTap {
     /// The analyzer's reader, on a tap of its own.
     spectrum: Option<tap::SpectrumIo>,
     dev: TapDevice,
+    /// Our camilladsp's process object, always left out of the tap.
+    cdsp: ObjectId,
+    /// Call apps currently left out too.
+    call_apps: Vec<ObjectId>,
 }
 
 impl OwnedTap {
@@ -554,34 +558,23 @@ fn drop_tap(tap_slot: &Mutex<Option<OwnedTap>>, status: &Mutex<Status>) {
     status.lock().unwrap().tap_active = false;
 }
 
-/// Rewrites the live tap's exclusions in place ('tdsc'), so it never drops out.
-fn update_exclusions(
+/// Rewrites the live tap's excluded call apps in place ('tdsc'), so it never drops out.
+fn update_call_apps(
     tap_slot: &Mutex<Option<OwnedTap>>,
-    cdsp: ObjectId,
-    call_apps: &[ObjectId],
+    call_apps: Vec<ObjectId>,
 ) -> Result<(), String> {
-    let desc = tap_description(&exclusion_list(cdsp, call_apps))?;
     let mut slot = tap_slot.lock().unwrap();
     let owned = slot.as_mut().ok_or("The process tap is gone")?;
+    if owned.call_apps == call_apps {
+        return Ok(());
+    }
+    let desc = tap_description(&exclusion_list(owned.cdsp, &call_apps))?;
     desc.set_uuid(&owned.dev.tap_uid)?;
     owned.dev.tap.set_description(&desc)?;
+    owned.call_apps = call_apps;
     // sync_spectrum starts it again with the new exclusions
     owned.spectrum = None;
     Ok(())
-}
-
-/// camilladsp's CoreAudio process object, which appears once it opens its devices.
-fn wait_for_process_object(pid: i32) -> Option<ObjectId> {
-    let t = Instant::now();
-    loop {
-        if let Some(obj) = tap::process_object(pid) {
-            return Some(obj);
-        }
-        if t.elapsed() >= Duration::from_millis(500) {
-            return None;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
 }
 
 const CAPTURE_WAIT_TIMEOUT: Duration = Duration::from_millis(1000);
@@ -686,10 +679,6 @@ struct Applier {
     failed: bool,
     mute: bool,
     exclude_call_apps: bool,
-    /// Our camilladsp's process object once it's out of the tap; None until then and after it dies.
-    excluded_cdsp: Option<ObjectId>,
-    /// Call apps currently excluded from the live tap.
-    known_call_apps: Vec<ObjectId>,
     tap: Arc<Mutex<Option<OwnedTap>>>,
     child: Arc<Mutex<Option<Child>>>,
     status: Arc<Mutex<Status>>,
@@ -710,12 +699,10 @@ impl Applier {
     }
 
     /// Sends `config` to our engine through the process tap: refuses without Audio Capture permission, creates the
-    /// tap on first use and keeps camilladsp muted until it's excluded from the tap, so it can never hear itself.
+    /// tap on first use, with camilladsp left out from the start so it can never hear itself.
     fn apply_tapped(&mut self, w: &mut Ws, config: &Config) -> Result<Value, String> {
         if tap::tcc_preflight() != TccStatus::Granted {
             drop_tap(&self.tap, &self.status);
-            self.excluded_cdsp = None;
-            self.known_call_apps.clear();
             return Err(TCC_REQUIRED.into());
         }
         // only Engine::drop takes the child while its websocket is up
@@ -740,12 +727,14 @@ impl Applier {
         if created {
             tap::destroy_leftovers(tap::TAP_AGGREGATE_UID, tap::TAP_AGGREGATE_NAME);
             let apps = call_apps(self.exclude_call_apps);
-            let exclude = match self.excluded_cdsp {
-                Some(obj) => exclusion_list(obj, &apps),
-                None => apps.clone(),
-            };
+            // listing devices is what gives camilladsp its CoreAudio process object
+            call(
+                w,
+                json!({"command": "GetAvailableCaptureDevices", "backend": "CoreAudio"}),
+            )?;
+            let cdsp = tap::process_object(pid).ok_or(EXCLUDE_FAILED)?;
             let dev = TapDevice::create(
-                &tap_description(&exclude)?,
+                &tap_description(&exclusion_list(cdsp, &apps))?,
                 &AggregateSpec {
                     uid: tap::TAP_AGGREGATE_UID,
                     name: tap::TAP_AGGREGATE_NAME,
@@ -760,18 +749,15 @@ impl Applier {
             *slot = Some(OwnedTap {
                 spectrum: None,
                 dev,
+                cdsp,
+                call_apps: apps,
             });
-            self.known_call_apps = apps;
             self.status.lock().unwrap().tap_active = true;
         }
         // the slot lock is released here: Engine::drop needs it while we wait
         if created && let Err(e) = wait_for_capture_device(w, tap::TAP_AGGREGATE_NAME, &self.stop) {
             drop_tap(&self.tap, &self.status);
             return Err(e);
-        }
-        let excluding = self.excluded_cdsp.is_none();
-        if excluding {
-            let _ = call(w, json!({"command": "SetMute", "value": true}));
         }
         // a new tap mostly comes with a new engine, whose fader isn't at the last config's preamp
         let prev = self
@@ -780,35 +766,8 @@ impl Applier {
             .filter(|_| !created)
             .map(|s| &s.config);
         let r = load_config(w, config, prev, &self.stop);
-        if r.is_err() {
-            if created || self.last_config.is_none() {
-                drop_tap(&self.tap, &self.status);
-            }
-            if excluding {
-                let _ = call(w, json!({"command": "SetMute", "value": self.mute}));
-            }
-            return r;
-        }
-        if excluding {
-            let apps = call_apps(self.exclude_call_apps);
-            let excluded = wait_for_process_object(pid)
-                .ok_or_else(|| "camilladsp has no CoreAudio process object".to_string())
-                .and_then(|obj| update_exclusions(&self.tap, obj, &apps).map(|()| obj));
-            match excluded {
-                Ok(obj) => {
-                    self.excluded_cdsp = Some(obj);
-                    self.known_call_apps = apps;
-                }
-                Err(e) => {
-                    let _ = call(w, json!({"command": "Stop"}));
-                    drop_tap(&self.tap, &self.status);
-                    self.known_call_apps.clear();
-                    self.last_config = None;
-                    let _ = call(w, json!({"command": "SetMute", "value": self.mute}));
-                    return Err(format!("{EXCLUDE_FAILED} ({e})"));
-                }
-            }
-            let _ = call(w, json!({"command": "SetMute", "value": self.mute}));
+        if r.is_err() && (created || self.last_config.is_none()) {
+            drop_tap(&self.tap, &self.status);
         }
         r
     }
@@ -862,8 +821,6 @@ impl Engine {
             failed: false,
             mute,
             exclude_call_apps,
-            excluded_cdsp: None,
-            known_call_apps: Vec::new(),
             tap: tap.clone(),
             child: child.clone(),
             status: status.clone(),
@@ -890,16 +847,18 @@ impl Engine {
 
 /// Starts or stops the analyzer's reader, which leaves out what our tap does; a failed start only means no spectrum.
 /// `may_start` is only set on full polls, so a start that keeps failing isn't retried at 30 Hz.
-fn sync_spectrum(a: &Applier, ring: &Arc<Ring>, want: bool, may_start: bool) {
-    if let Some(t) = a.tap.lock().unwrap().as_mut() {
-        match a.excluded_cdsp {
-            Some(cdsp) if want => {
-                if may_start && t.spectrum.is_none() {
-                    let exclude = exclusion_list(cdsp, &a.known_call_apps);
-                    t.spectrum = tap::SpectrumIo::start(&exclude, ring.clone()).ok();
-                }
-            }
-            _ => t.spectrum = None,
+fn sync_spectrum(
+    tap_slot: &Mutex<Option<OwnedTap>>,
+    ring: &Arc<Ring>,
+    want: bool,
+    may_start: bool,
+) {
+    if let Some(t) = tap_slot.lock().unwrap().as_mut() {
+        if !want {
+            t.spectrum = None;
+        } else if may_start && t.spectrum.is_none() {
+            let exclude = exclusion_list(t.cdsp, &t.call_apps);
+            t.spectrum = tap::SpectrumIo::start(&exclude, ring.clone()).ok();
         }
     }
 }
@@ -983,8 +942,6 @@ fn run(
                 tap::destroy_leftovers(tap::TAP_AGGREGATE_UID, tap::TAP_AGGREGATE_NAME);
                 status.lock().unwrap().tap_active = false;
             }
-            a.excluded_cdsp = None;
-            a.known_call_apps.clear();
         }
         if ws.is_none() {
             // the first pass after a (re)connect is a full one
@@ -1045,7 +1002,6 @@ fn run(
                         if let Some(e) = gone {
                             set_err(format!("{e}, log: {}", log.display()));
                             *ch = None;
-                            a.excluded_cdsp = None;
                             drop_tap(&a.tap, &status);
                         }
                     }
@@ -1092,7 +1048,6 @@ fn run(
                     prev_audible = false;
                     state_mutated = true;
                     a.last_config = None;
-                    a.known_call_apps.clear();
                     let r = call(w, json!({"command": "Stop"}));
                     drop_tap(&a.tap, &status);
                     r
@@ -1126,19 +1081,11 @@ fn run(
                 }
                 Cmd::SetExcludeCallApps(v) => {
                     a.exclude_call_apps = v;
-                    let active = a.tap.lock().unwrap().is_some();
-                    match a.excluded_cdsp {
-                        Some(obj) if active => {
-                            let apps = call_apps(v);
-                            let r = update_exclusions(&a.tap, obj, &apps).map(|()| Value::Null);
-                            if r.is_ok() {
-                                a.known_call_apps = apps;
-                            }
-                            r
-                        }
+                    if a.tap.lock().unwrap().is_none() {
                         // the next tap is created with the new setting
-                        _ => continue,
+                        continue;
                     }
+                    update_call_apps(&a.tap, call_apps(v)).map(|()| Value::Null)
                 }
                 Cmd::Wake => unreachable!(),
             };
@@ -1157,10 +1104,7 @@ fn run(
         }
         // Only scan CoreAudio processes when the 'prs#' listener fired (or 2 s fallback if unavailable),
         // and only clear PROCESSES_CHANGED when we actually have a live tap to update.
-        if a.exclude_call_apps
-            && let Some(obj) = a.excluded_cdsp
-            && a.tap.lock().unwrap().is_some()
-        {
+        if a.exclude_call_apps && a.tap.lock().unwrap().is_some() {
             let call_scan_due = if process_watch_ok {
                 last_call_scan.elapsed() >= Duration::from_millis(250)
                     && tap::PROCESSES_CHANGED.swap(false, Ordering::AcqRel)
@@ -1169,14 +1113,9 @@ fn run(
             };
             if call_scan_due {
                 last_call_scan = Instant::now();
-                let apps = call_apps(true);
-                if apps != a.known_call_apps {
-                    if update_exclusions(&a.tap, obj, &apps).is_ok() {
-                        a.known_call_apps = apps;
-                    } else if process_watch_ok {
-                        // transient failure: retry on the next eligible pass
-                        tap::PROCESSES_CHANGED.store(true, Ordering::Release);
-                    }
+                if update_call_apps(&a.tap, call_apps(true)).is_err() && process_watch_ok {
+                    // transient failure: retry on the next eligible pass
+                    tap::PROCESSES_CHANGED.store(true, Ordering::Release);
                 }
             }
         }
@@ -1312,7 +1251,7 @@ fn run(
             Ok(Some((state, reason)))
         })();
         let want = analyze.load(Ordering::Relaxed) && running && !failed && polled.is_ok();
-        sync_spectrum(&a, &spectrum, want, full);
+        sync_spectrum(&a.tap, &spectrum, want, full);
         // not right after an apply: the stop reason may still be the previous run's
         if !failed
             && let Ok(Some((state, reason))) = &polled
