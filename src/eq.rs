@@ -161,7 +161,7 @@ pub struct Settings {
     pub follow_default_output: bool,
     /// FaceTime, Zoom and other call apps bypass the tap (and the EQ).
     pub exclude_call_apps: bool,
-    /// The engine takes the sound from CamillaTap.driver, when it's installed, instead of from a tap.
+    /// The engine takes the sound from EON EQ.driver, when it's installed, instead of from a tap.
     pub low_latency: bool,
     /// Draw the live spectrum behind the response curve.
     pub analyzer: bool,
@@ -1151,7 +1151,7 @@ mod tests {
     #[test]
     fn settings_with_removed_volume_and_resampler_load_and_save() {
         use serde_json::{Value, json};
-        let dir = std::env::temp_dir().join(format!("camillatap-legacy-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("eoneq-legacy-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         let mut s = Settings {
@@ -1180,7 +1180,7 @@ mod tests {
 
     #[test]
     fn unreadable_settings_are_moved_aside() {
-        let dir = std::env::temp_dir().join(format!("camillatap-settings-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("eoneq-settings-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         let broken = br#"{"presets": {"Genelec": {"bands": ["#;
@@ -1215,7 +1215,7 @@ mod tests {
 
     #[test]
     fn settings_that_cant_be_read_or_moved_block_saving() {
-        let dir = std::env::temp_dir().join(format!("camillatap-blocked-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("eoneq-blocked-{}", std::process::id()));
         let path = dir.join("settings.json");
         // a directory: read fails with something other than NotFound
         std::fs::create_dir_all(&path).unwrap();
@@ -1235,7 +1235,7 @@ mod tests {
 
     #[test]
     fn settings_save_round_trips_without_temp_files() {
-        let dir = std::env::temp_dir().join(format!("camillatap-save-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("eoneq-save-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         std::fs::write(&path, b"old").unwrap();

@@ -35,9 +35,9 @@ pub const SECTIONS: &[(&str, &[&str])] = &[
     (
         "Low latency",
         &[
-            "With Low latency on (Settings) and CamillaTap.driver installed, the driver is read directly, without the tap.",
+            "With Low latency on (Settings) and EON EQ.driver installed, the driver is read directly, without the tap.",
             "It needs the Microphone permission (System Settings > Privacy & Security > Microphone). Without the driver, the tap is used.",
-            "While the EQ runs, macOS shows CamillaTap as the output; its volume and mute follow your real output.",
+            "While the EQ runs, macOS shows EON EQ as the output; its volume and mute follow your real output.",
             "An app set to a particular output (often a DAW) skips the EQ. To turn it off, untick Low latency.",
         ],
     ),
@@ -71,7 +71,7 @@ pub const SECTIONS: &[(&str, &[&str])] = &[
         &[
             "A corrupt settings.json is backed up to settings.json.bad (then .bad.1, .bad.2, ...).",
             "Fix the permissions or the JSON in this folder, then relaunch:",
-            "`~/Library/Application Support/camilla-tap/`",
+            "`~/Library/Application Support/eon-eq/`",
         ],
     ),
     (

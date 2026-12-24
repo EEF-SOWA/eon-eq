@@ -599,7 +599,7 @@ extern "C" fn ax_press(_this: *mut c_void, _cmd: *mut c_void, _sender: *mut c_vo
 fn ax_press_target() -> *mut c_void {
     // SAFETY: objc_msgSend is called through the exact signatures of alloc and init; `press:` matches "v@:@"
     unsafe {
-        let name = c"CamillaTapTrayPress";
+        let name = c"EON EQ TrayPress";
         let cls = objc_allocateClassPair(class(c"NSObject"), name.as_ptr(), 0);
         // null when an earlier call already registered the class
         if !cls.is_null() {

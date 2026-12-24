@@ -511,18 +511,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "camillatap"
-version = "0.1.0"
-dependencies = [
- "eframe",
- "egui-wgpu",
- "serde",
- "serde_json",
- "tray-icon",
- "winit",
-]
-
-[[package]]
 name = "cc"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -867,6 +855,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "eon-eq"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "egui-wgpu",
+ "serde",
+ "serde_json",
+ "tray-icon",
+ "winit",
 ]
 
 [[package]]

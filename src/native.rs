@@ -17,8 +17,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const AGGREGATE_UID: &str = "dev.local.camillatap.native";
-const AGGREGATE_NAME: &str = "CamillaTap Native";
+const AGGREGATE_UID: &str = "dev.local.eoneq.native";
+const AGGREGATE_NAME: &str = "EON EQ Native";
 const DEVICE_UID: u32 = fourcc(b"uid ");
 const DEVICE_IS_ALIVE: u32 = fourcc(b"livn");
 const BUFFER_FRAME_SIZE: u32 = fourcc(b"fsiz");
@@ -37,7 +37,7 @@ const STALL: Duration = Duration::from_secs(2);
 pub const MONO: &str = "The output device needs two channels";
 /// Errors of `start_low_latency`: the output never asked for sound, and the driver didn't deliver any.
 pub const ASLEEP: &str = "The output device didn't start";
-const NO_SOUND: &str = "No sound came through CamillaTap.driver";
+const NO_SOUND: &str = "No sound came through EON EQ.driver";
 /// Fixed-point scale of the sums of squares, so meters can take them with one atomic swap.
 const SUM_SCALE: f64 = (1u64 << 32) as f64;
 
@@ -559,7 +559,7 @@ impl NativeIo {
         Self::open(Via::Tap(&desc), own, device, rate, buffer, params, ring)
     }
 
-    /// `start` with the sound from CamillaTap.driver, which then takes the place of `output` as the macOS output.
+    /// `start` with the sound from EON EQ.driver, which then takes the place of `output` as the macOS output.
     /// It carries whatever plays to the macOS output, call apps too.
     pub fn start_low_latency(
         output: &str,
@@ -1045,7 +1045,7 @@ mod tests {
     }
 
     const SPEAKERS: &str = "MacBook Pro Speakers";
-    const NOISE_ENV: &str = "CAMILLATAP_TEST_NOISE";
+    const NOISE_ENV: &str = "EONEQ_TEST_NOISE";
 
     /// White noise peaking at -66 dBFS on every channel.
     unsafe extern "C" fn noise_proc(

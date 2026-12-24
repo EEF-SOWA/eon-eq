@@ -168,12 +168,12 @@ impl Reader {
     }
 }
 
-/// Creates two taps: CAMILLATAP_SRC_PID is what plays into the EQ, CAMILLATAP_OUT_PID what plays its output.
+/// Creates two taps: EONEQ_SRC_PID is what plays into the EQ, EONEQ_OUT_PID what plays its output.
 #[test]
 #[ignore]
 fn latency_of_output_process() {
-    let src = Reader::start("CAMILLATAP_SRC_PID", "dev.local.camillatap.test.src");
-    let out = Reader::start("CAMILLATAP_OUT_PID", "dev.local.camillatap.test.out");
+    let src = Reader::start("EONEQ_SRC_PID", "dev.local.eoneq.test.src");
+    let out = Reader::start("EONEQ_OUT_PID", "dev.local.eoneq.test.out");
     std::thread::sleep(Duration::from_millis(2200));
     let rate = nominal_rate(src.dev.aggregate.id).expect("tap rate");
     assert_eq!(

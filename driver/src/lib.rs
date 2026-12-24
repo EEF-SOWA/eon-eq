@@ -1,6 +1,6 @@
 //! AudioServerPlugIn with one stereo output device and a hidden input device that plays the same samples back.
-//! Neither exists until CamillaTap switches them on, and both go when it quits or dies, so a Mac without a running
-//! CamillaTap never plays into silence.
+//! Neither exists until EON EQ switches them on, and both go when it quits or dies, so a Mac without a running
+//! EON EQ never plays into silence.
 
 mod ring;
 
@@ -27,8 +27,8 @@ const MUTE: Id = 5;
 const IN_DEVICE: Id = 6;
 const IN_STREAM: Id = 7;
 
-const OUT_UID: &str = "dev.local.camillatap.out";
-const IN_UID: &str = "dev.local.camillatap.loopback";
+const OUT_UID: &str = "dev.local.eoneq.out";
+const IN_UID: &str = "dev.local.eoneq.loopback";
 
 /// On the plug-in object, a CFString: the latency in frames the output device should report, or empty to remove the
 /// devices. It was 'eqon' in 0.1.1, which could hang the audio server.
@@ -142,7 +142,7 @@ struct State {
     target: AtomicU32,
     /// Host time of sample 0 at every rate, so two devices at one rate always count the same samples.
     start: AtomicU64,
-    /// Scalar. CamillaTap copies it to the real output; the samples here stay untouched.
+    /// Scalar. EON EQ copies it to the real output; the samples here stay untouched.
     volume: AtomicU32,
     mute: AtomicBool,
     /// Clients doing IO, per device.
@@ -257,7 +257,7 @@ fn disown(pid: i32) {
         if *lease == mine {
             STATE.owner.store(0, Ordering::Release);
             log(
-                c"CamillaTap driver: devices gone, owner was %d (%d)",
+                c"EON EQ driver: devices gone, owner was %d (%d)",
                 pid,
                 0,
             );
@@ -292,7 +292,7 @@ fn own(pid: i32) -> i32 {
     }
     STATE.owner.store(pid, Ordering::Release);
     if was == 0 {
-        log(c"CamillaTap driver: devices on for process %d (%d)", pid, 0);
+        log(c"EON EQ driver: devices on for process %d (%d)", pid, 0);
         owner_changed();
     }
     OK
@@ -313,7 +313,7 @@ fn watch(pid: i32) -> bool {
     let none = std::ptr::null();
     if queue < 0 || unsafe { kevent(queue, &exit, 1, std::ptr::null_mut(), 0, none) } != 0 {
         log(
-            c"CamillaTap driver: can't watch process %d (%d)",
+            c"EON EQ driver: can't watch process %d (%d)",
             pid,
             queue,
         );
@@ -440,7 +440,7 @@ fn plugin_value(selector: u32, qualifier: CfRef) -> Option<Value> {
         b"bcls" => u32s(&[cc(b"aobj")]),
         b"clas" => u32s(&[cc(b"aplg")]),
         b"stdv" => u32s(&[0]),
-        b"lmak" => Some(Value::Text("CamillaTap")),
+        b"lmak" => Some(Value::Text("EON EQ")),
         b"ownd" | b"dev#" => ids(devices),
         b"box#" | b"clk#" => u32s(&[]),
         b"uidb" => u32s(&[0]),
@@ -482,13 +482,13 @@ fn device_value(device: Id, selector: u32, scope: u32) -> Option<Value> {
         b"clas" => u32s(&[cc(b"adev")]),
         b"stdv" => u32s(&[PLUGIN]),
         b"lnam" => Some(Value::Text(if out {
-            "CamillaTap"
+            "EON EQ"
         } else {
-            "CamillaTap Loopback"
+            "EON EQ Loopback"
         })),
-        b"lmak" => Some(Value::Text("CamillaTap")),
+        b"lmak" => Some(Value::Text("EON EQ")),
         b"uid " => Some(Value::Text(if out { OUT_UID } else { IN_UID })),
-        b"muid" => Some(Value::Text("dev.local.camillatap.driver")),
+        b"muid" => Some(Value::Text("dev.local.eoneq.driver")),
         b"ownd" => match (here, out) {
             (false, _) => u32s(&[]),
             (true, true) => ids(&[OUT_STREAM, VOLUME, MUTE]),
@@ -777,7 +777,7 @@ unsafe extern "C" fn initialize(_: DriverRef, host: *mut Host) -> i32 {
     // SAFETY: no arguments
     let now = unsafe { mach_absolute_time() };
     STATE.start.store(now, Ordering::Relaxed);
-    log(c"CamillaTap driver: loaded (%d %d)", 0, 1);
+    log(c"EON EQ driver: loaded (%d %d)", 0, 1);
     OK
 }
 
@@ -1072,7 +1072,7 @@ static DRIVER: &Interface = &INTERFACE;
 /// # Safety
 /// `kind` must be a CFUUIDRef, as CFPlugIn passes it.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn CamillaTapDriverFactory(_: CfRef, kind: CfRef) -> *mut c_void {
+pub unsafe extern "C" fn EonEqDriverFactory(_: CfRef, kind: CfRef) -> *mut c_void {
     if unsafe { CFUUIDGetUUIDBytes(kind) } != PLUGIN_TYPE {
         return std::ptr::null_mut();
     }

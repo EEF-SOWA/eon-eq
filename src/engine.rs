@@ -21,18 +21,30 @@ pub struct NativeConfig {
     pub bands: Vec<Band>,
     pub preamp: f64,
     pub limiter: bool,
-    /// Through CamillaTap.driver when it can be used.
+    /// Through EON EQ.driver when it can be used.
     pub low_latency: bool,
 }
 
 pub type WakeUi = Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>;
 
-/// Makes this the only running EON EQ: `tap.lock` in `dir`, which older versions lock while they own the tap.
-/// Held until the file is dropped; the kernel releases it on a crash.
-pub fn lock_instance(dir: &Path) -> Result<File, TryLockError> {
-    let file = File::create(dir.join("tap.lock")).map_err(TryLockError::Error)?;
-    file.try_lock()?;
-    Ok(file)
+/// Makes this the only running EON EQ: `tap.lock` in `dir`, and in `old`, the folder of versions named CamillaTap.
+/// The settings in `old` move to `dir` if it has none, so an update keeps them.
+/// Held until the files are dropped; the kernel releases them on a crash.
+pub fn lock_instance(dir: &Path, old: &Path) -> Result<Vec<File>, TryLockError> {
+    let lock = |d: &Path| {
+        let file = File::create(d.join("tap.lock")).map_err(TryLockError::Error)?;
+        file.try_lock()?;
+        Ok(file)
+    };
+    let mut held = vec![lock(dir)?];
+    if old.is_dir() {
+        held.push(lock(old)?);
+        let (from, to) = (old.join("settings.json"), dir.join("settings.json"));
+        if from.exists() && !to.exists() {
+            std::fs::rename(from, to).map_err(TryLockError::Error)?;
+        }
+    }
+    Ok(held)
 }
 
 #[derive(Debug, PartialEq)]
@@ -117,8 +129,10 @@ pub fn drop_stale_applies(cmds: &mut Vec<Cmd>) {
 pub fn filter_playback_devices(names: Vec<String>) -> Vec<String> {
     names
         .into_iter()
-        // the driver's output, "CamillaTap Input", and the engine's private device
-        .filter(|n| n != driver::OUTPUT_NAME && !n.starts_with("CamillaTap "))
+        // the driver's output, the engine's private device, and the devices of versions named CamillaTap
+        .filter(|n| {
+            n != driver::OUTPUT_NAME && !n.starts_with("EON EQ ") && !n.starts_with("CamillaTap")
+        })
         .collect()
 }
 
@@ -235,13 +249,47 @@ mod tests {
 
     #[test]
     fn only_one_instance_holds_the_lock() {
-        let dir = std::env::temp_dir().join(format!("camillatap-lock-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("eoneq-lock-{}", std::process::id()));
+        let old = dir.join("no-old-folder");
         std::fs::create_dir_all(&dir).unwrap();
-        let held = lock_instance(&dir).unwrap();
-        assert!(matches!(lock_instance(&dir), Err(TryLockError::WouldBlock)));
+        let held = lock_instance(&dir, &old).unwrap();
+        assert!(matches!(
+            lock_instance(&dir, &old),
+            Err(TryLockError::WouldBlock)
+        ));
         drop(held);
-        assert!(lock_instance(&dir).is_ok());
+        assert!(lock_instance(&dir, &old).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_update_takes_over_the_old_settings() {
+        let root = std::env::temp_dir().join(format!("eoneq-update-{}", std::process::id()));
+        let (dir, old) = (root.join("eon-eq"), root.join("camilla-tap"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("settings.json"), "old").unwrap();
+        let settings = || std::fs::read_to_string(dir.join("settings.json"));
+
+        // the old app still runs: nothing moves
+        let running = File::create(old.join("tap.lock")).unwrap();
+        running.try_lock().unwrap();
+        assert!(matches!(
+            lock_instance(&dir, &old),
+            Err(TryLockError::WouldBlock)
+        ));
+        assert!(settings().is_err());
+        drop(running);
+
+        drop(lock_instance(&dir, &old).unwrap());
+        assert_eq!(settings().unwrap(), "old");
+
+        // settings already in the new folder win
+        std::fs::write(old.join("settings.json"), "stale").unwrap();
+        drop(lock_instance(&dir, &old).unwrap());
+        assert_eq!(settings().unwrap(), "old");
+        assert!(old.join("settings.json").exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -249,6 +297,8 @@ mod tests {
         let names = vec![
             "BOOM".to_string(),
             tap::TAP_AGGREGATE_NAME.to_string(),
+            driver::OUTPUT_NAME.to_string(),
+            "CamillaTap".to_string(),
             "MacBook Pro Speakers".to_string(),
         ];
         assert_eq!(

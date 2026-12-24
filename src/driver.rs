@@ -1,4 +1,4 @@
-//! The app's side of CamillaTap.driver: a virtual output that macOS plays into and a hidden input that plays the
+//! The app's side of EON EQ.driver: a virtual output that macOS plays into and a hidden input that plays the
 //! same samples back. It replaces the process tap, which costs about 50 ms on macOS 15.
 
 use crate::audio::{SCOPE_OUTPUT, rate_of};
@@ -12,13 +12,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// The app's old name, which the installed driver gives its output.
-pub const OUTPUT_NAME: &str = "CamillaTap";
+/// The name the installed driver gives its output.
+pub const OUTPUT_NAME: &str = "EON EQ";
 /// `Status::low_latency` while the engine plays through the driver.
-pub const PLAYING: &str = "Playing through CamillaTap.driver";
-pub const LOOPBACK_UID: &str = "dev.local.camillatap.loopback";
-const OUTPUT_UID: &str = "dev.local.camillatap.out";
-const BUNDLE_ID: &str = "dev.local.camillatap.driver";
+pub const PLAYING: &str = "Playing through EON EQ.driver";
+pub const LOOPBACK_UID: &str = "dev.local.eoneq.loopback";
+const OUTPUT_UID: &str = "dev.local.eoneq.out";
+const BUNDLE_ID: &str = "dev.local.eoneq.driver";
 /// What its devices run at.
 pub const RATES: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
 /// The driver's own property: the latency in frames to report, or empty to remove the devices.
@@ -109,7 +109,7 @@ pub struct Devices {
 
 impl Devices {
     pub fn on() -> Result<Devices, String> {
-        let plugin = installed().ok_or("CamillaTap.driver isn't installed")?;
+        let plugin = installed().ok_or("EON EQ.driver isn't installed")?;
         if !HELD.load(Ordering::Acquire) {
             // those of an app that just died: their buffers may be gone, and the next ones are new
             wait_while(there);
@@ -132,7 +132,7 @@ impl Devices {
                 return Ok(devices);
             }
             if t.elapsed() > APPEAR {
-                return Err("CamillaTap.driver's devices didn't appear".into());
+                return Err("EON EQ.driver's devices didn't appear".into());
             }
             thread::sleep(Duration::from_millis(10));
         }
@@ -147,7 +147,7 @@ impl Devices {
                 return Ok(());
             }
             if t.elapsed() > APPEAR {
-                return Err(format!("CamillaTap.driver didn't switch to {rate} Hz"));
+                return Err(format!("EON EQ.driver didn't switch to {rate} Hz"));
             }
             for (device, _) in off.into_iter().filter(|(_, off)| *off) {
                 set_nominal_rate(device, rate.into())?;

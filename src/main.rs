@@ -452,7 +452,7 @@ fn plot_mesh(
 
 fn data_dir() -> PathBuf {
     let d = PathBuf::from(std::env::var("HOME").unwrap_or_default())
-        .join("Library/Application Support/camilla-tap");
+        .join("Library/Application Support/eon-eq");
     let _ = std::fs::create_dir_all(&d);
     d
 }
@@ -466,7 +466,7 @@ fn is_virtual(name: &str) -> bool {
     name.contains("BlackHole")
         || name.contains("Multi-Output")
         || name.contains("Aggregate")
-        || name == tap::TAP_AGGREGATE_NAME
+        || name.starts_with("CamillaTap")
         || name == driver::OUTPUT_NAME
 }
 
@@ -1015,9 +1015,7 @@ impl Shared {
             tap::TccStatus::Unavailable => {
                 "Audio Capture permission can't be read (needs macOS 14.2+)"
             }
-            tap::TccStatus::Unknown => {
-                "EON EQ needs Audio Capture permission to hear system audio"
-            }
+            tap::TccStatus::Unknown => "EON EQ needs Audio Capture permission to hear system audio",
         };
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(WARN, text);
@@ -1447,7 +1445,7 @@ impl Shared {
                     ui.label("Input");
                     ui.horizontal(|ui| {
                         ui.label(if st.tap_active { "System audio (active)" } else { "System audio (off)" })
-                            .on_hover_text("Every app's audio, from the process tap or from CamillaTap.driver with Low latency");
+                            .on_hover_text("Every app's audio, from the process tap or from EON EQ.driver with Low latency");
                         if ui.button("Rescan").on_hover_text("Refresh the output list").clicked() {
                             self.send(Cmd::RefreshDevices);
                         }
@@ -1514,7 +1512,7 @@ impl Shared {
             self.save_soon();
         }
         changed |= ui
-            .checkbox(&mut self.s.low_latency, "Low latency (needs CamillaTap.driver)")
+            .checkbox(&mut self.s.low_latency, "Low latency (needs EON EQ.driver)")
             .on_hover_text(
                 "macOS plays into a virtual output that EON EQ reads directly: about 12 ms instead of 54. \
                  Call apps then go through the EQ too, and apps set to a particular output skip it.",
@@ -1533,7 +1531,7 @@ impl Shared {
             .changed();
         ui.label(
                     RichText::new(
-                        "System audio comes from a Core Audio Process Tap (macOS 14.2+), or from CamillaTap.driver. \
+                        "System audio comes from a Core Audio Process Tap (macOS 14.2+), or from EON EQ.driver. \
                          Grant Audio Capture once; after Stop or Quit audio plays directly again.",
                     )
                     .small()
@@ -3024,8 +3022,9 @@ impl eframe::App for App {
 }
 
 /// The lock that makes this the only running copy; without it, says why and exits.
-fn lock_or_exit() -> File {
-    let (title, text) = match engine::lock_instance(&data_dir()) {
+fn lock_or_exit() -> Vec<File> {
+    let dir = data_dir();
+    let (title, text) = match engine::lock_instance(&dir, &dir.with_file_name("camilla-tap")) {
         Ok(lock) => return lock,
         Err(TryLockError::WouldBlock) => (
             "EON EQ is already running",
@@ -3033,7 +3032,7 @@ fn lock_or_exit() -> File {
         ),
         Err(TryLockError::Error(e)) => (
             "EON EQ can't start",
-            format!("Couldn't lock tap.lock in {}: {e}", data_dir().display()),
+            format!("Couldn't lock tap.lock in {}: {e}", dir.display()),
         ),
     };
     eprintln!("{title}. {text}");
@@ -3060,7 +3059,7 @@ fn main() -> eframe::Result {
     wgpu_setup.instance_descriptor.backends = egui_wgpu::wgpu::Backends::METAL;
     wgpu_setup.power_preference = egui_wgpu::wgpu::PowerPreference::LowPower;
     wgpu_setup.device_descriptor = Arc::new(|_adapter| egui_wgpu::wgpu::DeviceDescriptor {
-        label: Some("camillatap wgpu device"),
+        label: Some("eon-eq wgpu device"),
         required_limits: egui_wgpu::wgpu::Limits {
             max_texture_dimension_2d: 8192,
             ..egui_wgpu::wgpu::Limits::default()
@@ -3387,6 +3386,7 @@ mod tests {
         for virt in [
             "BlackHole 2ch",
             tap::TAP_AGGREGATE_NAME,
+            "CamillaTap",
             driver::OUTPUT_NAME,
         ] {
             assert_eq!(

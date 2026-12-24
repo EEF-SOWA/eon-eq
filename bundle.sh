@@ -28,13 +28,15 @@ fi
 cargo build --release
 # nothing is deleted; the binary is renamed into place, as macOS can kill a running app whose file is written over
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/release/camillatap "$APP/Contents/MacOS/camillatap.new"
-mv -f "$APP/Contents/MacOS/camillatap.new" "$APP/Contents/MacOS/camillatap"
+cp target/release/eon-eq "$APP/Contents/MacOS/eon-eq.new"
+mv -f "$APP/Contents/MacOS/eon-eq.new" "$APP/Contents/MacOS/eon-eq"
+# the binary's old name, which would fail the signature check
+[ ! -e "$APP/Contents/MacOS/camillatap" ] || mv -f "$APP/Contents/MacOS/camillatap" dist/camillatap.old
 # regenerate with assets/make-icon.sh
 cp assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
 # NSAudioCaptureUsageDescription: the process tap; NSMicrophoneUsageDescription: reading the loopback input of
-# CamillaTap.driver
+# EON EQ.driver
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -42,8 +44,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleName</key><string>EON EQ</string>
   <key>CFBundleDisplayName</key><string>EON EQ</string>
-  <key>CFBundleIdentifier</key><string>dev.local.camillatap</string>
-  <key>CFBundleExecutable</key><string>camillatap</string>
+  <key>CFBundleIdentifier</key><string>dev.local.eoneq</string>
+  <key>CFBundleExecutable</key><string>eon-eq</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>$VERSION</string>

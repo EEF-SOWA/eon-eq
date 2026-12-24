@@ -17,8 +17,8 @@ type Sel = *mut c_void;
 pub const TAP_AGGREGATE_UID: &str = "dev.local.camillatap.tap";
 pub const TAP_AGGREGATE_NAME: &str = "CamillaTap Input";
 /// The private aggregate that only exists for a moment to trigger the Audio Capture prompt.
-const PERMISSION_AGGREGATE_UID: &str = "dev.local.camillatap.permission";
-const PERMISSION_AGGREGATE_NAME: &str = "CamillaTap Permission";
+const PERMISSION_AGGREGATE_UID: &str = "dev.local.eoneq.permission";
+const PERMISSION_AGGREGATE_NAME: &str = "EON EQ Permission";
 /// Calls stay out of the EQ (and keep their own echo cancellation) when excluded from the tap.
 pub const CALL_APP_BUNDLE_IDS: &[&str] = &[
     "com.apple.FaceTime",
@@ -1085,8 +1085,8 @@ mod tests {
     #[test]
     #[ignore]
     fn coreaudio_destroy_leftovers_removes_leaked_aggregate_and_taps() {
-        const UID: &str = "dev.local.camillatap.test.leftover";
-        const NAME: &str = "CamillaTap Leftover Test";
+        const UID: &str = "dev.local.eoneq.test.leftover";
+        const NAME: &str = "EON EQ Leftover Test";
         struct Cleanup;
         impl Drop for Cleanup {
             fn drop(&mut self) {

@@ -2,9 +2,7 @@
 
 Menu bar app for system-wide parametric EQ on macOS 14.2+ through a Core Audio Process Tap. No BlackHole or other loopback driver needed. An optional driver of its own lowers the latency.
 
-System audio → process tap or CamillaTap.driver → preamp + 8-band PEQ + lookahead peak limiter (in the app's own audio callback) → your DAC/speakers.
-
-EON EQ was called CamillaTap. The driver and its output, the bundle ID and the settings folder keep that name, so permissions, settings and an installed driver go on working.
+System audio → process tap or EON EQ.driver → preamp + 8-band PEQ + lookahead peak limiter (in the app's own audio callback) → your DAC/speakers.
 
 The DSP was checked against [CamillaDSP](https://github.com/HEnquist/camilladsp) v5 (sample-accurate, difference below -150 dB with the limiter idle).
 
@@ -20,7 +18,7 @@ The DSP was checked against [CamillaDSP](https://github.com/HEnquist/camilladsp)
 ## How it works
 There are two ways for the sound to get in.
 - **Process tap** (works out of the box): adds about 54 ms at a buffer of 128. Start creates a tap on the chosen output that mutes what plays there at the source while it's read. It processes the output's first stream; channels 3 and up pass without EQ.
-- **Low latency** (in Settings, default on): adds about 12 ms at 128. It needs CamillaTap.driver, a virtual output that macOS plays into and the app reads directly, without the tap. macOS then shows `CamillaTap` as the output; its volume and mute are those of the real one. The device exists only while the app plays, so quitting or a crash gives the real output back. Call apps go through the EQ too, and an app set to a particular output (often a DAW) skips it. If the driver isn't there or fails, the app uses the tap and tries the driver again later.
+- **Low latency** (in Settings, default on): adds about 12 ms at 128. It needs EON EQ.driver, a virtual output that macOS plays into and the app reads directly, without the tap. macOS then shows `EON EQ` as the output; its volume and mute are those of the real one. The device exists only while the app plays, so quitting or a crash gives the real output back. Call apps go through the EQ too, and an app set to a particular output (often a DAW) skips it. If the driver isn't there or fails, the app uses the tap and tries the driver again later.
 
 - **Stop** and **Quit** let go of the tap or the driver's devices, so audio plays straight to the output again.
 - Call apps (FaceTime, Zoom, Discord, Teams, Slack, WhatsApp, Telegram, KakaoTalk and their helper processes) are excluded by default with the process tap, so calls and anything else those apps play skip the EQ; with low latency they can't be. One opened while the EQ runs is picked up within about 2 s.
@@ -37,7 +35,7 @@ Left-click opens a popover (status, EQ on/Bypassed and Mute, presets, mini EQ cu
 ## Files
 Only one EON EQ runs at a time: a second one says so and exits. Quit the first from the menu bar to switch to another copy.
 
-Files live in `~/Library/Application Support/camilla-tap/`: `settings.json` and `tap.lock` (locked by the running EON EQ, so a second one can't start). `camilladsp`, `camilladsp*.log`, `camilladsp.pid` and `camillatap.yml` left by an old install can be deleted.
+Files live in `~/Library/Application Support/eon-eq/`: `settings.json` and `tap.lock` (locked by the running EON EQ, so a second one can't start). `camilladsp`, `camilladsp*.log`, `camilladsp.pid` and `camillatap.yml` left by an old install can be deleted.
 
 ## Tests
 `cargo test` runs the app's unit tests. `cargo test` in `driver/` runs the driver's, and `driver/build.sh` runs them too. The ignored tests touch real CoreAudio devices; run them by hand only, with EON EQ quit. Some need Audio Capture permission for the terminal that runs them.
