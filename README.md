@@ -31,7 +31,7 @@ Left-click opens a popover (status, CPU/RAM/DSP, output picker, mini EQ curve, m
 ## Engine
 Spawns `camilladsp -w -p 1235` and drives it over the v5 websocket protocol. v5 is needed for low latency: it sizes the CoreAudio IO buffers from the Buffer setting, where v4 always runs with 512 frames. `CAMILLA_TAP_PORT` picks another port, `CAMILLA_TAP_LOG` the log level (error/warn/info/debug/trace, default warn). A v5 engine already on the port is attached read-only until Start; one left behind by a crash is killed on the next launch.
 
-Files live in `~/Library/Application Support/camilla-tap/`: the `camilladsp` binary, `settings.json`, `camilladsp.log` (previous run: `camilladsp.prev.log`), `camilladsp.pid`, and `camillatap.yml` from More › Export config.
+Files live in `~/Library/Application Support/camilla-tap/`: the `camilladsp` binary, `settings.json`, `camilladsp.log` (previous run: `camilladsp.prev.log`), `camilladsp.pid`, `tap.lock` (held by the CamillaTap that owns the system tap, whatever its port), and `camillatap.yml` from More › Export config.
 
 ## Tests
 `cargo test` runs the unit tests. `cargo test -- --ignored camilladsp_accepts_generated_config` checks generated configs with `camilladsp -c`. The other ignored tests read real CoreAudio devices or create a live tap; run them by hand only. Quit CamillaTap before running `smoke_silent_engine` or `coreaudio_config_runs`: they replace its live tap, and they need Audio Capture permission for the terminal that runs them.
