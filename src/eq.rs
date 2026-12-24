@@ -475,6 +475,32 @@ pub fn to_apo(s: &Settings) -> String {
     text
 }
 
+/// RBJ Q of a shelf with slope `s` (1 = 12 dB/oct), as Equalizer APO's BiQuad.cpp computes it.
+fn shelf_q(gain: f64, s: f64) -> f64 {
+    let a = 10f64.powf(gain / 40.0);
+    let x = (a + 1.0 / a) * (1.0 / s - 1.0) + 2.0;
+    // too steep for a biquad (Equalizer APO gets NaN here): use 12 dB/oct
+    if x > 0.0 { x } else { 2.0 }.sqrt().recip()
+}
+
+/// How far Equalizer APO's BiQuadFilter.cpp puts a shelf's center from its corner, as a frequency ratio >= 1.
+fn shelf_corner_ratio(gain: f64, q: f64) -> f64 {
+    let a = 10f64.powf(gain / 40.0);
+    let inv_s = (1.0 / (q * q) - 2.0) / (a + 1.0 / a) + 1.0;
+    10f64.powf(gain.abs() / 80.0 * inv_s)
+}
+
+/// The dB/oct right after a shelf's type: "6dB" or "6 dB". None if missing, malformed or not positive.
+fn apo_slope(t: &[&str]) -> Option<f64> {
+    let first = t.first()?.to_ascii_lowercase();
+    let n = match first.strip_suffix("db") {
+        Some(n) => n,
+        None if t.get(1)?.eq_ignore_ascii_case("db") => &first,
+        None => return None,
+    };
+    n.parse().ok().filter(|v: &f64| v.is_finite() && *v > 0.0)
+}
+
 /// Parses Equalizer APO lines.
 /// Returns the bands and the preamp line if present.
 pub fn parse_apo(text: &str) -> (Vec<Band>, Option<f64>) {
@@ -495,9 +521,8 @@ pub fn parse_apo(text: &str) -> (Vec<Band>, Option<f64>) {
         if !t[0].starts_with("Filter") {
             continue;
         }
-        // shortcut: shelves without a Q import as Q 0.707 (LS/HS are fixed-slope, LSC/HSC conventions differ);
-        // approximate, map slope/corner exactly if shelf imports sound off.
-        let kind = match t.get(pos + 1).copied().unwrap_or("") {
+        let code = t.get(pos + 1).copied().unwrap_or("");
+        let kind = match code {
             "PK" | "PEQ" | "Modal" => Kind::Peaking,
             "LS" | "LSC" | "LSQ" => Kind::Lowshelf,
             "HS" | "HSC" | "HSQ" => Kind::Highshelf,
@@ -512,17 +537,40 @@ pub fn parse_apo(text: &str) -> (Vec<Band>, Option<f64>) {
                 .and_then(|v| v.parse::<f64>().ok())
                 .filter(|v| v.is_finite())
         };
-        let Some(freq) = val("Fc") else { continue };
-        // "BW Oct N" → Q = sqrt(2^N) / (2^N - 1)
-        let q = val("Q")
-            .or_else(|| val("Oct").map(|n| 2f64.powf(n).sqrt() / (2f64.powf(n) - 1.0)))
-            .filter(|q| q.is_finite());
+        let Some(mut freq) = val("Fc") else { continue };
+        let gain = val("Gain").unwrap_or(0.0);
+        let q = if matches!(kind, Kind::Lowshelf | Kind::Highshelf) {
+            // the gain the band will run at, so slope and corner fit it
+            let g = gain.clamp(GAIN_MIN, GAIN_MAX);
+            let corner = matches!(code, "LS" | "HS");
+            let q = apo_slope(&t[pos + 2..])
+                .map(|db| shelf_q(g, db / 12.0))
+                .or_else(|| val("Q"))
+                .filter(|q| q.is_finite() && *q > 0.0);
+            // LS/HS give the corner frequency, except in their bare form
+            if let (true, Some(q)) = (corner, q) {
+                let ratio = shelf_corner_ratio(g, q.clamp(Q_MIN, Q_MAX));
+                if kind == Kind::Lowshelf {
+                    freq *= ratio;
+                } else {
+                    freq /= ratio;
+                }
+            }
+            // Equalizer APO's default slope; it ignores "BW Oct" on shelves
+            q.unwrap_or_else(|| shelf_q(g, 0.9))
+        } else {
+            // "BW Oct N" → Q = sqrt(2^N) / (2^N - 1)
+            val("Q")
+                .or_else(|| val("Oct").map(|n| 2f64.powf(n).sqrt() / (2f64.powf(n) - 1.0)))
+                .filter(|q| q.is_finite())
+                .unwrap_or(0.707)
+        };
         bands.push(Band {
             on: t[pos] == "ON",
             kind,
             freq,
-            gain: val("Gain").unwrap_or(0.0),
-            q: q.unwrap_or(0.707),
+            gain,
+            q,
         });
     }
     (bands, preamp)
@@ -606,11 +654,203 @@ mod tests {
                 kind: Kind::Lowshelf,
                 freq: 105.0,
                 gain: 2.0,
-                q: 0.707
+                q: shelf_q(2.0, 0.9)
             }
         );
         assert_eq!(b[2].kind, Kind::Highpass);
         assert_eq!(b[2].q, 0.5);
+    }
+
+    fn apo_band(filter: &str) -> Band {
+        let (mut b, _) = parse_apo(&format!("Filter 1: ON {filter}"));
+        assert_eq!(b.len(), 1, "{filter}");
+        b.remove(0)
+    }
+
+    fn near(a: f64, b: f64, tol: f64) {
+        assert!((a - b).abs() < tol, "{a} != {b}");
+    }
+
+    // Expected values worked out from Equalizer APO 1.4's BiQuad.cpp and BiQuadFilter.cpp. The Q values in its
+    // wiki's shelf examples (0.6473, 0.4272) are not these: they equal the same slopes only at a gain of 20 dB.
+    #[test]
+    fn apo_shelf_slope_sets_q_at_the_center() {
+        for (text, kind, freq, gain, q) in [
+            (
+                "LSC 10.8 dB Fc 300 Hz Gain 5.0 dB",
+                Kind::Lowshelf,
+                300.0,
+                5.0,
+                0.6694,
+            ),
+            (
+                "HSC 6 dB Fc 100 Hz Gain -6.0 dB",
+                Kind::Highshelf,
+                100.0,
+                -6.0,
+                0.4926,
+            ),
+            // no slope and no Q: 0.9 * 12 = 10.8 dB/oct, center frequency
+            (
+                "LS Fc 300 Hz Gain 5.0 dB",
+                Kind::Lowshelf,
+                300.0,
+                5.0,
+                0.6694,
+            ),
+            (
+                "LSC Fc 300 Hz Gain 5.0 dB",
+                Kind::Lowshelf,
+                300.0,
+                5.0,
+                0.6694,
+            ),
+            (
+                "LSQ Fc 300 Hz Gain 5.0 dB",
+                Kind::Lowshelf,
+                300.0,
+                5.0,
+                0.6694,
+            ),
+            (
+                "HS Fc 1000 Hz Gain -3.0 dB",
+                Kind::Highshelf,
+                1000.0,
+                -3.0,
+                0.6703,
+            ),
+        ] {
+            let b = apo_band(text);
+            assert_eq!((b.kind, b.freq, b.gain), (kind, freq, gain), "{text}");
+            near(b.q, q, 5e-5);
+            // half the gain at the center, all of it on the shelf, none on the other side
+            near(band_db_at(&b, 48000.0, freq), gain / 2.0, 1e-9);
+            let (on, off) = if kind == Kind::Lowshelf {
+                (1.0, 23900.0)
+            } else {
+                (23900.0, 1.0)
+            };
+            near(band_db_at(&b, 48000.0, on), gain, 0.01);
+            near(band_db_at(&b, 48000.0, off), 0.0, 0.01);
+        }
+        // a stated slope wins over a Q
+        let b = apo_band("LSC 12 dB Fc 300 Hz Gain 5 dB Q 3");
+        near(b.q, std::f64::consts::FRAC_1_SQRT_2, 1e-9);
+    }
+
+    #[test]
+    fn apo_shelf_corner_moves_to_the_center() {
+        // text, corner, center, Q, dB at the corner
+        for (text, corner, freq, q, at_corner) in [
+            (
+                "LS 6dB Fc 50.0 Hz Gain 7.2 dB",
+                50.0,
+                75.6781,
+                0.48945,
+                4.94718,
+            ),
+            (
+                "LS 12dB Fc 2000 Hz Gain -5.0 dB",
+                2000.0,
+                2309.5640,
+                std::f64::consts::FRAC_1_SQRT_2,
+                -3.19168,
+            ),
+            (
+                "HS 6dB Fc 12000 Hz Gain 10.0 dB",
+                12000.0,
+                6748.0959,
+                0.47998,
+                7.97449,
+            ),
+            (
+                "HS 12dB Fc 500 Hz Gain 5.0 dB",
+                500.0,
+                432.9822,
+                std::f64::consts::FRAC_1_SQRT_2,
+                3.18341,
+            ),
+        ] {
+            let b = apo_band(text);
+            near(b.freq, freq, 1e-3);
+            near(b.q, q, 5e-5);
+            near(band_db_at(&b, 48000.0, b.freq), b.gain / 2.0, 1e-9);
+            near(band_db_at(&b, 48000.0, corner), at_corner, 1e-3);
+        }
+    }
+
+    #[test]
+    fn apo_shelf_explicit_q_and_ignored_bandwidth() {
+        for code in ["LSC", "LSQ", "HSC", "HSQ"] {
+            let b = apo_band(&format!("{code} Fc 300 Hz Gain 5 dB Q 0.6473"));
+            assert_eq!((b.freq, b.q), (300.0, 0.6473));
+        }
+        // a bandwidth is ignored: default slope, no corner shift
+        for code in ["LS", "LSC", "LSQ", "HS", "HSC", "HSQ"] {
+            let b = apo_band(&format!("{code} Fc 300 Hz Gain 5 dB BW Oct 1"));
+            assert_eq!(b.freq, 300.0, "{code}");
+            near(b.q, 0.6694, 5e-5);
+        }
+        // with LS/HS the frequency next to a Q is the corner; these Qs are a 6 dB/oct slope at their gain
+        let b = apo_band("LS Fc 50 Hz Gain 7.2 dB Q 0.4894525");
+        assert_eq!(b.q, 0.4894525);
+        near(b.freq, 75.6781, 1e-3);
+        let b = apo_band("HS Fc 100 Hz Gain -6 dB Q 0.4926357");
+        near(b.freq, apo_band("HS 6dB Fc 100 Hz Gain -6 dB").freq, 1e-3);
+    }
+
+    #[test]
+    fn apo_shelf_edge_cases_stay_finite() {
+        for (a, b) in [
+            ("LS 6dB", "LS 6 dB"),
+            ("HS 12dB", "HS 12 DB"),
+            ("LSC 10.8dB", "LSC 10.8 db"),
+            // not a usable slope: same as none
+            ("LSC xdB", "LSC"),
+            ("LS 0 dB", "LS"),
+            ("HS -6dB", "HS"),
+            ("HSC dB", "HSC"),
+            // too steep for a biquad
+            ("LSC 1000 dB", "LSC 12 dB"),
+        ] {
+            let tail = "Fc 200 Hz Gain 4 dB";
+            assert_eq!(
+                apo_band(&format!("{a} {tail}")),
+                apo_band(&format!("{b} {tail}"))
+            );
+        }
+        for code in ["LS", "HS", "LSC", "HSC", "LSQ", "HSQ"] {
+            for slope in [
+                "",
+                "1e-300 dB",
+                "0.01 dB",
+                "6dB",
+                "12 dB",
+                "13 dB",
+                "1e300dB",
+            ] {
+                for gain in [0.0, 5.0, -24.0, 1e300, -1e300] {
+                    for q in ["", "Q 0", "Q -1", "Q 1e-300", "Q 1e300", "BW Oct 0"] {
+                        let text = format!("{code} {slope} Fc 1000 Hz Gain {gain} dB {q}");
+                        let b = apo_band(&text);
+                        assert!(b.freq.is_finite() && b.q.is_finite(), "{text}: {b:?}");
+                        assert!(band_db_at(&b, 48000.0, 1000.0).is_finite(), "{text}");
+                        if gain == 0.0 {
+                            assert_eq!(b.freq, 1000.0, "{text}");
+                            near(band_db_at(&b, 48000.0, 300.0), 0.0, 1e-9);
+                        }
+                    }
+                }
+            }
+        }
+        // an imported shelf exports as LSC/HSC with its Q and reads back the same
+        for text in ["LS 6dB Fc 50 Hz Gain 7.2 dB", "HS Fc 1000 Hz Gain -3 dB"] {
+            let s = Settings {
+                bands: vec![apo_band(text)],
+                ..Settings::default()
+            };
+            assert_eq!(parse_apo(&to_apo(&s)).0, s.bands);
+        }
     }
 
     #[test]
