@@ -6,6 +6,7 @@ mod engine_check;
 mod eq;
 mod help;
 mod native;
+mod native_run;
 mod spectrum;
 mod tap;
 mod tray;
@@ -770,6 +771,8 @@ impl Shared {
             data_dir().join("camilladsp.log"),
             s.mute,
             s.exclude_call_apps,
+            s.native_engine,
+            Default::default(),
         );
         // the editor below the graph starts on a band that's in use
         let selected = s.bands.iter().position(|b| b.on);
@@ -869,6 +872,9 @@ impl Shared {
 
     /// Current IO buffer warning, recomputed so chunksize or samplerate edits never leave it stale.
     fn io_warning(&self) -> Option<String> {
+        if self.s.native_engine {
+            return None;
+        }
         io_buffer_warning(self.s.chunksize, self.s.samplerate, self.io_frames?)
     }
 
@@ -878,7 +884,38 @@ impl Shared {
             json: eq::build_config_with_io(&self.s, io_frames).to_string(),
             preamp: eq::effective_preamp(&self.s),
             ramp_ms: eq::preamp_ramp_ms(self.s.chunksize, self.s.samplerate) as u64,
+            native: engine::NativeConfig {
+                output: self.s.playback.clone(),
+                rate: self.s.samplerate,
+                buffer: self.s.chunksize,
+                bands: if self.s.bypass {
+                    Vec::new()
+                } else {
+                    self.s.bands.clone()
+                },
+                preamp: eq::effective_preamp(&self.s),
+                limiter: self.s.limiter,
+            },
         }));
+    }
+
+    /// Replaces the engine after the native switch changed; the old one fades out first.
+    fn switch_engine(&mut self) {
+        let Some(old) = self.engine.take() else {
+            return;
+        };
+        let wake = old.wake_ui();
+        drop(old);
+        self.engine = Some(Engine::start(
+            data_dir().join("camilladsp.log"),
+            self.s.mute,
+            self.s.exclude_call_apps,
+            self.s.native_engine,
+            wake,
+        ));
+        if self.running {
+            self.apply();
+        }
     }
 
     fn start(&mut self) {
@@ -1573,6 +1610,17 @@ impl Shared {
             .changed()
         {
             self.send(Cmd::SetExcludeCallApps(self.s.exclude_call_apps));
+            self.save_soon();
+        }
+        if ui
+            .checkbox(&mut self.s.native_engine, "Built-in engine (experimental)")
+            .on_hover_text(
+                "Runs the EQ inside CamillaTap instead of camilladsp: lower latency, one process less. \
+                 Switch back here if anything sounds wrong.",
+            )
+            .changed()
+        {
+            self.switch_engine();
             self.save_soon();
         }
         changed |= ui

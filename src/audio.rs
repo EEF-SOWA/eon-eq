@@ -44,6 +44,15 @@ fn find_output(name: &str) -> Result<Option<ObjectId>, String> {
         .find(|&d| output_channels(d) > 0 && get_string(d, OBJECT_NAME).as_deref() == Some(name)))
 }
 
+/// Names of every device with output channels.
+pub fn output_names() -> Vec<String> {
+    get_ids(SYSTEM_OBJECT, DEVICES, SCOPE_GLOBAL)
+        .into_iter()
+        .filter(|&d| output_channels(d) > 0)
+        .filter_map(|d| get_string(d, OBJECT_NAME))
+        .collect()
+}
+
 /// Smallest CoreAudio IO buffer in frames of the output device named exactly `name`; camilladsp asks for
 /// `chunksize` frames and gets at least this.
 // the current size ('fsiz') is per process, so reading it here says nothing about camilladsp's

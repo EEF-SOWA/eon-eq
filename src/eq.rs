@@ -154,6 +154,8 @@ pub struct Settings {
     pub follow_default_output: bool,
     /// FaceTime, Zoom and other call apps bypass the tap (and the EQ).
     pub exclude_call_apps: bool,
+    /// Run the EQ in this process instead of in camilladsp.
+    pub native_engine: bool,
     /// Draw the live spectrum behind the response curve.
     pub analyzer: bool,
     pub presets: BTreeMap<String, Preset>,
@@ -196,6 +198,7 @@ impl Default for Settings {
             start_hidden: false,
             follow_default_output: true,
             exclude_call_apps: true,
+            native_engine: false,
             analyzer: true,
             presets: BTreeMap::new(),
             preset: String::new(),

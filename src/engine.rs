@@ -1,3 +1,5 @@
+use crate::eq::Band;
+use crate::native_run;
 use crate::spectrum::Ring;
 use crate::tap::{self, AggregateSpec, ObjectId, TapDescription, TapDevice, TccStatus};
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
@@ -23,7 +25,7 @@ fn log_level(value: Option<&str>) -> &'static str {
 
 /// The engine log line for one playback underrun; the one for the recovery is below the default log level.
 const UNDERRUN: &str = "Playback interrupted, no data available";
-const TCC_REQUIRED: &str = "Audio Capture permission is required before starting";
+pub const TCC_REQUIRED: &str = "Audio Capture permission is required before starting";
 const EXCLUDE_FAILED: &str =
     "Couldn't exclude camilladsp from process tap; not started to prevent feedback";
 
@@ -34,7 +36,21 @@ pub struct Config {
     pub preamp: f64,
     /// The filter's ramp time.
     pub ramp_ms: u64,
+    /// The same settings for the native engine.
+    pub native: NativeConfig,
 }
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NativeConfig {
+    pub output: String,
+    pub rate: u32,
+    pub buffer: u32,
+    pub bands: Vec<Band>,
+    pub preamp: f64,
+    pub limiter: bool,
+}
+
+pub type WakeUi = Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>;
 
 /// The config a reconnect or auto-restart replays.
 #[derive(Debug, Clone, PartialEq)]
@@ -119,13 +135,20 @@ pub struct Engine {
     pub spectrum: Arc<Ring>,
     analyze: Arc<AtomicBool>,
     /// Wakes the UI when engine state or audio activity changes while the UI is sleeping.
-    wake_ui: Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>,
+    wake_ui: WakeUi,
+    /// The native engine's thread, None with camilladsp.
+    native: Option<thread::JoinHandle<()>>,
 }
 
 impl Engine {
     /// Pid of the camilladsp we spawned, None while there is none.
     pub fn child_pid(&self) -> Option<i32> {
         self.child.lock().unwrap().as_ref().map(|c| c.id() as i32)
+    }
+
+    /// Outlives the engine, so its replacement can wake the same UI.
+    pub fn wake_ui(&self) -> WakeUi {
+        self.wake_ui.clone()
     }
 
     pub fn set_wake_ui(&self, f: impl Fn() + Send + Sync + 'static) {
@@ -135,6 +158,13 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        if let Some(t) = self.native.take() {
+            // the thread fades out and closes its devices before it ends
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = self.tx.send(Cmd::Wake);
+            let _ = t.join();
+            return;
+        }
         // fade out through the engine's 400 ms mute ramp so quitting doesn't click
         let alive = self.child.lock().unwrap().is_some();
         if alive
@@ -225,7 +255,7 @@ fn count_underruns(log: &Path, pos: u64) -> (u64, u64) {
 }
 
 /// Drops every Apply that a later Apply or Stop supersedes, e.g. a burst queued while the engine was down.
-fn drop_stale_applies(cmds: &mut Vec<Cmd>) {
+pub fn drop_stale_applies(cmds: &mut Vec<Cmd>) {
     let last = cmds
         .iter()
         .rposition(|c| matches!(c, Cmd::Apply(_) | Cmd::Stop));
@@ -515,10 +545,11 @@ fn device_names(v: Value) -> Vec<String> {
 }
 
 /// Playback choices: every CoreAudio output except our own tap aggregate.
-fn filter_playback_devices(names: Vec<String>) -> Vec<String> {
+pub fn filter_playback_devices(names: Vec<String>) -> Vec<String> {
     names
         .into_iter()
-        .filter(|n| n != tap::TAP_AGGREGATE_NAME)
+        // "CamillaTap Input", and the native engine's private device
+        .filter(|n| !n.starts_with("CamillaTap "))
         .collect()
 }
 
@@ -534,9 +565,9 @@ fn exclusion_list(cdsp: ObjectId, call_apps: &[ObjectId]) -> Vec<ObjectId> {
 }
 
 /// How often running call apps are looked up again (a scan takes about 2 ms).
-const CALL_APP_SCAN: Duration = Duration::from_secs(2);
+pub const CALL_APP_SCAN: Duration = Duration::from_secs(2);
 
-fn call_apps(exclude: bool) -> Vec<ObjectId> {
+pub fn call_apps(exclude: bool) -> Vec<ObjectId> {
     if exclude {
         tap::process_objects_by_bundle_ids(tap::CALL_APP_BUNDLE_IDS)
     } else {
@@ -807,7 +838,14 @@ impl Engine {
         }
     }
 
-    pub fn start(log: PathBuf, mute: bool, exclude_call_apps: bool) -> Engine {
+    /// `native` runs the EQ in this process instead of in a camilladsp.
+    pub fn start(
+        log: PathBuf,
+        mute: bool,
+        exclude_call_apps: bool,
+        native: bool,
+        wake_ui: WakeUi,
+    ) -> Engine {
         kill_orphan(&log.with_extension("pid"));
         let (tx, rx) = channel();
         let status = Arc::new(Mutex::new(Status::default()));
@@ -817,7 +855,30 @@ impl Engine {
         let fast_poll = Arc::new(AtomicBool::new(false));
         let spectrum = Arc::new(Ring::new());
         let analyze = Arc::new(AtomicBool::new(false));
-        let wake_ui = Arc::new(OnceLock::new());
+        tx.send(Cmd::RefreshDevices).ok();
+        if native {
+            let sh = native_run::Shared {
+                status: status.clone(),
+                stop: stop.clone(),
+                fast_poll: fast_poll.clone(),
+                analyze: analyze.clone(),
+                spectrum: spectrum.clone(),
+                wake_ui: wake_ui.clone(),
+            };
+            let t = thread::spawn(move || native_run::run(rx, sh, mute, exclude_call_apps));
+            return Engine {
+                tx,
+                status,
+                child,
+                tap,
+                stop,
+                fast_poll,
+                spectrum,
+                analyze,
+                wake_ui,
+                native: Some(t),
+            };
+        }
         let applier = Applier {
             last_config: None,
             failed: false,
@@ -832,7 +893,6 @@ impl Engine {
         let scope = (spectrum.clone(), analyze.clone());
         let wake = wake_ui.clone();
         thread::spawn(move || run(rx, applier, f, scope, wake, log));
-        tx.send(Cmd::RefreshDevices).ok();
         Engine {
             tx,
             status,
@@ -843,6 +903,7 @@ impl Engine {
             spectrum,
             analyze,
             wake_ui,
+            native: None,
         }
     }
 }
@@ -868,13 +929,13 @@ fn sync_spectrum(
 /// How long camilladsp may report Running without any IO before it counts as hung.
 const IO_STALL: Duration = Duration::from_secs(3);
 
-const FAST_POLL_MS: u64 = 33;
-const SILENT_POLL_MS: u64 = 250;
+pub const FAST_POLL_MS: u64 = 33;
+pub const SILENT_POLL_MS: u64 = 250;
 const IDLE_POLL_MS: u64 = 1000;
 /// Full diagnostics every 15th fast pass (~2 Hz at 33 ms); slow passes are always full.
 const FAST_FULL_EVERY: u32 = 15;
 /// After this much silence with the window open, drop from 30 Hz to 4 Hz until sound returns.
-const SILENT_AFTER: Duration = Duration::from_secs(2);
+pub const SILENT_AFTER: Duration = Duration::from_secs(2);
 
 /// (full poll, next pass) for `pass`. Fast: levels every pass (~30 Hz), everything else every 15th (~2 Hz).
 /// Slow: everything every pass (1 Hz hidden, 4 Hz silent), and the count restarts so going fast begins with a full pass.
@@ -886,7 +947,7 @@ fn poll_step(pass: u32, fast: bool) -> (bool, u32) {
     }
 }
 
-fn poll_sleep(fast: bool, silent: bool) -> Duration {
+pub fn poll_sleep(fast: bool, silent: bool) -> Duration {
     if !fast {
         Duration::from_millis(IDLE_POLL_MS)
     } else if silent {
@@ -1333,6 +1394,7 @@ mod tests {
             json: json.into(),
             preamp,
             ramp_ms: 25,
+            native: NativeConfig::default(),
         }
     }
 
@@ -1966,7 +2028,13 @@ mod tests {
     fn engine_comes_back_on_a_new_port() {
         let dir = std::env::temp_dir().join(format!("camillatap-respawn-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let e = Engine::start(dir.join("camilladsp.log"), false, false);
+        let e = Engine::start(
+            dir.join("camilladsp.log"),
+            false,
+            false,
+            false,
+            WakeUi::default(),
+        );
         let answers_after = |old: Option<(i32, u16)>| {
             let t = Instant::now();
             while t.elapsed() < Duration::from_secs(20) {
@@ -1998,7 +2066,7 @@ mod tests {
     #[ignore]
     fn smoke_silent_engine() {
         let log = std::env::temp_dir().join("camillatap-smoke.log");
-        let e = Engine::start(log, false, false);
+        let e = Engine::start(log, false, false, false, WakeUi::default());
         let silent = json!({
             "devices": {"samplerate": 48000, "chunksize": 1024,
                 "capture": {"type": "SignalGenerator", "channels": 2, "signal": {"type": "Sine", "freq": 1000, "level": -20}},
@@ -2049,7 +2117,7 @@ mod tests {
             ..Default::default()
         }];
         let log = std::env::temp_dir().join("camillatap-ca.log");
-        let e = Engine::start(log, true, true);
+        let e = Engine::start(log, true, true, false, WakeUi::default());
         e.tx.send(Cmd::Apply(config(
             &crate::eq::build_config(&st).to_string(),
             crate::eq::effective_preamp(&st),
