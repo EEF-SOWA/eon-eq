@@ -4,7 +4,7 @@ use crate::engine::Status;
 use crate::eq::Settings;
 use crate::tap::{MsgId, MsgSetBool, MsgSetId, class, msg, sel};
 use crate::usage::Usage;
-use crate::{ACCENT, ERR, INK_DIM, db_text, start_disabled_reason};
+use crate::{ACCENT, ERR, INK_DIM, db_text, engine_error, engine_state, start_disabled_reason};
 use std::ffi::{c_char, c_void};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,14 +39,11 @@ pub fn icon_state(
 }
 
 pub fn status_line(st: &Status, running: bool) -> String {
-    if !st.error.is_empty() {
-        return format!("Error: {}", st.error);
+    if let Some(e) = engine_error(st) {
+        return format!("Error: {e}");
     }
-    if !st.connected {
-        return "Starting…".into();
-    }
-    if st.state == "Running" {
-        let mut line = "Running".to_string();
+    let mut line = engine_state(st, running).1.to_string();
+    if st.connected && st.state == "Running" {
         if let Some(rate) = st.capture_rate {
             line += &format!(" · {rate} Hz");
         }
@@ -56,16 +53,8 @@ pub fn status_line(st: &Status, running: bool) -> String {
         if st.underruns > 0 {
             line += &format!(" · {} underruns", st.underruns);
         }
-        return line;
     }
-    if crate::engine::is_error_stop(&st.stop_reason) {
-        return format!("Error: {}", st.stop_reason);
-    }
-    match (running, st.state.as_str()) {
-        (false, _) => "Stopped".into(),
-        (true, "Starting") => "Starting…".into(),
-        (true, state) => state.into(),
-    }
+    line
 }
 
 pub fn dbfs_line(st: &Status) -> String {
@@ -757,7 +746,9 @@ mod tests {
         assert_eq!(status_line(&st, true), "Starting…");
         st.stop_reason = "CaptureError".into();
         st.state = "Inactive".into();
-        assert_eq!(status_line(&st, true), "Error: CaptureError");
+        assert_eq!(status_line(&st, true), "Error: stopped: CaptureError");
+        st.state = "Running".into();
+        assert_eq!(engine_error(&st), None);
         st.error = "camilladsp not found".into();
         assert_eq!(status_line(&st, true), "Error: camilladsp not found");
         assert_eq!(status_line(&Status::default(), false), "Starting…");

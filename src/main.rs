@@ -1212,12 +1212,8 @@ impl Shared {
 
     fn header(&mut self, ui: &mut egui::Ui, st: &Status) {
         ui.horizontal(|ui| {
-            let (lamp, state) = match (st.connected, st.state.as_str()) {
-                (false, _) => (OFF, "engine starting…"),
-                (true, "Running") => (OK, "Running"),
-                (true, s) => (WARN, s),
-            };
-            let state_tip = "Engine status: grey while camilladsp starts, green when running. \
+            let (lamp, state) = engine_state(st, self.running);
+            let state_tip = "Engine status: grey while starting or stopped, green when running. \
                              After you start processing, device errors trigger retries every 2 s; \
                              a device sample-rate change stops and asks you to match rates.";
             let (r, lamp_resp) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
@@ -1265,32 +1261,10 @@ impl Shared {
                 self.help_button(ui);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.running {
-                    if ui
-                        .add(egui::Button::new(big("Stop", INK)).min_size(Vec2::new(86.0, 30.0)))
-                        .on_hover_text("Stop processing; the tap goes away and macOS plays straight to the output")
-                        .clicked()
-                    {
-                        self.stop();
-                    }
-                } else {
-                    let b = egui::Button::new(big("Start", BG))
-                        .fill(ACCENT)
-                        .min_size(Vec2::new(86.0, 30.0));
-                    let why = start_disabled_reason(
-                        st.connected,
-                        &self.s.playback,
-                        self.tcc == tap::TccStatus::Granted,
-                    );
-                    if ui
-                        .add_enabled(why.is_none(), b)
-                        .on_hover_text("Send the current settings to camilladsp and start processing")
-                        .on_disabled_hover_text(why.unwrap_or_default())
-                        .clicked()
-                    {
-                        self.start();
-                    }
-                }
+                let size = Vec2::new(86.0, 30.0);
+                let start = egui::Button::new(big("Start", BG)).fill(ACCENT);
+                let stop = egui::Button::new(big("Stop", INK));
+                self.start_stop(ui, st, start.min_size(size), stop.min_size(size));
                 if ui
                     .add(eq_button(self.s.bypass, Vec2::new(104.0, 30.0)))
                     .on_hover_text(EQ_TIP)
@@ -1307,14 +1281,9 @@ impl Shared {
                 }
             });
         });
-        if !st.error.is_empty() {
+        if let Some(e) = engine_error(st) {
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(ERR, &st.error);
-                self.help_button(ui);
-            });
-        } else if engine::is_error_stop(&st.stop_reason) && st.state != "Running" {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(ERR, format!("stopped: {}", st.stop_reason));
+                ui.colored_label(ERR, e);
                 self.help_button(ui);
             });
         }
@@ -1326,6 +1295,41 @@ impl Shared {
         }
         if let Some(hint) = self.virtual_output_hint() {
             ui.colored_label(WARN, hint);
+        }
+    }
+
+    /// Shows `stop` while processing, else `start`, greyed out with the reason while it can't run.
+    fn start_stop(
+        &mut self,
+        ui: &mut egui::Ui,
+        st: &Status,
+        start: egui::Button,
+        stop: egui::Button,
+    ) {
+        if self.running {
+            if ui
+                .add(stop)
+                .on_hover_text(
+                    "Stop processing; the tap goes away and macOS plays straight to the output",
+                )
+                .clicked()
+            {
+                self.stop();
+            }
+            return;
+        }
+        let why = start_disabled_reason(
+            st.connected,
+            &self.s.playback,
+            self.tcc == tap::TccStatus::Granted,
+        );
+        if ui
+            .add_enabled(why.is_none(), start)
+            .on_hover_text("Send the current settings to camilladsp and start processing")
+            .on_disabled_hover_text(why.unwrap_or_default())
+            .clicked()
+        {
+            self.start();
         }
     }
 
@@ -2288,6 +2292,28 @@ fn rate_mismatch(measured: u32, configured: u32) -> bool {
     measured.abs_diff(configured) > configured / 100
 }
 
+/// Lamp colour and text for the engine's state; `running` is false until Start and after Stop.
+fn engine_state(st: &Status, running: bool) -> (Color32, &str) {
+    match (st.connected, st.state.as_str()) {
+        (false, _) => (OFF, "Starting…"),
+        (true, "Running") => (OK, "Running"),
+        (true, _) if !running => (OFF, "Stopped"),
+        (true, "Starting") => (WARN, "Starting…"),
+        (true, s) => (WARN, s),
+    }
+}
+
+/// The engine's error, else the error it stopped with.
+fn engine_error(st: &Status) -> Option<String> {
+    if !st.error.is_empty() {
+        Some(st.error.clone())
+    } else if engine::is_error_stop(&st.stop_reason) && st.state != "Running" {
+        Some(format!("stopped: {}", st.stop_reason))
+    } else {
+        None
+    }
+}
+
 /// Why START is disabled, or None when it can run.
 fn start_disabled_reason(
     connected: bool,
@@ -2578,13 +2604,7 @@ impl Shared {
 
     fn popover_rows(&mut self, ui: &mut egui::Ui, st: &Status, ctx: &egui::Context) {
         ui.horizontal_wrapped(|ui| {
-            let (lamp, state) = match (st.connected, st.state.as_str()) {
-                (false, _) => (OFF, "Starting…"),
-                (true, "Running") => (OK, "Running"),
-                (true, _) if !self.running => (OFF, "Stopped"),
-                (true, "Starting") => (WARN, "Starting…"),
-                (true, s) => (WARN, s),
-            };
+            let (lamp, state) = engine_state(st, self.running);
             let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
             ui.painter().circle_filled(r.center(), 4.0, lamp);
             ui.label(RichText::new(state).font(strong(14.5)).color(INK));
@@ -2621,14 +2641,7 @@ impl Shared {
         if let Some(hint) = self.virtual_output_hint() {
             ui.label(RichText::new(hint).small().color(WARN));
         }
-        let error = if !st.error.is_empty() {
-            Some(st.error.clone())
-        } else if engine::is_error_stop(&st.stop_reason) && st.state != "Running" {
-            Some(format!("stopped: {}", st.stop_reason))
-        } else {
-            None
-        };
-        if let Some(e) = error {
+        if let Some(e) = engine_error(st) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(e).small().color(ERR));
                 if ui
@@ -2787,34 +2800,8 @@ impl Shared {
     fn popover_footer(&mut self, ui: &mut egui::Ui, st: &Status, ctx: &egui::Context) {
         ui.separator();
         ui.horizontal(|ui| {
-            if self.running {
-                if ui
-                    .button("Stop")
-                    .on_hover_text(
-                        "Stop processing; the tap goes away and macOS plays straight to the output",
-                    )
-                    .clicked()
-                {
-                    self.stop();
-                }
-            } else {
-                let why = start_disabled_reason(
-                    st.connected,
-                    &self.s.playback,
-                    self.tcc == tap::TccStatus::Granted,
-                );
-                if ui
-                    .add_enabled(
-                        why.is_none(),
-                        egui::Button::new(RichText::new("Start").color(BG)).fill(ACCENT),
-                    )
-                    .on_hover_text("Send the current settings to camilladsp and start processing")
-                    .on_disabled_hover_text(why.unwrap_or_default())
-                    .clicked()
-                {
-                    self.start();
-                }
-            }
+            let start = egui::Button::new(RichText::new("Start").color(BG)).fill(ACCENT);
+            self.start_stop(ui, st, start, egui::Button::new("Stop"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .button("Quit")
@@ -3137,6 +3124,26 @@ mod tests {
             pressed,
             repeat,
             modifiers,
+        }
+    }
+
+    #[test]
+    fn engine_state_follows_start_and_stop() {
+        for (connected, state, running, want) in [
+            (false, "Running", true, (OFF, "Starting…")),
+            (true, "Running", true, (OK, "Running")),
+            // still fading out after Stop
+            (true, "Running", false, (OK, "Running")),
+            (true, "Inactive", false, (OFF, "Stopped")),
+            (true, "Starting", true, (WARN, "Starting…")),
+            (true, "Inactive", true, (WARN, "Inactive")),
+        ] {
+            let st = Status {
+                connected,
+                state: state.into(),
+                ..Status::default()
+            };
+            assert_eq!(engine_state(&st, running), want, "{connected} {state}");
         }
     }
 
