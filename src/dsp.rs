@@ -295,6 +295,11 @@ impl Dsp {
         stats
     }
 
+    /// The gain of the start, stop and mute fade.
+    pub fn fade(&self) -> f32 {
+        self.fade.now[0] as f32
+    }
+
     fn glide_left(&self) -> usize {
         self.biquads
             .iter()

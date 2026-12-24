@@ -227,6 +227,8 @@ impl Route {
         copy_volume(real, virt, || ());
         VIRTUAL.store(virt, Ordering::Release);
         REAL.store(real, Ordering::Release);
+        // macOS may have picked `virt` before that, which the UI read as an output nobody hears
+        tap::DEFAULT_OUTPUT_CHANGED.store(true, Ordering::Release);
         let listeners = [virt, real]
             .into_iter()
             .flat_map(|id| [(id, VOLUME), (id, MUTE)])

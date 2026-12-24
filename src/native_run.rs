@@ -6,7 +6,7 @@ use crate::engine::{
     CALL_APP_SCAN, Cmd, FAST_POLL_MS, NativeConfig, SILENT_AFTER, SILENT_POLL_MS, Status,
     TCC_REQUIRED, WakeUi, call_apps, drop_stale_applies, filter_playback_devices, poll_sleep,
 };
-use crate::native::{ASLEEP, Health, Meters, NativeIo};
+use crate::native::{ASLEEP, Health, MONO, Meters, NativeIo};
 use crate::spectrum::Ring;
 use crate::tap::{self, ObjectId, TccStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -176,8 +176,11 @@ impl Runner {
                 }
                 Err(e) => {
                     eprintln!("low latency path: {e}");
-                    // an output that is asleep, gone or at another rate isn't the driver's fault
-                    if e == ASLEEP || crate::audio::device_sample_rate(&c.output) != Some(rate) {
+                    // an output that is asleep, mono, gone or at another rate isn't the driver's fault
+                    if e == ASLEEP
+                        || e == MONO
+                        || crate::audio::device_sample_rate(&c.output) != Some(rate)
+                    {
                         self.sh.status.lock().unwrap().low_latency = "";
                         if e == ASLEEP {
                             // the try itself took longer than the first wait

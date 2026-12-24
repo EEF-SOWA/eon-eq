@@ -779,8 +779,9 @@ impl Shared {
         // the editor below the graph starts on a band that's in use
         let selected = s.bands.iter().position(|b| b.on);
         let default_output_watch_ok = tap::watch_default_output().is_ok();
-        tap::DEFAULT_OUTPUT_CHANGED.store(false, Ordering::Release);
-        let (default_output_id, default_output, last_default_rate) = audio::default_output_info();
+        // DEFAULT_OUTPUT_CHANGED stays set: the first tick then follows what changed while the app was closed, before
+        // autostart opens the saved output at the saved rate
+        let (default_output_id, default_output, _) = audio::default_output_info();
         Shared {
             new_preset: s.preset.clone(),
             history: History::new(&s),
@@ -801,7 +802,7 @@ impl Shared {
             tcc: tap::tcc_preflight(),
             tcc_checked: Instant::now(),
             tcc_requesting: Arc::new(AtomicBool::new(false)),
-            last_default_rate,
+            last_default_rate: None,
             autostart_checked: false,
             selected,
             dragging: None,
@@ -3505,6 +3506,11 @@ mod tests {
         // (b) a real OS rate change on the same device moves the rate
         assert_eq!(
             f(true, Some("BOOM"), Some(96000), same, "BOOM", 48000),
+            Some((None, Some(96000)))
+        );
+        // so does the first check after a launch
+        assert_eq!(
+            f(true, Some("BOOM"), Some(96000), None, "BOOM", 48000),
             Some((None, Some(96000)))
         );
         // (a) a manual rate pick on the same device sticks while the OS rate stays put

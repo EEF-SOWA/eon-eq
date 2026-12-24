@@ -33,6 +33,8 @@ const FLAG_IS_FLOAT: u32 = 1;
 const SETTLE: Duration = Duration::from_millis(500);
 const SETTLE_POLL: Duration = Duration::from_millis(10);
 const STALL: Duration = Duration::from_secs(2);
+/// The error for an output no engine can play to, e.g. a headset in call mode.
+pub const MONO: &str = "The output device needs two channels";
 /// Errors of `start_low_latency`: the output never asked for sound, and the driver didn't deliver any.
 pub const ASLEEP: &str = "The output device didn't start";
 const NO_SOUND: &str = "No sound came through CamillaTap.driver";
@@ -371,10 +373,27 @@ impl Callback {
                 self.ring
                     .push_block(n, |f| 0.5 * (block[f][0] + block[f][1]));
             }
+            let from = self.dsp.fade();
             let stats = self.dsp.process(block);
             self.shared.record(n, &stats);
             // SAFETY: see above
             unsafe { write_output(output, at, block) };
+            // the tap muted the other channels too, e.g. a DAW's cue mix: they pass without EQ
+            if channels > 2
+                && let Some(b) = output.first()
+                && b.channels as usize == channels
+            {
+                let step = (self.dsp.fade() - from) / n as f32;
+                // SAFETY: see above
+                let out = unsafe { samples(b) }.chunks_exact_mut(channels);
+                let tap = tap.chunks_exact(channels);
+                for (i, (dst, src)) in out.skip(at).zip(tap.skip(at)).take(n).enumerate() {
+                    let gain = from + step * (i + 1) as f32;
+                    for (dst, src) in dst[2..].iter_mut().zip(&src[2..]) {
+                        *dst = src * gain;
+                    }
+                }
+            }
             at += n;
         }
         let end = self.shared.now();
@@ -563,6 +582,12 @@ impl NativeIo {
         params: &Params,
         ring: Arc<Ring>,
     ) -> Result<NativeIo, String> {
+        // before anything is made: this is tried again every 2 s
+        if streams(output, SCOPE_OUTPUT)
+            .is_some_and(|s| s.iter().map(|s| s.format.channels).sum::<u32>() < 2)
+        {
+            return Err(MONO.into());
+        }
         tap::destroy_leftovers(AGGREGATE_UID, AGGREGATE_NAME);
         if rate_of(output) != Some(rate) {
             set_nominal_rate(output, rate.into())?;
@@ -916,6 +941,28 @@ mod tests {
             assert_eq!(out, [0.0; 40]);
         }
         unsafe { cb.run(&input, &[]) };
+    }
+
+    #[test]
+    fn native_callback_passes_the_other_channels() {
+        // two seconds, so the fade-in is over at the end
+        const FRAMES: usize = 96_000;
+        let mut cb = callback(0, 512);
+        let mut tap = [0.0, 0.0, 0.25, -0.5].repeat(FRAMES);
+        let mut out = vec![9.0f32; 4 * FRAMES];
+        let input = [buffer(4, &mut tap)];
+        // SAFETY: the buffers point at the live arrays, here and below
+        unsafe { cb.run(&input, &[buffer(4, &mut out)]) };
+        assert_eq!(out[out.len() - 4..], [0.0, 0.0, 0.25, -0.5]);
+        // it fades in with the rest, without a jump
+        assert!(out[2] < 0.001);
+        assert!(out.chunks(4).is_sorted_by_key(|f| f[2]));
+        let steps = out.chunks(4).zip(out[4..].chunks(4));
+        assert!(steps.map(|(a, b)| b[2] - a[2]).all(|d| d < 0.001));
+        // an output with other channels than the tap has no place for them
+        let mut six = vec![9.0f32; 6 * FRAMES];
+        unsafe { cb.run(&input, &[buffer(6, &mut six)]) };
+        assert_eq!(six[six.len() - 4..], [0.0; 4]);
     }
 
     #[test]

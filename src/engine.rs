@@ -765,6 +765,8 @@ impl Applier {
         }
         let created = self.tap.lock().unwrap().is_none();
         if created {
+            // the native engine may still be closing
+            driver::wait_until_gone();
             tap::destroy_leftovers(tap::TAP_AGGREGATE_UID, tap::TAP_AGGREGATE_NAME);
             let apps = call_apps(self.exclude_call_apps);
             // listing devices is what gives camilladsp its CoreAudio process object
