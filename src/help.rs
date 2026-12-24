@@ -5,15 +5,15 @@ pub const SECTIONS: &[(&str, &[&str])] = &[
     (
         "Need sound right now",
         &[
-            "Click Stop (or Quit CamillaTap). CamillaTap lets go of system audio at once and macOS plays straight to your output again.",
+            "Click Stop (or Quit EON EQ). EON EQ lets go of system audio at once and macOS plays straight to your output again.",
         ],
     ),
     (
         "Audio Capture permission",
         &[
-            "CamillaTap hears system audio through a Core Audio Process Tap (macOS 14.2+), or through its own driver with Low latency on.",
+            "EON EQ hears system audio through a Core Audio Process Tap (macOS 14.2+), or through its own driver with Low latency on.",
             "Start stays disabled until the permission is granted. Click 'Grant Audio Capture...' and allow it in the prompt.",
-            "Denied earlier: turn on CamillaTap in System Settings > Privacy & Security > Screen & System Audio Recording > System Audio Recording Only, then click Recheck.",
+            "Denied earlier: turn on EON EQ in System Settings > Privacy & Security > Screen & System Audio Recording > System Audio Recording Only, then click Recheck.",
         ],
     ),
     (
@@ -79,7 +79,7 @@ pub const SECTIONS: &[(&str, &[&str])] = &[
         &[
             "The engine stays at 0 dB; set loudness with the DAC knob or the macOS volume.",
             "Closing the window (X, Cmd+W, Cmd+Q) only hides it to the menu bar.",
-            "To really exit use 'Quit CamillaTap' in the menu bar. System audio then plays directly to your output again.",
+            "To really exit use 'Quit EON EQ' in the menu bar. System audio then plays directly to your output again.",
         ],
     ),
 ];

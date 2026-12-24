@@ -1009,14 +1009,14 @@ impl Shared {
         let text = match self.tcc {
             tap::TccStatus::Granted => return,
             tap::TccStatus::Denied => {
-                "Audio Capture is denied: allow CamillaTap in System Settings › Privacy & Security › \
+                "Audio Capture is denied: allow EON EQ in System Settings › Privacy & Security › \
                  Screen & System Audio Recording › System Audio Recording Only"
             }
             tap::TccStatus::Unavailable => {
                 "Audio Capture permission can't be read (needs macOS 14.2+)"
             }
             tap::TccStatus::Unknown => {
-                "CamillaTap needs Audio Capture permission to hear system audio"
+                "EON EQ needs Audio Capture permission to hear system audio"
             }
         };
         ui.horizontal_wrapped(|ui| {
@@ -1516,7 +1516,7 @@ impl Shared {
         changed |= ui
             .checkbox(&mut self.s.low_latency, "Low latency (needs CamillaTap.driver)")
             .on_hover_text(
-                "macOS plays into a virtual output that CamillaTap reads directly: about 12 ms instead of 54. \
+                "macOS plays into a virtual output that EON EQ reads directly: about 12 ms instead of 54. \
                  Call apps then go through the EQ too, and apps set to a particular output skip it.",
             )
             .changed();
@@ -3028,11 +3028,11 @@ fn lock_or_exit() -> File {
     let (title, text) = match engine::lock_instance(&data_dir()) {
         Ok(lock) => return lock,
         Err(TryLockError::WouldBlock) => (
-            "CamillaTap is already running",
+            "EON EQ is already running",
             "Quit it from the menu bar first, then open this one again.".to_string(),
         ),
         Err(TryLockError::Error(e)) => (
-            "CamillaTap can't start",
+            "EON EQ can't start",
             format!("Couldn't lock tap.lock in {}: {e}", data_dir().display()),
         ),
     };
@@ -3088,7 +3088,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "CamillaTap",
+        "EON EQ",
         options,
         Box::new(move |cc| {
             theme(&cc.egui_ctx);

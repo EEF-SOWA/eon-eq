@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// The app's old name, which the installed driver gives its output.
 pub const OUTPUT_NAME: &str = "CamillaTap";
 /// `Status::low_latency` while the engine plays through the driver.
 pub const PLAYING: &str = "Playing through CamillaTap.driver";

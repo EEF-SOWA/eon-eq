@@ -27,7 +27,7 @@ pub struct NativeConfig {
 
 pub type WakeUi = Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>;
 
-/// Makes this the only running CamillaTap: `tap.lock` in `dir`, which older versions lock while they own the tap.
+/// Makes this the only running EON EQ: `tap.lock` in `dir`, which older versions lock while they own the tap.
 /// Held until the file is dropped; the kernel releases it on a crash.
 pub fn lock_instance(dir: &Path) -> Result<File, TryLockError> {
     let file = File::create(dir.join("tap.lock")).map_err(TryLockError::Error)?;

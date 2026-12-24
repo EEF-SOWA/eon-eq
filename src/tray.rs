@@ -204,7 +204,7 @@ impl Tray {
         handle_reopen();
         let icon = TrayIconBuilder::new()
             .with_icon(icon(shown.0, shown.1))
-            .with_tooltip("CamillaTap")
+            .with_tooltip("EON EQ")
             // left click opens the popover window; right click keeps the native menu
             .with_menu_on_left_click(false)
             .build()
@@ -409,7 +409,7 @@ fn build_menu(presets: &[String]) -> (Menu, Items) {
     let _ = menu.append(&sep());
     let _ = menu.append(&MenuItem::with_id(OPEN, "Open EQ Window", true, None));
     let _ = menu.append(&MenuItem::with_id(HELP, "Troubleshooting…", true, None));
-    let _ = menu.append(&MenuItem::with_id(QUIT, "Quit CamillaTap", true, None));
+    let _ = menu.append(&MenuItem::with_id(QUIT, "Quit EON EQ", true, None));
     (menu, items)
 }
 

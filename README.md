@@ -1,14 +1,16 @@
-# CamillaTap
+# EON EQ
 
 Menu bar app for system-wide parametric EQ on macOS 14.2+ through a Core Audio Process Tap. No BlackHole or other loopback driver needed. An optional driver of its own lowers the latency.
 
 System audio → process tap or CamillaTap.driver → preamp + 8-band PEQ + lookahead peak limiter (in the app's own audio callback) → your DAC/speakers.
 
+EON EQ was called CamillaTap. The driver and its output, the bundle ID and the settings folder keep that name, so permissions, settings and an installed driver go on working.
+
 The DSP was checked against [CamillaDSP](https://github.com/HEnquist/camilladsp) v5 (sample-accurate, difference below -150 dB with the limiter idle).
 
 ## Setup
-1. `./bundle.sh` and open `dist/CamillaTap.app`.
-2. Click **Grant Audio Capture…** and allow it. Start stays disabled until it's granted. If you denied it, turn on CamillaTap in System Settings › Privacy & Security › Screen & System Audio Recording › System Audio Recording Only and click **Recheck**.
+1. `./bundle.sh` and open `dist/EON EQ.app`.
+2. Click **Grant Audio Capture…** and allow it. Start stays disabled until it's granted. If you denied it, turn on EON EQ in System Settings › Privacy & Security › Screen & System Audio Recording › System Audio Recording Only and click **Recheck**.
 3. Optional, for low latency: `driver/build.sh`, then `driver/install.sh` (administrator password; restarts the Mac's audio for a moment; `-u` removes it) and allow the Microphone permission.
 4. Pick the output device (it also becomes the macOS output), press **Start**.
 
@@ -29,13 +31,13 @@ There are two ways for the sound to get in.
 - A sample rate change of the output is followed automatically.
 
 ## Menu bar
-The app lives in the menu bar only (`LSUIElement`). Three small bars next to the icon show the whole Mac's CPU and memory use and the EQ's DSP load (red from about 90%); the tooltip and the native menu have the numbers, and the menu also lists what CamillaTap uses itself. The icon is amber while the EQ runs, grey when bypassed, and gets a red dot when Audio Capture isn't granted, processing is stopped, or the engine reports an error.
+The app lives in the menu bar only (`LSUIElement`). Three small bars next to the icon show the whole Mac's CPU and memory use and the EQ's DSP load (red from about 90%); the tooltip and the native menu have the numbers, and the menu also lists what EON EQ uses itself. The icon is amber while the EQ runs, grey when bypassed, and gets a red dot when Audio Capture isn't granted, processing is stopped, or the engine reports an error.
 Left-click opens a popover (status, EQ on/Bypassed and Mute, presets, mini EQ curve, meters, CPU/RAM/DSP gauges, output picker, Start/Stop, Full EQ, Troubleshooting, Quit). Right-click opens the native menu. Closing the window, Cmd+W and Cmd+Q only hide it. If the notch hides the icon, Cmd-drag it to the right. Start silently with `--background` or "Start hidden in menu bar".
 
 ## Files
-Only one CamillaTap runs at a time: a second one says so and exits. Quit the first from the menu bar to switch to another copy.
+Only one EON EQ runs at a time: a second one says so and exits. Quit the first from the menu bar to switch to another copy.
 
-Files live in `~/Library/Application Support/camilla-tap/`: `settings.json` and `tap.lock` (locked by the running CamillaTap, so a second one can't start). `camilladsp`, `camilladsp*.log`, `camilladsp.pid` and `camillatap.yml` left by an old install can be deleted.
+Files live in `~/Library/Application Support/camilla-tap/`: `settings.json` and `tap.lock` (locked by the running EON EQ, so a second one can't start). `camilladsp`, `camilladsp*.log`, `camilladsp.pid` and `camillatap.yml` left by an old install can be deleted.
 
 ## Tests
-`cargo test` runs the app's unit tests. `cargo test` in `driver/` runs the driver's, and `driver/build.sh` runs them too. The ignored tests touch real CoreAudio devices; run them by hand only, with CamillaTap quit. Some need Audio Capture permission for the terminal that runs them.
+`cargo test` runs the app's unit tests. `cargo test` in `driver/` runs the driver's, and `driver/build.sh` runs them too. The ignored tests touch real CoreAudio devices; run them by hand only, with EON EQ quit. Some need Audio Capture permission for the terminal that runs them.

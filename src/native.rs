@@ -554,7 +554,7 @@ impl NativeIo {
             find_output(output)?.ok_or_else(|| format!("No macOS output device named {output}"))?;
         // tapping what we play ourselves would feed back
         let own = tap::process_object(std::process::id() as i32)
-            .ok_or("Couldn't leave CamillaTap itself out of the process tap")?;
+            .ok_or("Couldn't leave EON EQ itself out of the process tap")?;
         let desc = tap_description(device, own, call_apps)?;
         Self::open(Via::Tap(&desc), own, device, rate, buffer, params, ring)
     }

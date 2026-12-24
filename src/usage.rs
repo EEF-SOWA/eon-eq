@@ -1,4 +1,4 @@
-//! CPU and memory of the whole Mac, plus CamillaTap's own and its DSP load, for the menu bar.
+//! CPU and memory of the whole Mac, plus EON EQ's own and its DSP load, for the menu bar.
 
 use std::ffi::{c_char, c_void};
 use std::sync::OnceLock;
@@ -107,7 +107,7 @@ impl Usage {
         );
         let dsp_s = self.dsp.map_or_else(|| "–".into(), |d| format!("{d:.1}%"));
         self.line = format!("CPU {cpu_s} · RAM {ram_s} · DSP {dsp_s}");
-        self.app_line = format!("CamillaTap CPU {:.1}% · {} MB", self.cpu, self.ram >> 20);
+        self.app_line = format!("EON EQ CPU {:.1}% · {} MB", self.cpu, self.ram >> 20);
         self.gauges = [
             ("CPU", cpu_s, fill(self.sys_cpu / 100.0)),
             (
@@ -132,7 +132,7 @@ impl Usage {
         &self.line
     }
 
-    /// What CamillaTap costs by itself.
+    /// What EON EQ costs by itself.
     pub fn app_line(&self) -> &str {
         &self.app_line
     }
@@ -348,7 +348,7 @@ mod tests {
         };
         u.refresh_cache();
         assert_eq!(u.line(), "CPU 23% · RAM 11.0/16 GB · DSP 1.3%");
-        assert_eq!(u.app_line(), "CamillaTap CPU 2.8% · 92 MB");
+        assert_eq!(u.app_line(), "EON EQ CPU 2.8% · 92 MB");
         assert_eq!(u.gauges()[1].2, 0.6875);
         u.dsp = None;
         u.refresh_cache();

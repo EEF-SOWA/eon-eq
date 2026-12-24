@@ -1,9 +1,9 @@
 #!/bin/sh
-# Builds dist/CamillaTap.app from the release binary (no Apple account needed).
+# Builds dist/EON EQ.app from the release binary (no Apple account needed).
 set -eu
 cd "$(dirname "$0")"
 
-APP="dist/CamillaTap.app"
+APP="dist/EON EQ.app"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 
 SIGN_ID=${CODESIGN_IDENTITY:-}
@@ -40,8 +40,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>CamillaTap</string>
-  <key>CFBundleDisplayName</key><string>CamillaTap</string>
+  <key>CFBundleName</key><string>EON EQ</string>
+  <key>CFBundleDisplayName</key><string>EON EQ</string>
   <key>CFBundleIdentifier</key><string>dev.local.camillatap</string>
   <key>CFBundleExecutable</key><string>camillatap</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
@@ -51,8 +51,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>14.2</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>LSUIElement</key><true/>
-  <key>NSAudioCaptureUsageDescription</key><string>CamillaTap captures system audio via Core Audio Process Tap to apply real-time EQ without a loopback driver.</string>
-  <key>NSMicrophoneUsageDescription</key><string>CamillaTap reads the sound macOS plays to its virtual output to apply the EQ. It never records a microphone.</string>
+  <key>NSAudioCaptureUsageDescription</key><string>EON EQ captures system audio via Core Audio Process Tap to apply real-time EQ without a loopback driver.</string>
+  <key>NSMicrophoneUsageDescription</key><string>EON EQ reads the sound macOS plays to its virtual output to apply the EQ. It never records a microphone.</string>
 </dict>
 </plist>
 PLIST
