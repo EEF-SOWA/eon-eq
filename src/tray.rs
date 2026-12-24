@@ -2,6 +2,7 @@
 
 use crate::engine::Status;
 use crate::eq::Settings;
+use crate::tap::{MsgId, MsgSetBool, MsgSetId, class, msg, sel};
 use crate::usage::Usage;
 use crate::{ACCENT, ERR, INK_DIM, db_text, start_disabled_reason};
 use std::ffi::{c_char, c_void};
@@ -522,9 +523,6 @@ fn screen_info(id: u32) -> Option<Screen> {
 
 #[link(name = "objc")]
 unsafe extern "C" {
-    fn objc_getClass(name: *const c_char) -> *mut c_void;
-    fn sel_registerName(name: *const c_char) -> *mut c_void;
-    fn objc_msgSend();
     fn objc_allocateClassPair(
         superclass: *mut c_void,
         name: *const c_char,
@@ -539,8 +537,6 @@ unsafe extern "C" {
     ) -> bool;
 }
 
-type Send0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
-
 /// Set by the status button's accessibility press, taken by `Tray::take_left_click`.
 static AX_PRESSED: AtomicBool = AtomicBool::new(false);
 
@@ -553,89 +549,51 @@ extern "C" fn ax_press(_this: *mut c_void, _cmd: *mut c_void, _sender: *mut c_vo
 fn ax_press_target() -> *mut c_void {
     // SAFETY: objc_msgSend is called through the exact signatures of alloc and init; `press:` matches "v@:@"
     unsafe {
-        let send0: Send0 = std::mem::transmute::<unsafe extern "C" fn(), Send0>(objc_msgSend);
-        let name = c"CamillaEasyTrayPress";
-        let cls = objc_allocateClassPair(objc_getClass(c"NSObject".as_ptr()), name.as_ptr(), 0);
+        let name = c"CamillaTapTrayPress";
+        let cls = objc_allocateClassPair(class(c"NSObject"), name.as_ptr(), 0);
         // null when an earlier call already registered the class
         if !cls.is_null() {
-            class_addMethod(
-                cls,
-                sel_registerName(c"press:".as_ptr()),
-                ax_press,
-                c"v@:@".as_ptr(),
-            );
+            class_addMethod(cls, sel(c"press:"), ax_press, c"v@:@".as_ptr());
             objc_registerClassPair(cls);
         }
-        let obj = send0(
-            objc_getClass(name.as_ptr()),
-            sel_registerName(c"alloc".as_ptr()),
-        );
-        send0(obj, sel_registerName(c"init".as_ptr()))
+        let obj = msg!(MsgId)(class(name), sel(c"alloc"));
+        msg!(MsgId)(obj, sel(c"init"))
     }
 }
 
 /// Points the NSStatusItem `item`'s button action at `ax_press`; mouse clicks land on tray-icon's subview instead.
 fn redirect_ax_press(item: *mut c_void) {
-    type SendPtr = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
     // SAFETY: objc_msgSend is called through the exact signatures of button, setTarget: and setAction:
     unsafe {
-        let send0: Send0 = std::mem::transmute::<unsafe extern "C" fn(), Send0>(objc_msgSend);
-        let send_ptr: SendPtr =
-            std::mem::transmute::<unsafe extern "C" fn(), SendPtr>(objc_msgSend);
-        let button = send0(item, sel_registerName(c"button".as_ptr()));
+        let button = msg!(MsgId)(item, sel(c"button"));
         if button.is_null() {
             return;
         }
-        send_ptr(
-            button,
-            sel_registerName(c"setTarget:".as_ptr()),
-            ax_press_target(),
-        );
-        send_ptr(
-            button,
-            sel_registerName(c"setAction:".as_ptr()),
-            sel_registerName(c"press:".as_ptr()),
-        );
+        msg!(MsgSetId)(button, sel(c"setTarget:"), ax_press_target());
+        msg!(MsgSetId)(button, sel(c"setAction:"), sel(c"press:"));
     }
 }
 
 /// Brings the app to the front; an LSUIElement app isn't activated by showing its window.
 pub fn activate_app() {
-    type SendBool = unsafe extern "C" fn(*mut c_void, *mut c_void, bool);
     // SAFETY: objc_msgSend must be called through the exact signature of the method it dispatches to
     unsafe {
-        let send0: Send0 = std::mem::transmute::<unsafe extern "C" fn(), Send0>(objc_msgSend);
-        let send_bool: SendBool =
-            std::mem::transmute::<unsafe extern "C" fn(), SendBool>(objc_msgSend);
-        let app = send0(
-            objc_getClass(c"NSApplication".as_ptr()),
-            sel_registerName(c"sharedApplication".as_ptr()),
-        );
-        send_bool(
-            app,
-            sel_registerName(c"activateIgnoringOtherApps:".as_ptr()),
-            true,
-        );
+        let app = msg!(MsgId)(class(c"NSApplication"), sel(c"sharedApplication"));
+        msg!(MsgSetBool)(app, sel(c"activateIgnoringOtherApps:"), true);
     }
 }
 
 /// Whether the event AppKit is dispatching right now has Control held.
 fn control_held() -> bool {
-    type SendU64 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u64;
+    type MsgU64 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u64;
     // NSEventModifierFlagControl
     const CONTROL: u64 = 1 << 18;
     // SAFETY: objc_msgSend is called through the exact signatures of sharedApplication, currentEvent and
     // modifierFlags (NSUInteger)
     unsafe {
-        let send0: Send0 = std::mem::transmute::<unsafe extern "C" fn(), Send0>(objc_msgSend);
-        let send_u64: SendU64 =
-            std::mem::transmute::<unsafe extern "C" fn(), SendU64>(objc_msgSend);
-        let app = send0(
-            objc_getClass(c"NSApplication".as_ptr()),
-            sel_registerName(c"sharedApplication".as_ptr()),
-        );
-        let ev = send0(app, sel_registerName(c"currentEvent".as_ptr()));
-        !ev.is_null() && send_u64(ev, sel_registerName(c"modifierFlags".as_ptr())) & CONTROL != 0
+        let app = msg!(MsgId)(class(c"NSApplication"), sel(c"sharedApplication"));
+        let ev = msg!(MsgId)(app, sel(c"currentEvent"));
+        !ev.is_null() && msg!(MsgU64)(ev, sel(c"modifierFlags")) & CONTROL != 0
     }
 }
 
@@ -771,19 +729,10 @@ mod tests {
 
     #[test]
     fn ax_press_target_records_a_press() {
-        type SendPtr = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
         let target = ax_press_target();
         assert!(!target.is_null());
         // SAFETY: `press:` takes one object argument
-        unsafe {
-            let send: SendPtr =
-                std::mem::transmute::<unsafe extern "C" fn(), SendPtr>(objc_msgSend);
-            send(
-                target,
-                sel_registerName(c"press:".as_ptr()),
-                std::ptr::null_mut(),
-            );
-        }
+        unsafe { msg!(MsgSetId)(target, sel(c"press:"), std::ptr::null_mut()) };
         assert!(AX_PRESSED.swap(false, Ordering::Relaxed));
     }
 
