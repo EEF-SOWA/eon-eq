@@ -1,0 +1,265 @@
+use super::*;
+use std::mem::offset_of;
+use std::ptr::{null, null_mut};
+
+/// The driver is one global, so tests that change it take turns.
+static TURN: Mutex<()> = Mutex::new(());
+
+fn turn() -> std::sync::MutexGuard<'static, ()> {
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn at(selector: &[u8; 4], scope: u32) -> Address {
+    Address {
+        selector: cc(selector),
+        scope,
+        element: 0,
+    }
+}
+
+fn get(object: Id, selector: &[u8; 4], scope: u32) -> Vec<u8> {
+    let (mut size, mut data) = (0, vec![0u8; 1024]);
+    let a = at(selector, scope);
+    unsafe {
+        assert_eq!(
+            get_size(null_mut(), object, 1, &a, 0, null(), &mut size),
+            OK
+        );
+        let expected = size;
+        let out = data.as_mut_ptr().cast();
+        let got = get_data(null_mut(), object, 1, &a, 0, null(), size, &mut size, out);
+        assert_eq!((got, size), (OK, expected));
+    }
+    data.truncate(size as usize);
+    data
+}
+
+fn ids(object: Id, selector: &[u8; 4], scope: u32) -> Vec<u32> {
+    let bytes = get(object, selector, scope);
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_ne_bytes(*b))
+        .collect()
+}
+
+fn set_active(pid: i32, text: &str) {
+    let s = cf_string(text);
+    let a = at(b"eqon", SCOPE_GLOBAL);
+    unsafe {
+        let data = (&raw const s).cast();
+        assert_eq!(
+            set_data(null_mut(), PLUGIN, pid, &a, 0, null(), 8, data),
+            OK
+        );
+        CFRelease(s);
+    }
+}
+
+// sizes and offsets printed by clang from the SDK's AudioServerPlugIn.h
+#[test]
+fn layouts_match_the_sdk() {
+    assert_eq!(size_of::<Interface>(), 184);
+    assert_eq!(size_of::<Host>(), 40);
+    assert_eq!(size_of::<Event>(), 32);
+    assert_eq!(size_of::<ClientInfo>(), 24);
+    assert_eq!(offset_of!(ClientInfo, pid), 4);
+    assert_eq!(format(48_000).len(), 40);
+    assert_eq!(formats().len(), 56 * RATES.len());
+    assert_eq!(get(OUT_DEVICE, b"srnd", SCOPE_OUTPUT).len(), 12 + 2 * 20);
+}
+
+fn me() -> i32 {
+    std::process::id() as i32
+}
+
+#[test]
+fn devices_live_and_die_with_their_owner() {
+    let _turn = turn();
+    assert_eq!(ids(PLUGIN, b"dev#", SCOPE_GLOBAL), []);
+    let mut owner = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    set_active(owner.id() as i32, "2000");
+    assert_eq!(ids(PLUGIN, b"dev#", SCOPE_GLOBAL), [OUT_DEVICE, IN_DEVICE]);
+    assert_eq!(ids(OUT_DEVICE, b"ltnc", SCOPE_OUTPUT), [2000]);
+    // someone else's "off"
+    set_active(me(), "");
+    assert_eq!(ids(PLUGIN, b"dev#", SCOPE_GLOBAL).len(), 2);
+    owner.kill().unwrap();
+    owner.wait().unwrap();
+    let t = std::time::Instant::now();
+    while !ids(PLUGIN, b"dev#", SCOPE_GLOBAL).is_empty() {
+        assert!(
+            t.elapsed().as_secs() < 5,
+            "the devices outlived their owner"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_dead_owner_gets_no_devices() {
+    let _turn = turn();
+    let mut owner = std::process::Command::new("true").spawn().unwrap();
+    owner.wait().unwrap();
+    assert_eq!(own(owner.id() as i32), ILLEGAL);
+    assert_eq!(ids(PLUGIN, b"dev#", SCOPE_GLOBAL), []);
+}
+
+fn rates() -> [f64; 2] {
+    [OUT_DEVICE, IN_DEVICE]
+        .map(|d| f64::from_ne_bytes(get(d, b"nsrt", SCOPE_GLOBAL).try_into().unwrap()))
+}
+
+fn loop_back(sample: f64) -> f32 {
+    let mut cycle = [0f64; 28];
+    cycle[OUTPUT_TIME / 8] = sample;
+    cycle[INPUT_TIME / 8] = sample;
+    let c = cycle.as_ptr().cast();
+    let (mut played, mut read) = ([0.5f32; 2], [9.0f32; 2]);
+    unsafe {
+        let (p, r) = (played.as_mut_ptr().cast(), read.as_mut_ptr().cast());
+        do_io(
+            null_mut(),
+            OUT_DEVICE,
+            OUT_STREAM,
+            1,
+            WRITE_MIX,
+            1,
+            c,
+            p,
+            null_mut(),
+        );
+        do_io(
+            null_mut(),
+            IN_DEVICE,
+            IN_STREAM,
+            1,
+            READ_INPUT,
+            1,
+            c,
+            r,
+            null_mut(),
+        );
+    }
+    read[0]
+}
+
+#[test]
+fn each_device_changes_rate_in_its_own_turn() {
+    let _turn = turn();
+    let perform =
+        |device, action| unsafe { perform_change(null_mut(), device, action, null_mut()) };
+    let seed = || STATE.target.lock().unwrap().seed;
+    assert_eq!((rates(), loop_back(7000.0)), ([48_000.0; 2], 0.5));
+    assert_eq!(request_rate(96_000.0), OK);
+    let stale = seed();
+    assert_eq!(rates(), [48_000.0; 2]);
+    perform(OUT_DEVICE, stale);
+    assert_eq!((rates(), loop_back(7000.0)), ([96_000.0, 48_000.0], 0.0));
+    perform(IN_DEVICE, stale);
+    assert_eq!((rates(), loop_back(7000.0)), ([96_000.0; 2], 0.5));
+    // back again before a change to 44.1 kHz was carried out: the last one wins
+    assert_eq!(request_rate(44_100.0), OK);
+    let stale = seed();
+    assert_eq!(request_rate(48_000.0), OK);
+    for action in [stale, seed(), stale] {
+        perform(OUT_DEVICE, action);
+        perform(IN_DEVICE, action);
+    }
+    assert_eq!(rates(), [48_000.0; 2]);
+    assert_eq!(request_rate(12_345.0), BAD_FORMAT);
+    // an owner that dies in between leaves nothing behind for the next one
+    assert_eq!(request_rate(44_100.0), OK);
+    perform(OUT_DEVICE, seed());
+    assert_eq!(loop_back(7000.0), 0.0);
+    set_active(me(), "0");
+    assert_eq!((rates(), loop_back(7000.0)), ([44_100.0; 2], 0.5));
+    set_active(me(), "");
+    // a refused change can be asked for again
+    assert_eq!(request_rate(48_000.0), OK);
+    unsafe { abort_change(null_mut(), OUT_DEVICE, seed(), null_mut()) };
+    let refused = seed();
+    assert_eq!(request_rate(48_000.0), OK);
+    assert!(seed() > refused);
+    perform(OUT_DEVICE, seed());
+    perform(IN_DEVICE, seed());
+    assert_eq!(rates(), [48_000.0; 2]);
+}
+
+#[test]
+fn every_object_answers_what_the_host_asks() {
+    let _turn = turn();
+    set_active(me(), "0");
+    let mut queue = vec![PLUGIN];
+    let mut seen = Vec::new();
+    while let Some(object) = queue.pop() {
+        assert_eq!(ids(object, b"clas", SCOPE_GLOBAL).len(), 1);
+        assert_eq!(ids(object, b"bcls", SCOPE_GLOBAL).len(), 1);
+        for child in ids(object, b"ownd", SCOPE_GLOBAL) {
+            assert_eq!(ids(child, b"stdv", SCOPE_GLOBAL), [object]);
+            queue.push(child);
+        }
+        seen.push(object);
+    }
+    seen.sort();
+    assert_eq!(seen, [1, 2, 3, 4, 5, 6, 7]);
+    // the output shows no input and the loopback no output
+    assert_eq!(ids(OUT_DEVICE, b"stm#", SCOPE_INPUT), []);
+    assert_eq!(ids(IN_DEVICE, b"stm#", SCOPE_OUTPUT), []);
+    assert_eq!(ids(IN_DEVICE, b"hidn", SCOPE_GLOBAL), [1]);
+    assert_eq!(ids(IN_DEVICE, b"dflt", SCOPE_INPUT), [0]);
+    let unknown = at(b"zzzz", SCOPE_GLOBAL);
+    unsafe {
+        assert_eq!(has_property(null_mut(), OUT_DEVICE, 1, &unknown), 0);
+        assert_eq!(
+            has_property(null_mut(), 99, 1, &at(b"clas", SCOPE_GLOBAL)),
+            0
+        );
+    }
+    set_active(me(), "");
+}
+
+#[test]
+fn plays_back_what_was_written_at_the_same_time() {
+    let _turn = turn();
+    let mut cycle = [0f64; 28];
+    cycle[OUTPUT_TIME / 8] = 5000.0;
+    cycle[INPUT_TIME / 8] = 5000.0;
+    let mut played: Vec<f32> = (0..256).map(|i| i as f32 / 256.0).collect();
+    let mut read = vec![9.0f32; 256];
+    let c = cycle.as_ptr().cast();
+    let io = |device, stream, op, data: &mut Vec<f32>| unsafe {
+        let data = data.as_mut_ptr().cast();
+        do_io(null_mut(), device, stream, 1, op, 128, c, data, null_mut())
+    };
+    assert_eq!(io(OUT_DEVICE, OUT_STREAM, WRITE_MIX, &mut played), OK);
+    assert_eq!(io(IN_DEVICE, IN_STREAM, READ_INPUT, &mut read), OK);
+    assert_eq!(read, played);
+}
+
+#[test]
+fn the_clock_runs_at_the_rate() {
+    let _turn = turn();
+    unsafe { initialize(null_mut(), null_mut()) };
+    let ticks = ticks_per_second() / 48_000.0;
+    // pretend it started ten seconds ago
+    STATE.clocks[0]
+        .anchor
+        .fetch_sub((ticks * 480_000.0) as u64, Ordering::Relaxed);
+    let (mut sample, mut host, mut seed) = (0.0, 0, 0);
+    unsafe { zero_time_stamp(null_mut(), OUT_DEVICE, 1, &mut sample, &mut host, &mut seed) };
+    assert_eq!(sample, f64::from(PERIOD) * 29.0);
+    let since = (unsafe { mach_absolute_time() } - host) as f64 / ticks;
+    assert!((0.0..f64::from(PERIOD)).contains(&since), "{since}");
+}
+
+#[test]
+fn volume_converts_both_ways() {
+    for v in [0.0, 0.25, 1.0] {
+        assert!((to_scalar(to_db(v)) - v).abs() < 1e-6);
+    }
+}
