@@ -40,8 +40,7 @@ pub struct Meters {
     pub in_rms: [f32; 2],
     pub out_peak: [f32; 2],
     pub out_rms: [f32; 2],
-    /// Totals since `start`.
-    pub clipped: u64,
+    /// Total since `start`.
     pub overloads: u64,
     /// Callback time over buffer time, 0..1, the worst since the previous call.
     pub load: f32,
@@ -50,7 +49,7 @@ pub struct Meters {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Health {
     Running,
-    /// No callback for a while.
+    /// No callback with the tap's sound for a while.
     Stalled,
     OutputGone,
     /// The output now runs at this rate, so the coefficients are wrong.
@@ -238,22 +237,24 @@ impl Shared {
             .fetch_add(u64::from(s.clipped), Ordering::Relaxed);
     }
 
-    /// `overloads` is left at 0.
-    fn take_meters(&self) -> Meters {
-        let frames = self.frames.swap(0, Ordering::Relaxed).max(1) as f64;
+    /// None when no callback ran since the last call. `overloads` is left at 0.
+    fn take_meters(&self) -> Option<Meters> {
+        let frames = self.frames.swap(0, Ordering::Relaxed) as f64;
+        if frames == 0.0 {
+            return None;
+        }
         let max = |a: &AtomicU32| f32::from_bits(a.swap(0, Ordering::Relaxed));
         let rms = |a: &AtomicU64| {
             (a.swap(0, Ordering::Relaxed) as f64 / SUM_SCALE / frames).sqrt() as f32
         };
-        Meters {
+        Some(Meters {
             in_peak: self.in_peak.each_ref().map(max),
             in_rms: self.in_sum_sq.each_ref().map(rms),
             out_peak: self.out_peak.each_ref().map(max),
             out_rms: self.out_sum_sq.each_ref().map(rms),
-            clipped: self.clipped.load(Ordering::Relaxed),
             overloads: 0,
             load: max(&self.load),
-        }
+        })
     }
 
     fn stalled(&self) -> bool {
@@ -372,7 +373,10 @@ impl Callback {
         }
         let end = self.shared.now();
         self.shared.buffer.store(total as u32, Ordering::Relaxed);
-        self.shared.last.store(end, Ordering::Relaxed);
+        // without the tap's sound the Mac is silent, so that counts as a stall
+        if !tap.is_empty() {
+            self.shared.last.store(end, Ordering::Relaxed);
+        }
         if total > 0 {
             let load = (end - start) as f64 * 1e-9 * self.rate / total as f64;
             self.shared
@@ -560,11 +564,17 @@ impl NativeIo {
         self.shared.analyze.store(on, Ordering::Relaxed);
     }
 
-    pub fn meters(&self) -> Meters {
-        Meters {
+    /// None when no callback ran since the last call.
+    pub fn meters(&self) -> Option<Meters> {
+        Some(Meters {
             overloads: OVERLOADS.load(Ordering::Relaxed) - self.overloads_before,
-            ..self.shared.take_meters()
-        }
+            ..self.shared.take_meters()?
+        })
+    }
+
+    /// Clipped samples since `start`.
+    pub fn clipped(&self) -> u64 {
+        self.shared.clipped.load(Ordering::Relaxed)
     }
 
     pub fn health(&self) -> Health {
@@ -582,6 +592,11 @@ impl NativeIo {
     /// Frames per callback the device really uses.
     pub fn buffer(&self) -> u32 {
         self.shared.buffer.load(Ordering::Relaxed)
+    }
+
+    /// Closes a broken one. CoreAudio may fail to stop its callback, so what that points to is never freed.
+    pub fn abandon(self) {
+        std::mem::forget(self._callback);
     }
 
     /// Drops it without touching CoreAudio objects, whose ids are stale after coreaudiod restarted.
@@ -738,6 +753,33 @@ mod tests {
     }
 
     #[test]
+    fn native_callback_without_the_tap_is_a_stall() {
+        let shared = Arc::new(Shared::new(4));
+        let mut cb = Callback {
+            shared: shared.clone(),
+            ring: Arc::new(Ring::new()),
+            dsp: Dsp::new(48000.0, &Params::new(&[], 0.0, false, false, 48000.0)),
+            seen: 0,
+            tap_index: 0,
+            rate: 48000.0,
+            scratch: vec![[0.0; 2]; 4],
+        };
+        let (mut tap, mut out) = ([0.5f32; 8], [1.0f32; 8]);
+        let list = |s: &mut [f32]| AudioBuffer {
+            channels: 2,
+            size: 32,
+            data: s.as_mut_ptr().cast(),
+        };
+        let (input, output) = ([list(&mut tap)], [list(&mut out)]);
+        // SAFETY: both lists describe the live arrays above
+        unsafe { cb.run(&[], &output) };
+        assert_eq!(shared.last.load(Ordering::Relaxed), 0);
+        // SAFETY: as above
+        unsafe { cb.run(&input, &output) };
+        assert_ne!(shared.last.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn native_meters_cover_the_time_since_the_last_call() {
         let s = Shared::new(0);
         let block = |peak: f32, sum: f64| BlockStats {
@@ -749,15 +791,11 @@ mod tests {
         };
         s.record(10, &block(0.5, 1.0));
         s.record(10, &block(0.25, 4.0));
-        let m = s.take_meters();
+        let m = s.take_meters().unwrap();
         assert_eq!((m.in_peak, m.out_peak), ([0.5, 0.0], [0.0, 0.5]));
         assert!((m.in_rms[0] - 0.5).abs() < 1e-6 && (m.out_rms[1] - 0.5).abs() < 1e-6);
-        assert_eq!(m.clipped, 6);
-        let idle = Meters {
-            clipped: 6,
-            ..Meters::default()
-        };
-        assert_eq!(s.take_meters(), idle);
+        assert_eq!(s.clipped.load(Ordering::Relaxed), 6);
+        assert_eq!(s.take_meters(), None);
     }
 
     #[test]
@@ -881,10 +919,9 @@ mod tests {
             thread::sleep(Duration::from_secs(1));
             let frames = io.shared.frames.load(Ordering::Relaxed) - before;
             let (health, buffer) = (io.health(), io.buffer());
-            println!(
-                "{health:?}, {frames} frames in 1 s by {buffer}, {:?}",
-                io.meters()
-            );
+            let m = io.meters().expect("no callback");
+            println!("{health:?}, {frames} frames in 1 s by {buffer}, {m:?}");
+            assert!(m.in_peak[0] > 0.0 && m.out_peak[0] > 0.0);
             assert_eq!(health, Health::Running);
             assert!(frames.abs_diff(rate.into()) < u64::from(rate) / 20);
         }

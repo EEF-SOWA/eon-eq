@@ -15,6 +15,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const RETRY: Duration = Duration::from_secs(2);
+/// The longest wait between tries of an output that keeps failing. The sound plays without EQ meanwhile.
+const RETRY_MAX: Duration = Duration::from_secs(60);
+/// An engine that ran this long wasn't failing right away.
+const PROVEN: Duration = Duration::from_secs(10);
 /// The mute fade, so stopping and moving to another device don't click.
 const FADE: Duration = Duration::from_millis(420);
 
@@ -42,17 +46,24 @@ struct Runner {
     wanted: Option<NativeConfig>,
     live: Option<Live>,
     last_try: Instant,
+    /// The rate last opened with, which can be one we followed instead of the wanted one.
+    rate: u32,
+    retry: Duration,
     /// Clips counted before the last reset.
     clipped_base: u64,
 }
+
+const AUDIBLE_DBFS: f32 = -60.0;
 
 fn dbfs(v: f32) -> f32 {
     20.0 * v.max(1e-10).log10()
 }
 
-/// Whether `new` needs other devices or buffers than `old`; anything else only changes parameters.
-fn needs_restart(old: &NativeConfig, new: &NativeConfig) -> bool {
-    (&old.output, old.rate, old.buffer) != (&new.output, new.rate, new.buffer)
+/// Whether `new` needs other devices or buffers than `old`, which runs at `rate`; anything else only changes
+/// parameters.
+fn needs_restart(old: &NativeConfig, new: &NativeConfig, rate: u32) -> bool {
+    (&old.output, old.buffer) != (&new.output, new.buffer)
+        || (new.rate != old.rate && new.rate != rate)
 }
 
 impl Runner {
@@ -68,17 +79,23 @@ impl Runner {
 
     /// Fades out and lets the tapped apps play straight to the output again.
     fn close(&mut self) {
-        if let Some(l) = self.live.take()
-            && let Some(c) = &self.wanted
-            && !self.mute
-            && l.io.health() == Health::Running
-        {
-            let muted = Params {
-                mute: true,
-                ..self.params(c, l.rate)
-            };
-            l.io.set_params(&muted);
-            thread::sleep(FADE);
+        if let Some(l) = self.live.take() {
+            if tap::COREAUDIO_RESTARTED.load(Ordering::SeqCst) {
+                l.io.forget();
+            } else if l.io.health() != Health::Running {
+                l.io.abandon();
+            } else if let Some(c) = &self.wanted
+                && !self.mute
+            {
+                let muted = Params {
+                    mute: true,
+                    ..self.params(c, l.rate)
+                };
+                l.io.set_params(&muted);
+                // the callback only sees it at its next buffer, and that one still has to play
+                let buffers = 2 * u64::from(l.io.buffer()) * 1000 / u64::from(l.rate.max(1));
+                thread::sleep(FADE + Duration::from_millis(buffers));
+            }
         }
         self.sh.status.lock().unwrap().tap_active = false;
     }
@@ -86,6 +103,7 @@ impl Runner {
     /// Starts `wanted` at `rate`.
     fn open(&mut self, rate: u32) -> Result<(), String> {
         self.last_try = Instant::now();
+        self.rate = rate;
         let Some(c) = &self.wanted else {
             return Ok(());
         };
@@ -112,15 +130,15 @@ impl Runner {
     }
 
     fn apply(&mut self, c: NativeConfig) -> Result<(), String> {
-        let keep = self.live.is_some()
-            && self
-                .wanted
-                .as_ref()
-                .is_some_and(|old| !needs_restart(old, &c));
+        let keep = match (&self.live, &self.wanted) {
+            (Some(l), Some(old)) => !needs_restart(old, &c, l.rate),
+            _ => false,
+        };
         if !keep {
             self.close();
         }
         let rate = c.rate;
+        self.retry = RETRY;
         self.wanted = Some(c);
         if keep {
             self.push_params();
@@ -142,17 +160,24 @@ impl Runner {
 
     /// Brings a broken or not yet started engine back; Ok(false) when there was nothing to do.
     fn recover(&mut self) -> Result<bool, String> {
-        let Some(want) = self.wanted.as_ref().map(|c| c.rate) else {
-            return Ok(false);
-        };
         let rate = match &self.live {
-            None if self.last_try.elapsed() < RETRY => return Ok(false),
-            None => want,
+            _ if self.wanted.is_none() => return Ok(false),
+            None if self.last_try.elapsed() < self.retry => return Ok(false),
+            None => self.rate,
             Some(l) => match l.io.health() {
                 Health::Running => return Ok(false),
                 // follow it instead of fighting whoever changed it, e.g. a DAW opening a project
                 Health::RateChanged(r) => r,
-                Health::Stalled | Health::OutputGone => l.rate,
+                bad => {
+                    // it mutes the Mac as long as it's open, so give the plain sound back before trying again
+                    self.retry = next_retry(self.retry, self.last_try.elapsed());
+                    self.close();
+                    self.last_try = Instant::now();
+                    return Err(match bad {
+                        Health::OutputGone => "The output device is gone".into(),
+                        _ => "The output device stopped taking sound; playing without EQ".into(),
+                    });
+                }
             },
         };
         self.close();
@@ -161,9 +186,16 @@ impl Runner {
 
     /// Returns whether the UI has something new to show besides levels, and whether sound is playing.
     fn publish(&mut self, error: Option<String>) -> (bool, bool) {
-        let m = self.live.as_ref().map(|l| (l.io.meters(), l.rate));
+        let live = self
+            .live
+            .as_ref()
+            .map(|l| (l.io.meters(), l.io.clipped(), l.rate));
         let mut st = self.sh.status.lock().unwrap();
-        let state = if m.is_some() { "Running" } else { "Inactive" };
+        let state = if live.is_some() {
+            "Running"
+        } else {
+            "Inactive"
+        };
         let mut changed = st.state != state;
         if changed {
             st.state = state.into();
@@ -174,7 +206,7 @@ impl Runner {
             st.error = e;
             changed = true;
         }
-        let Some((m, rate)) = m else {
+        let Some((m, clipped, rate)) = live else {
             st.capture_peak.clear();
             st.capture_rms.clear();
             st.playback_peak.clear();
@@ -182,14 +214,27 @@ impl Runner {
             (st.load, st.capture_rate) = (0.0, None);
             return (changed, false);
         };
-        let clipped = m.clipped.saturating_sub(self.clipped_base);
+        let Some(m) = m else {
+            // a buffer longer than the poll: the last levels still stand
+            return (changed, st.capture_peak.iter().any(|&p| p > AUDIBLE_DBFS));
+        };
+        let clipped = clipped.saturating_sub(self.clipped_base);
         changed |=
             (st.clipped, st.underruns, st.capture_rate) != (clipped, m.overloads, Some(rate));
         (st.clipped, st.underruns, st.capture_rate) = (clipped, m.overloads, Some(rate));
         // Status carries percent, like camilladsp
         st.load = m.load * 100.0;
         set_levels(&mut st, &m);
-        (changed, m.in_peak.iter().any(|&p| dbfs(p) > -60.0))
+        (changed, m.in_peak.iter().any(|&p| dbfs(p) > AUDIBLE_DBFS))
+    }
+}
+
+/// The wait after an engine that ran for `ran` broke.
+fn next_retry(last: Duration, ran: Duration) -> Duration {
+    if ran >= PROVEN {
+        RETRY
+    } else {
+        (last * 2).min(RETRY_MAX)
     }
 }
 
@@ -213,6 +258,8 @@ pub fn run(rx: Receiver<Cmd>, sh: Shared, mute: bool, exclude_call_apps: bool) {
         wanted: None,
         live: None,
         last_try: Instant::now(),
+        rate: 0,
+        retry: RETRY,
         clipped_base: 0,
     };
     let _ = tap::watch_coreaudio_restarts();
@@ -227,6 +274,7 @@ pub fn run(rx: Receiver<Cmd>, sh: Shared, mute: bool, exclude_call_apps: bool) {
             && let Some(l) = r.live.take()
         {
             l.io.forget();
+            r.sh.status.lock().unwrap().tap_active = false;
         }
         cmds.extend(rx.try_iter());
         drop_stale_applies(&mut cmds);
@@ -250,7 +298,7 @@ pub fn run(rx: Receiver<Cmd>, sh: Shared, mute: bool, exclude_call_apps: bool) {
                     Ok(())
                 }
                 Cmd::ResetClipped => {
-                    r.clipped_base = r.live.as_ref().map_or(0, |l| l.io.meters().clipped);
+                    r.clipped_base = r.live.as_ref().map_or(0, |l| l.io.clipped());
                     Ok(())
                 }
                 Cmd::RefreshDevices => {
@@ -333,13 +381,23 @@ mod tests {
         let edit = |f: fn(&mut NativeConfig)| {
             let mut b = a.clone();
             f(&mut b);
-            needs_restart(&a, &b)
+            needs_restart(&a, &b, 96000)
         };
         assert!(!edit(|c| (c.preamp, c.limiter) = (-6.0, true)));
         assert!(!edit(|c| c.bands = crate::eq::default_bands()));
         assert!(edit(|c| c.output = "Other".into()));
         assert!(edit(|c| c.rate = 44100));
+        // the UI catching up with a rate we already followed
+        assert!(!edit(|c| c.rate = 96000));
         assert!(edit(|c| c.buffer = 64));
+    }
+
+    #[test]
+    fn an_output_that_keeps_failing_is_tried_less_often() {
+        let quick = Duration::from_secs(3);
+        assert_eq!(next_retry(RETRY, quick), RETRY * 2);
+        assert_eq!(next_retry(RETRY_MAX, quick), RETRY_MAX);
+        assert_eq!(next_retry(RETRY_MAX, PROVEN), RETRY);
     }
 
     #[test]

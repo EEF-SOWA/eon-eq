@@ -162,7 +162,11 @@ impl Drop for Engine {
             // the thread fades out and closes its devices before it ends
             self.stop.store(true, Ordering::SeqCst);
             let _ = self.tx.send(Cmd::Wake);
-            let _ = t.join();
+            // a CoreAudio call that hangs must not keep the app open: its end is what removes the tap
+            let t0 = Instant::now();
+            while !t.is_finished() && t0.elapsed() < Duration::from_secs(3) {
+                thread::sleep(Duration::from_millis(10));
+            }
             return;
         }
         // fade out through the engine's 400 ms mute ramp so quitting doesn't click
