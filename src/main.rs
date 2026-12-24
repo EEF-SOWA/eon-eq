@@ -854,9 +854,11 @@ impl Shared {
 
     fn apply(&mut self) {
         let io_frames = self.probe_io_frames();
-        self.send(Cmd::Apply(
-            eq::build_config_with_io(&self.s, io_frames).to_string(),
-        ));
+        self.send(Cmd::Apply(engine::Config {
+            json: eq::build_config_with_io(&self.s, io_frames).to_string(),
+            preamp: eq::effective_preamp(&self.s),
+            ramp_ms: eq::preamp_ramp_ms(self.s.chunksize, self.s.samplerate) as u64,
+        }));
     }
 
     fn start(&mut self) {
@@ -1693,8 +1695,8 @@ impl Shared {
             let p = data_dir().join("camillatap.yml");
             // JSON is valid YAML, so camilladsp reads it directly
             let io_frames = self.io_frames.unwrap_or(self.s.chunksize);
-            let body = serde_json::to_string_pretty(&eq::build_config_with_io(&self.s, io_frames))
-                .unwrap();
+            let body =
+                serde_json::to_string_pretty(&eq::standalone_config(&self.s, io_frames)).unwrap();
             self.note = match std::fs::write(&p, body) {
                 Ok(_) => format!("saved {}", p.display()),
                 Err(e) => format!("save failed: {e}"),

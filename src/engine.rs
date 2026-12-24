@@ -46,9 +46,18 @@ const EXCLUDE_FAILED: &str =
 const TAP_TAKEN: &str =
     "Another CamillaTap took over the system audio; quit it and this one goes on by itself";
 
+/// A camilladsp config and the preamp in dB its `Volume` filter reads from the Aux1 fader.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    pub json: String,
+    pub preamp: f64,
+    /// The filter's ramp time.
+    pub ramp_ms: u64,
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Cmd {
-    Apply(String),
+    Apply(Config),
     Stop,
     Mute(bool),
     ResetClipped,
@@ -203,9 +212,9 @@ fn drop_stale_applies(cmds: &mut Vec<Cmd>) {
 /// newest Apply, which only becomes `config` once the engine accepts it.
 fn fold_queued(
     cmds: Vec<Cmd>,
-    config: &mut Option<String>,
+    config: &mut Option<Config>,
     mute: &mut bool,
-) -> (Vec<Cmd>, Option<String>) {
+) -> (Vec<Cmd>, Option<Config>) {
     let mut rest = Vec::new();
     let mut apply = None;
     let mut stop = false;
@@ -466,13 +475,64 @@ fn wait_for_capture_device(w: &mut Ws, name: &str, stop: &AtomicBool) -> Result<
     })
 }
 
+/// The wait between a new preamp and the changed config it belongs to, whichever goes first. Everything else
+/// needs no wait.
+fn preamp_settle(config: &Config, prev: Option<&Config>) -> Duration {
+    match prev {
+        Some(p) if config.preamp != p.preamp && config.json != p.json => {
+            Duration::from_millis(config.ramp_ms.min(100))
+        }
+        _ => Duration::ZERO,
+    }
+}
+
+fn set_preamp(w: &mut Ws, preamp: f64) -> Result<Value, String> {
+    // fader 1 is Aux1; Main (0) stays free for mute and the fade on quit
+    call(
+        w,
+        json!({"command": "SetFaderVolume", "fader": 1, "value": preamp}),
+    )
+}
+
+/// Preamp first: a stopped engine then starts at that level, a running one ramps to it. Only a preamp that rises
+/// with changed bands goes last. Either way the old or new boost never meets the higher preamp, which would
+/// overshoot and pump the limiter. A rejected config leaves `prev`'s preamp, since its bands keep playing.
+fn load_config(
+    w: &mut Ws,
+    config: &Config,
+    prev: Option<&Config>,
+    stop: &AtomicBool,
+) -> Result<Value, String> {
+    let settle = || {
+        if !stop.load(Ordering::SeqCst) {
+            thread::sleep(preamp_settle(config, prev));
+        }
+    };
+    let set_config = json!({"command": "SetConfigJson", "value": config.json});
+    if prev.is_some_and(|p| config.preamp > p.preamp && config.json != p.json) {
+        let r = call(w, set_config)?;
+        settle();
+        set_preamp(w, config.preamp)?;
+        return Ok(r);
+    }
+    set_preamp(w, config.preamp)?;
+    settle();
+    let r = call(w, set_config);
+    if let (Err(e), Some(p)) = (&r, prev)
+        && !e.starts_with("ws ")
+    {
+        let _ = set_preamp(w, p.preamp);
+    }
+    r
+}
+
 /// Sends `config` to our engine through the process tap: refuses without Audio Capture permission, creates the
 /// tap on first use and keeps camilladsp muted until it's excluded from the tap, so it can never hear itself.
 #[allow(clippy::too_many_arguments)]
 fn apply_tapped(
     w: &mut Ws,
-    config: &str,
-    last_config: &mut Option<String>,
+    config: &Config,
+    last_config: &mut Option<Config>,
     mute: bool,
     excluded_cdsp: &mut Option<ObjectId>,
     exclude_call_apps: bool,
@@ -539,7 +599,7 @@ fn apply_tapped(
     if excluding {
         let _ = call(w, json!({"command": "SetMute", "value": true}));
     }
-    let r = call(w, json!({"command": "SetConfigJson", "value": config}));
+    let r = load_config(w, config, last_config.as_ref(), stop);
     if r.is_err() {
         if created || last_config.is_none() {
             drop_tap(tap_slot, status);
@@ -632,7 +692,7 @@ fn run(
     let mut known_call_apps: Vec<ObjectId> = Vec::new();
     let mut last_call_scan = Instant::now();
     let mut ws: Option<Ws> = None;
-    let mut last_config: Option<String> = None;
+    let mut last_config: Option<Config> = None;
     // commands left over after a reconnect folded the rest into its replay
     let mut pending: Vec<Cmd> = Vec::new();
     let mut ours = false;
@@ -1032,6 +1092,105 @@ mod tests {
     use super::*;
     const TEST_PORT: u16 = 12398;
 
+    fn config(json: &str, preamp: f64) -> Config {
+        Config {
+            json: json.into(),
+            preamp,
+            ramp_ms: 25,
+        }
+    }
+
+    /// What `load_config` sends to an engine that answers SetConfigJson with `reply`, or never when it's None.
+    fn sent_by_load_config(prev: Option<&Config>, reply: Option<&'static str>) -> Vec<Value> {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let engine = thread::spawn(move || {
+            let mut ws = tungstenite::accept(server.accept().unwrap().0).unwrap();
+            let mut got = Vec::new();
+            while let Ok(Message::Text(t)) = ws.read() {
+                let msg: Value = serde_json::from_str(&t).unwrap();
+                let reply = if msg["command"] == "SetConfigJson" {
+                    reply
+                } else {
+                    Some(r#"{"result":"Ok"}"#)
+                };
+                got.push(msg);
+                if let Some(r) = reply {
+                    ws.send(Message::text(r)).unwrap();
+                }
+            }
+            got
+        });
+        let mut ws = connect(port).unwrap();
+        if reply.is_none() {
+            let timeout = Some(Duration::from_millis(100));
+            ws.get_ref().set_read_timeout(timeout).unwrap();
+        }
+        let r = load_config(&mut ws, &config("new", -6.5), prev, &AtomicBool::new(false));
+        match reply {
+            Some(t) => assert_eq!(r, parse_reply(t)),
+            None => assert!(r.unwrap_err().starts_with("ws ")),
+        }
+        drop(ws);
+        // the first one is connect's GetVersion
+        engine.join().unwrap().split_off(1)
+    }
+
+    #[test]
+    fn a_rejected_config_puts_the_old_preamp_back() {
+        let fader = |v: f64| json!({"command": "SetFaderVolume", "fader": 1, "value": v});
+        let set = json!({"command": "SetConfigJson", "value": "new"});
+        let sent = vec![fader(-6.5), set.clone()];
+        let ok = Some(r#"{"result":"Ok"}"#);
+        let rejected = Some(r#"{"result":"ConfigValidationError","message":"bad"}"#);
+        let prev = config("old", -1.0);
+        assert_eq!(sent_by_load_config(Some(&prev), ok), sent);
+        assert_eq!(
+            sent_by_load_config(Some(&prev), rejected),
+            [fader(-6.5), set, fader(-1.0)]
+        );
+        // nothing to go back to, or no connection to say it on
+        assert_eq!(sent_by_load_config(None, rejected), sent);
+        assert_eq!(sent_by_load_config(Some(&prev), None), sent);
+        // same bands: the preamp goes first, up or down
+        for preamp in [-1.0, -12.0] {
+            assert_eq!(sent_by_load_config(Some(&config("new", preamp)), ok), sent);
+        }
+    }
+
+    #[test]
+    fn a_preamp_that_rises_with_new_bands_goes_last() {
+        let set = json!({"command": "SetConfigJson", "value": "new"});
+        let prev = config("old", -12.0);
+        assert_eq!(
+            sent_by_load_config(Some(&prev), Some(r#"{"result":"Ok"}"#)),
+            [
+                set.clone(),
+                json!({"command": "SetFaderVolume", "fader": 1, "value": -6.5})
+            ]
+        );
+        // the old bands keep playing at their own preamp
+        let rejected = r#"{"result":"ConfigValidationError","message":"bad"}"#;
+        assert_eq!(sent_by_load_config(Some(&prev), Some(rejected)), [set]);
+    }
+
+    #[test]
+    fn only_a_new_preamp_with_new_bands_waits_for_the_ramp() {
+        let prev = config("old", -3.0);
+        let wait = |json, preamp, prev| preamp_settle(&config(json, preamp), prev).as_millis();
+        assert_eq!(wait("new", -6.0, Some(&prev)), 25);
+        assert_eq!(wait("new", 0.0, Some(&prev)), 25);
+        assert_eq!(wait("old", -6.0, Some(&prev)), 0);
+        assert_eq!(wait("old", 0.0, Some(&prev)), 0);
+        assert_eq!(wait("new", -3.0, Some(&prev)), 0);
+        assert_eq!(wait("new", -6.0, None), 0);
+        let long = Config {
+            ramp_ms: 171,
+            ..config("new", -6.0)
+        };
+        assert_eq!(preamp_settle(&long, Some(&prev)).as_millis(), 100);
+    }
+
     #[test]
     fn diagnostics_clear_when_inactive() {
         assert_eq!(
@@ -1283,7 +1442,7 @@ mod tests {
 
     #[test]
     fn only_the_newest_config_is_applied() {
-        let apply = |c: &str| Cmd::Apply(c.into());
+        let apply = |c: &str| Cmd::Apply(config(c, 0.0));
         let mut cmds = vec![
             apply("a"),
             Cmd::ResetClipped,
@@ -1388,20 +1547,21 @@ mod tests {
 
     #[test]
     fn queued_commands_win_over_the_replayed_config() {
-        let (mut config, mut mute) = (Some("old".to_string()), false);
+        let old = || Some(config("old", -1.0));
+        let (mut last, mut mute) = (old(), false);
         let (rest, apply) = fold_queued(
             vec![
                 Cmd::RefreshDevices,
-                Cmd::Apply("new".into()),
+                Cmd::Apply(config("new", -6.0)),
                 Cmd::SetExcludeCallApps(true),
                 Cmd::ResetClipped,
                 Cmd::Mute(true),
                 Cmd::Stop,
             ],
-            &mut config,
+            &mut last,
             &mut mute,
         );
-        assert_eq!((config, apply, mute), (None, None, true));
+        assert_eq!((last, apply, mute), (None, None, true));
         assert_eq!(
             rest,
             [
@@ -1411,21 +1571,22 @@ mod tests {
                 Cmd::ResetClipped
             ]
         );
-        let mut config = Some("old".to_string());
+        let mut last = old();
         let (rest, apply) = fold_queued(
-            vec![Cmd::Stop, Cmd::Apply("a".into()), Cmd::Apply("b".into())],
-            &mut config,
+            vec![
+                Cmd::Stop,
+                Cmd::Apply(config("same", -6.0)),
+                Cmd::Apply(config("same", -3.0)),
+            ],
+            &mut last,
             &mut mute,
         );
-        // the Stop clears the old config; "b" waits for the engine to accept it
-        assert_eq!((config, apply.as_deref()), (None, Some("b")));
+        // the Stop clears the old config; the newest preamp waits with its config for the engine to accept it
+        assert_eq!((last, apply), (None, Some(config("same", -3.0))));
         assert!(rest.is_empty());
-        let mut config = Some("old".to_string());
-        let (_, apply) = fold_queued(vec![Cmd::Apply("new".into())], &mut config, &mut mute);
-        assert_eq!(
-            (config.as_deref(), apply.as_deref()),
-            (Some("old"), Some("new"))
-        );
+        let mut last = old();
+        let (_, apply) = fold_queued(vec![Cmd::Apply(config("new", -6.0))], &mut last, &mut mute);
+        assert_eq!((last, apply), (old(), Some(config("new", -6.0))));
     }
 
     /// Spawns a real camilladsp on a spare port with a silent config. Every Apply goes through the process tap,
@@ -1442,7 +1603,8 @@ mod tests {
             "filters": {"g": {"type": "Gain", "parameters": {"gain": -3.0}}},
             "pipeline": [{"type": "Filter", "channels": [0, 1], "names": ["g"]}]
         });
-        e.tx.send(Cmd::Apply(silent.to_string())).unwrap();
+        e.tx.send(Cmd::Apply(config(&silent.to_string(), 0.0)))
+            .unwrap();
         // File playback stays in "Starting", where Status hides levels, so ask the engine itself
         let levels = || connect(TEST_PORT).and_then(|mut ws| signal_levels(&mut ws).ok());
         let t = Instant::now();
@@ -1488,8 +1650,11 @@ mod tests {
             true,
             true,
         );
-        e.tx.send(Cmd::Apply(crate::eq::build_config(&st).to_string()))
-            .unwrap();
+        e.tx.send(Cmd::Apply(config(
+            &crate::eq::build_config(&st).to_string(),
+            crate::eq::effective_preamp(&st),
+        )))
+        .unwrap();
         let tap_uid = || e.tap.lock().unwrap().as_ref().map(|t| t.tap_uid.clone());
         // runs until the engine is up on a tap other than `old`
         let runs_on_new_tap = |old: Option<String>| {

@@ -387,6 +387,16 @@ pub fn target_level_with_io(chunksize: u32, samplerate: u32, io_frames: u32) -> 
         .clamp(chunksize, chunksize.saturating_mul(6))
 }
 
+const BASE_RAMP_MS: f64 = 25.0;
+
+/// Ramp time of the preamp, at least one chunk: camilladsp rounds it to whole chunks, and zero chunks is a jump.
+pub fn preamp_ramp_ms(chunksize: u32, samplerate: u32) -> f64 {
+    if samplerate == 0 {
+        return BASE_RAMP_MS;
+    }
+    BASE_RAMP_MS.max((chunksize as f64 * 1000.0 / samplerate as f64).ceil())
+}
+
 /// Full CamillaDSP v5 config: the process tap aggregate in, the DAC out, preamp + biquads on both channels.
 /// Tests only; the app passes the devices' probed IO buffer to `build_config_with_io`.
 #[cfg(test)]
@@ -395,12 +405,14 @@ pub fn build_config(s: &Settings) -> Value {
 }
 
 /// `build_config` with `target_level` sized for the CoreAudio IO buffer the engine will get.
+/// The preamp's value isn't in it: the engine thread sets it on the Aux1 fader.
 pub fn build_config_with_io(s: &Settings, io_frames: u32) -> Value {
     let mut filters = serde_json::Map::new();
     let mut names = vec![json!("preamp")];
     filters.insert(
         "preamp".into(),
-        json!({"type": "Gain", "parameters": {"gain": effective_preamp(s)}}),
+        // a Gain filter jumps to a new value, which clicks; this one ramps
+        json!({"type": "Volume", "parameters": {"fader": "Aux1", "ramp_time_ms": preamp_ramp_ms(s.chunksize, s.samplerate)}}),
     );
     for (i, b) in s.bands.iter().enumerate() {
         let mut b = b.sane(s.samplerate as f64);
@@ -446,6 +458,14 @@ pub fn build_config_with_io(s: &Settings, io_frames: u32) -> Value {
         config["devices"]["target_level"] =
             json!(target_level_with_io(s.chunksize, s.samplerate, io_frames));
     }
+    config
+}
+
+/// The config for running `camilladsp <file>` without the app: nothing sets the fader there, so the preamp is a plain gain.
+pub fn standalone_config(s: &Settings, io_frames: u32) -> Value {
+    let mut config = build_config_with_io(s, io_frames);
+    config["filters"]["preamp"] =
+        json!({"type": "Gain", "parameters": {"gain": effective_preamp(s)}});
     config
 }
 
@@ -660,7 +680,7 @@ mod tests {
             ..Band::default()
         };
         let c = build_config(&s);
-        assert_eq!(c["filters"]["preamp"]["parameters"]["gain"], 0.0);
+        assert_eq!(effective_preamp(&s), 0.0);
         let b3 = &c["filters"]["band3"]["parameters"];
         assert_eq!(
             (b3["freq"].as_f64(), b3["gain"].as_f64(), b3["q"].as_f64()),
@@ -759,7 +779,7 @@ mod tests {
             ..Settings::default()
         };
         let c = build_config(&s);
-        assert_eq!(c["filters"]["preamp"]["parameters"]["gain"], json!(-3.0));
+        assert_eq!(effective_preamp(&s), -3.0);
         assert_eq!(c["filters"]["band1"]["parameters"]["gain"], json!(0.0));
     }
 
@@ -769,7 +789,12 @@ mod tests {
         let mut s = Settings::default();
         let steps = |s: &Settings| {
             let c = build_config(s);
-            (c["pipeline"].clone(), c["processors"].clone())
+            // a changed preamp filter would jump instead of ramp
+            (
+                c["pipeline"].clone(),
+                c["processors"].clone(),
+                c["filters"]["preamp"].clone(),
+            )
         };
         let all_off = steps(&s);
         assert_eq!(all_off.0[0]["names"].as_array().unwrap().len(), 1 + N_BANDS);
@@ -784,6 +809,54 @@ mod tests {
         assert_eq!(steps(&s), all_off);
         s.bypass = true;
         assert_eq!(steps(&s), all_off);
+    }
+
+    #[test]
+    fn preamp_ramp_lasts_at_least_one_chunk() {
+        for (chunksize, samplerate, ms) in [
+            (128, 48000, 25.0),
+            (1024, 48000, 25.0),
+            (4096, 24000, 171.0),
+            (2048, 16000, 128.0),
+            (128, 0, 25.0),
+        ] {
+            assert_eq!(
+                preamp_ramp_ms(chunksize, samplerate),
+                ms,
+                "{chunksize} at {samplerate}"
+            );
+        }
+        let s = Settings {
+            chunksize: 4096,
+            samplerate: 24000,
+            ..Settings::default()
+        };
+        assert_eq!(
+            build_config(&s)["filters"]["preamp"]["parameters"]["ramp_time_ms"],
+            171.0
+        );
+    }
+
+    #[test]
+    fn only_the_exported_config_carries_the_preamp_value() {
+        let s = Settings {
+            auto_preamp: false,
+            preamp: -4.5,
+            ..Settings::default()
+        };
+        let live = build_config_with_io(&s, 512);
+        let mut export = standalone_config(&s, 512);
+        assert_eq!(live["pipeline"][0]["names"][0], "preamp");
+        assert_eq!(
+            live["filters"]["preamp"],
+            json!({"type": "Volume", "parameters": {"fader": "Aux1", "ramp_time_ms": 25.0}})
+        );
+        assert_eq!(
+            export["filters"]["preamp"],
+            json!({"type": "Gain", "parameters": {"gain": -4.5}})
+        );
+        export["filters"]["preamp"] = live["filters"]["preamp"].clone();
+        assert_eq!(export, live);
     }
 
     /// JSON has no infinity: it saves as null, and settings.json with a null number doesn't load again.
@@ -1030,18 +1103,22 @@ mod engine_check {
         for chunksize in [1024, 256, 128, 64] {
             s.chunksize = chunksize;
             for io_frames in [chunksize, 512] {
-                let config = build_config_with_io(&s, io_frames);
-                std::fs::write(&p, serde_json::to_string_pretty(&config).unwrap()).unwrap();
-                let out = std::process::Command::new(crate::engine::binary_path())
-                    .arg("-c")
-                    .arg(&p)
-                    .output()
-                    .expect("camilladsp in the app's data folder");
-                assert!(
-                    out.status.success(),
-                    "{chunksize} with {io_frames}-frame IO: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
+                for config in [
+                    build_config_with_io(&s, io_frames),
+                    standalone_config(&s, io_frames),
+                ] {
+                    std::fs::write(&p, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+                    let out = std::process::Command::new(crate::engine::binary_path())
+                        .arg("-c")
+                        .arg(&p)
+                        .output()
+                        .expect("camilladsp in the app's data folder");
+                    assert!(
+                        out.status.success(),
+                        "{chunksize} with {io_frames}-frame IO: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
             }
         }
     }
