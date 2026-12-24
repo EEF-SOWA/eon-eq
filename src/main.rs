@@ -1,4 +1,5 @@
 mod audio;
+mod driver;
 mod dsp;
 mod engine;
 #[cfg(test)]
@@ -487,6 +488,7 @@ fn is_virtual(name: &str) -> bool {
         || name.contains("Multi-Output")
         || name.contains("Aggregate")
         || name == tap::TAP_AGGREGATE_NAME
+        || name == driver::OUTPUT_NAME
 }
 
 /// Per-channel peak hold in dBFS: holds the highest peak for HOLD_S, then falls at DECAY_DB_S to the live peak.
@@ -895,6 +897,7 @@ impl Shared {
                 },
                 preamp: eq::effective_preamp(&self.s),
                 limiter: self.s.limiter,
+                low_latency: self.s.low_latency,
             },
         }));
     }
@@ -1543,8 +1546,8 @@ impl Shared {
         egui::Grid::new("dev").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                     ui.label("Input");
                     ui.horizontal(|ui| {
-                        ui.label(if st.tap_active { "System audio (tap active)" } else { "System audio (tap off)" })
-                            .on_hover_text("Every app's audio except camilladsp (and call apps when excluded); no loopback driver needed");
+                        ui.label(if st.tap_active { "System audio (active)" } else { "System audio (off)" })
+                            .on_hover_text("Every app's audio, from the process tap or from CamillaTap.driver with Low latency");
                         if ui.button("Rescan").on_hover_text("Refresh the output list").clicked() {
                             self.send(Cmd::RefreshDevices);
                         }
@@ -1623,6 +1626,18 @@ impl Shared {
             self.switch_engine();
             self.save_soon();
         }
+        if self.s.native_engine {
+            changed |= ui
+                .checkbox(&mut self.s.low_latency, "Low latency (needs CamillaTap.driver)")
+                .on_hover_text(
+                    "macOS plays into a virtual output that CamillaTap reads directly: about 11 ms instead of 54. \
+                     Call apps then go through the EQ too, and apps set to a particular output skip it.",
+                )
+                .changed();
+            if !st.low_latency.is_empty() {
+                ui.label(cap(st.low_latency));
+            }
+        }
         changed |= ui
             .checkbox(&mut self.s.autostart, "Start processing when the app opens")
             .on_hover_text("Start processing at launch once Audio Capture is granted.")
@@ -1633,8 +1648,8 @@ impl Shared {
             .changed();
         ui.label(
                     RichText::new(
-                        "System audio comes from a Core Audio Process Tap (macOS 14.2+), no BlackHole needed. \
-                         Grant Audio Capture once; Stop or Quit removes the tap so audio plays directly again.",
+                        "System audio comes from a Core Audio Process Tap (macOS 14.2+), or from CamillaTap.driver. \
+                         Grant Audio Capture once; after Stop or Quit audio plays directly again.",
                     )
                     .small()
                     .weak(),
@@ -3495,7 +3510,11 @@ mod tests {
             None
         );
         assert_eq!(f(true, None, Some(44100), same, "BOOM", 48000), None);
-        for virt in ["BlackHole 2ch", tap::TAP_AGGREGATE_NAME] {
+        for virt in [
+            "BlackHole 2ch",
+            tap::TAP_AGGREGATE_NAME,
+            driver::OUTPUT_NAME,
+        ] {
             assert_eq!(
                 f(true, Some(virt), Some(44100), same, "BOOM", 48000),
                 None,

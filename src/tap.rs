@@ -39,7 +39,7 @@ pub const CALL_APP_BUNDLE_IDS: &[&str] = &[
 ];
 
 #[repr(C)]
-struct PropertyAddress {
+pub struct PropertyAddress {
     selector: u32,
     scope: u32,
     element: u32,
@@ -52,6 +52,7 @@ pub const fn fourcc(code: &[u8; 4]) -> u32 {
 pub const SYSTEM_OBJECT: ObjectId = 1;
 pub const DEFAULT_OUTPUT: u32 = fourcc(b"dOut");
 const UID_TO_DEVICE: u32 = fourcc(b"uidd");
+const BUNDLE_ID_TO_PLUGIN: u32 = fourcc(b"bidp");
 const PID_TO_PROCESS: u32 = fourcc(b"id2p");
 const PROCESS_LIST: u32 = fourcc(b"prs#");
 const PROCESS_BUNDLE_ID: u32 = fourcc(b"pbid");
@@ -87,7 +88,7 @@ pub type IoProc = unsafe extern "C" fn(
     *mut c_void,
 ) -> i32;
 
-type PropertyListener =
+pub type PropertyListener =
     unsafe extern "C" fn(ObjectId, u32, *const PropertyAddress, *mut c_void) -> i32;
 
 #[link(name = "CoreAudio", kind = "framework")]
@@ -362,10 +363,19 @@ fn preflight_fn() -> Option<Preflight> {
 
 /// Audio Capture (process tap) permission of this app, read without prompting.
 pub fn tcc_preflight() -> TccStatus {
+    preflight("kTCCServiceAudioCapture")
+}
+
+/// Microphone permission of this app, which reading any input device needs; read without prompting.
+pub fn microphone_preflight() -> TccStatus {
+    preflight("kTCCServiceMicrophone")
+}
+
+fn preflight(service: &str) -> TccStatus {
     let Some(preflight) = preflight_fn() else {
         return TccStatus::Unavailable;
     };
-    let service = Cf::string("kTCCServiceAudioCapture");
+    let service = Cf::string(service);
     // SAFETY: a live CFString service name and a null options dictionary
     TccStatus::from_code(unsafe { preflight(service.0, null()) })
 }
@@ -464,11 +474,22 @@ pub fn get_ids(id: ObjectId, selector: u32, scope: u32) -> Vec<ObjectId> {
 
 /// Sets a fixed-size global property; `what` names the change in the error.
 pub fn set<T>(id: ObjectId, selector: u32, value: &T, what: &str) -> Result<(), String> {
+    set_in(id, selector, SCOPE_GLOBAL, value, what)
+}
+
+/// `set` in another scope.
+pub fn set_in<T>(
+    id: ObjectId,
+    selector: u32,
+    scope: u32,
+    value: &T,
+    what: &str,
+) -> Result<(), String> {
     // SAFETY: passes a pointer to one `T` with its size
     let status = unsafe {
         AudioObjectSetPropertyData(
             id,
-            &address(selector, SCOPE_GLOBAL),
+            &address(selector, scope),
             0,
             null(),
             size_of::<T>() as u32,
@@ -492,6 +513,17 @@ pub fn default_output() -> Option<ObjectId> {
     get(SYSTEM_OBJECT, DEFAULT_OUTPUT, SCOPE_GLOBAL)
         .ok()
         .filter(|&id| id != 0)
+}
+
+pub fn set_default_output(id: ObjectId) -> Result<(), String> {
+    // ahead of the listener, which can run after the caller has already gone on
+    mark_default_output_changed();
+    set(
+        SYSTEM_OBJECT,
+        DEFAULT_OUTPUT,
+        &id,
+        "switch the macOS output",
+    )
 }
 
 pub fn tap_uid(tap: ObjectId) -> Option<String> {
@@ -649,6 +681,44 @@ pub fn watch_default_output() -> Result<(), String> {
     )
 }
 
+/// Calls `listener`, without client data, when a property changes, until dropped.
+pub struct ListenerGuard {
+    id: ObjectId,
+    selector: u32,
+    scope: u32,
+    listener: PropertyListener,
+}
+
+impl ListenerGuard {
+    pub fn new(
+        id: ObjectId,
+        selector: u32,
+        scope: u32,
+        listener: PropertyListener,
+    ) -> Result<Self, String> {
+        let addr = address(selector, scope);
+        // SAFETY: the listener is a static function that gets no client data
+        check(
+            unsafe { AudioObjectAddPropertyListener(id, &addr, listener, null_mut()) },
+            "AudioObjectAddPropertyListener",
+        )?;
+        Ok(Self {
+            id,
+            selector,
+            scope,
+            listener,
+        })
+    }
+}
+
+impl Drop for ListenerGuard {
+    fn drop(&mut self) {
+        let addr = address(self.selector, self.scope);
+        // SAFETY: the same listener and client data `new` added
+        unsafe { AudioObjectRemovePropertyListener(self.id, &addr, self.listener, null_mut()) };
+    }
+}
+
 /// IO cycles missed on any device an `OverloadWatch` is on.
 // static, so a notification still in flight while its watch is removed can't touch freed memory
 pub static OVERLOADS: AtomicU64 = AtomicU64::new(0);
@@ -686,6 +756,26 @@ impl Drop for OverloadWatch {
         // SAFETY: the same listener and client data `new` added
         unsafe { AudioObjectRemovePropertyListener(self.device, &addr, on_overload, null_mut()) };
     }
+}
+
+/// The audio server plug-in with this bundle id, None when it isn't installed.
+pub fn plugin_by_bundle_id(id: &str) -> Option<ObjectId> {
+    let cf = Cf::string(id);
+    let qualifier: CFStringRef = cf.0;
+    get_q::<ObjectId, CFStringRef>(
+        SYSTEM_OBJECT,
+        BUNDLE_ID_TO_PLUGIN,
+        SCOPE_GLOBAL,
+        Some(&qualifier),
+    )
+    .ok()
+    .filter(|&id| id != 0)
+}
+
+/// Sets a CFString property.
+pub fn set_text(id: ObjectId, selector: u32, text: &str) -> Result<(), String> {
+    let cf = Cf::string(text);
+    set(id, selector, &cf.0, "set a text property")
 }
 
 /// Destroys a leftover aggregate (`uid`) and any leftover taps named `tap_name` from a crashed run.
@@ -876,19 +966,38 @@ pub struct AggregateSpec<'a> {
     pub output_uid: Option<&'a str>,
 }
 
-/// The tap, plus the output when there is one. Leaves "tapautostart" unset: the tap runs only while someone does IO on the aggregate.
-fn aggregate_dictionary(spec: &AggregateSpec, tap_uid: &str) -> Cf {
+/// UID of what an aggregate reads, always its last input.
+#[derive(Clone, Copy)]
+pub enum AggregateInput<'a> {
+    Tap(&'a str),
+    Device(&'a str),
+}
+
+/// The input, plus the output when there is one. Leaves "tapautostart" unset: the tap runs only while someone does IO on the aggregate.
+fn aggregate_dictionary(spec: &AggregateSpec, input: AggregateInput) -> Cf {
     let drift = Cf::number(spec.output_uid.is_some().into());
-    let tap = Cf::dict(vec![("uid", Cf::string(tap_uid)), ("drift", drift)]);
+    let source = |uid| Cf::dict(vec![("uid", Cf::string(uid)), ("drift", drift)]);
+    let mut subs = Vec::new();
+    if let Some(uid) = spec.output_uid {
+        subs.push(Cf::dict(vec![("uid", Cf::string(uid))]));
+    }
+    let mut taps = Vec::new();
+    match input {
+        AggregateInput::Tap(uid) => taps.push(source(uid)),
+        AggregateInput::Device(uid) => subs.push(source(uid)),
+    }
     let mut pairs = vec![
         ("uid", Cf::string(spec.uid)),
         ("name", Cf::string(spec.name)),
         ("private", Cf::number(spec.private.into())),
-        ("taps", Cf::array(vec![tap])),
     ];
+    if !taps.is_empty() {
+        pairs.push(("taps", Cf::array(taps)));
+    }
+    if !subs.is_empty() {
+        pairs.push(("subdevices", Cf::array(subs)));
+    }
     if let Some(uid) = spec.output_uid {
-        let sub = Cf::dict(vec![("uid", Cf::string(uid))]);
-        pairs.push(("subdevices", Cf::array(vec![sub])));
         pairs.push(("master", Cf::string(uid)));
     }
     Cf::dict(pairs)
@@ -900,8 +1009,8 @@ pub struct AggregateGuard {
 }
 
 impl AggregateGuard {
-    fn create(spec: &AggregateSpec, tap_uid: &str) -> Result<Self, String> {
-        let desc = aggregate_dictionary(spec, tap_uid);
+    pub fn create(spec: &AggregateSpec, input: AggregateInput) -> Result<Self, String> {
+        let desc = aggregate_dictionary(spec, input);
         let mut id = 0;
         // SAFETY: a live CFDictionary and an out pointer to one id
         check(
@@ -935,7 +1044,7 @@ impl TapDevice {
         let tap_uid = tap_uid(tap.id)
             .or_else(|| desc.uuid())
             .ok_or("tap has no UID")?;
-        let aggregate = AggregateGuard::create(spec, &tap_uid)?;
+        let aggregate = AggregateGuard::create(spec, AggregateInput::Tap(&tap_uid))?;
         Ok(Self {
             aggregate,
             tap,
@@ -945,7 +1054,7 @@ impl TapDevice {
 }
 
 /// Does nothing: the IO only has to run for macOS to ask for Audio Capture permission.
-unsafe extern "C" fn noop_proc(
+pub unsafe extern "C" fn noop_proc(
     _device: ObjectId,
     _now: *const c_void,
     _input: *const c_void,

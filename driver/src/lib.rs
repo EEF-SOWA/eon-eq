@@ -6,8 +6,8 @@ mod ring;
 
 use ring::Ring;
 use std::ffi::{CStr, c_char, c_void};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
 
 type Id = u32;
 type CfRef = *const c_void;
@@ -123,11 +123,8 @@ static STATE: State = State {
     owner: AtomicI32::new(0),
     latency: AtomicU32::new(0),
     clocks: [const { Clock::new() }; 2],
-    target: Mutex::new(Epoch {
-        rate: 48_000,
-        anchor: 0,
-        seed: 1,
-    }),
+    target: AtomicU32::new(48_000),
+    start: AtomicU64::new(0),
     volume: AtomicU32::new(1.0f32.to_bits()),
     mute: AtomicBool::new(false),
     running: [AtomicU32::new(0), AtomicU32::new(0)],
@@ -139,8 +136,10 @@ struct State {
     latency: AtomicU32,
     /// The output's and the loopback's. Each changes only while the host has that device's IO stopped.
     clocks: [Clock; 2],
-    /// What both clocks are to run on.
-    target: Mutex<Epoch>,
+    /// The rate last asked for, which both are on their way to.
+    target: AtomicU32,
+    /// Host time of sample 0 at every rate, so two devices at one rate always count the same samples.
+    start: AtomicU64,
     /// Scalar. CamillaTap copies it to the real output; the samples here stay untouched.
     volume: AtomicU32,
     mute: AtomicBool,
@@ -148,18 +147,9 @@ struct State {
     running: [AtomicU32; 2],
 }
 
-/// One time line: with the same one, both devices count the same samples.
-#[derive(Clone, Copy)]
-struct Epoch {
-    rate: u32,
-    /// Host time of sample 0.
-    anchor: u64,
-    seed: u64,
-}
-
 struct Clock {
     rate: AtomicU32,
-    anchor: AtomicU64,
+    /// Counts the changes of rate, each a new time line for the host.
     seed: AtomicU64,
 }
 
@@ -167,15 +157,14 @@ impl Clock {
     const fn new() -> Clock {
         Clock {
             rate: AtomicU32::new(48_000),
-            anchor: AtomicU64::new(0),
             seed: AtomicU64::new(1),
         }
     }
 
-    fn set(&self, e: Epoch) {
-        self.rate.store(e.rate, Ordering::Relaxed);
-        self.anchor.store(e.anchor, Ordering::Relaxed);
-        self.seed.store(e.seed, Ordering::Relaxed);
+    fn set_rate(&self, rate: u32) {
+        if self.rate.swap(rate, Ordering::Relaxed) != rate {
+            self.seed.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn rate(&self) -> u32 {
@@ -215,29 +204,6 @@ fn changed(object: Id, selector: u32, scope: u32) {
     };
     // SAFETY: the host interface lives as long as the plug-in
     unsafe { ((*host).properties_changed)(host, object, 1, &address) };
-}
-
-/// Puts both devices on one new time line; only while neither exists.
-fn align_clocks() {
-    let mut target = STATE.target.lock().unwrap();
-    if target.rate == 0 {
-        target.rate = 48_000;
-    }
-    // SAFETY: no arguments
-    target.anchor = unsafe { mach_absolute_time() };
-    target.seed += 1;
-    for clock in &STATE.clocks {
-        clock.set(*target);
-    }
-    RING.clear();
-}
-
-/// Forgets the pending rate if it's still the one of `seed`, so that asking for it again tries again.
-fn drop_target(seed: u64) {
-    let mut target = STATE.target.lock().unwrap();
-    if seed == target.seed {
-        target.rate = 0;
-    }
 }
 
 fn owner_changed() {
@@ -290,8 +256,10 @@ fn own(pid: i32) -> i32 {
         return ILLEGAL;
     }
     if STATE.owner.load(Ordering::Acquire) == 0 {
-        // an owner that died half way through a rate change left them apart
-        align_clocks();
+        // the last owner may have died half way through a rate change; nobody uses them now
+        for clock in &STATE.clocks {
+            clock.set_rate(STATE.target.load(Ordering::Relaxed));
+        }
     }
     STATE.owner.store(pid, Ordering::Release);
     log(c"CamillaTap driver: devices on for process %d (%d)", pid, 0);
@@ -318,17 +286,13 @@ fn request_change(devices: &'static [Id], action: u64) {
         for &device in devices {
             if !host.is_null() {
                 // SAFETY: the host interface lives as long as the plug-in
-                let status =
-                    unsafe { ((*host).request_change)(host, device, action, std::ptr::null_mut()) };
-                if status != OK {
-                    drop_target(action);
-                }
+                unsafe { ((*host).request_change)(host, device, action, std::ptr::null_mut()) };
             }
         }
     });
 }
 
-/// Set in the action of a latency change, whose low half is the latency; other actions are an epoch's seed.
+/// Set in the action of a latency change, whose low half is the latency; other actions are a rate.
 const LATENCY_CHANGE: u64 = 1 << 63;
 
 fn set_latency(frames: u32) {
@@ -343,16 +307,11 @@ fn request_rate(rate: f64) -> i32 {
     let Some(&rate) = RATES.iter().find(|&&r| f64::from(r) == rate) else {
         return BAD_FORMAT;
     };
-    let mut target = STATE.target.lock().unwrap();
-    if rate != target.rate {
-        // SAFETY: no arguments
-        let anchor = unsafe { mach_absolute_time() };
-        *target = Epoch {
-            rate,
-            anchor,
-            seed: target.seed + 1,
-        };
-        request_change(&[OUT_DEVICE, IN_DEVICE], target.seed);
+    // asked for again while a device isn't there yet, the host may have dropped the first request
+    if STATE.target.swap(rate, Ordering::AcqRel) != rate
+        || STATE.clocks.iter().any(|c| c.rate() != rate)
+    {
+        request_change(&[OUT_DEVICE, IN_DEVICE], rate.into());
     }
     OK
 }
@@ -747,7 +706,9 @@ unsafe extern "C" fn initialize(_: DriverRef, host: *mut Host) -> i32 {
     HOST.store(host, Ordering::Release);
     // before any realtime thread needs it
     ticks_per_second();
-    align_clocks();
+    // SAFETY: no arguments
+    let now = unsafe { mach_absolute_time() };
+    STATE.start.store(now, Ordering::Relaxed);
     log(c"CamillaTap driver: loaded (%d %d)", 0, 1);
     OK
 }
@@ -777,17 +738,15 @@ unsafe extern "C" fn perform_change(_: DriverRef, device: Id, action: u64, _: *m
         STATE.latency.store(action as u32, Ordering::Relaxed);
         return OK;
     }
-    let target = STATE.target.lock().unwrap();
     // an older one was overtaken by a request that will be here too
-    if action == target.seed {
-        STATE.clocks[i].set(*target);
+    if action == u64::from(STATE.target.load(Ordering::Acquire)) {
+        STATE.clocks[i].set_rate(action as u32);
         RING.clear();
     }
     OK
 }
 
-unsafe extern "C" fn abort_change(_: DriverRef, _: Id, action: u64, _: *mut c_void) -> i32 {
-    drop_target(action);
+unsafe extern "C" fn abort_change(_: DriverRef, _: Id, _: u64, _: *mut c_void) -> i32 {
     OK
 }
 
@@ -822,13 +781,13 @@ unsafe extern "C" fn zero_time_stamp(
         return BAD_OBJECT;
     };
     let clock = &STATE.clocks[i];
-    let anchor = clock.anchor.load(Ordering::Relaxed);
+    let start = STATE.start.load(Ordering::Relaxed);
     let period = ticks_per_second() / f64::from(clock.rate()) * f64::from(PERIOD);
     // SAFETY: the host passes valid pointers
     unsafe {
-        let n = (mach_absolute_time().saturating_sub(anchor) as f64 / period).floor();
+        let n = (mach_absolute_time().saturating_sub(start) as f64 / period).floor();
         *sample = n * f64::from(PERIOD);
-        *host = anchor + (n * period) as u64;
+        *host = start + (n * period) as u64;
         *seed = clock.seed.load(Ordering::Relaxed);
     }
     OK
@@ -889,7 +848,7 @@ unsafe extern "C" fn do_io(
     let len = frames as usize * 2;
     let [out, back] = &STATE.clocks;
     // half way through a rate change the two count different samples
-    let same_time = out.seed.load(Ordering::Relaxed) == back.seed.load(Ordering::Relaxed);
+    let same_time = out.rate() == back.rate();
     // SAFETY: `main` holds `frames` frames of the stream's Float32 stereo, `cycle` an AudioServerPlugInIOCycleInfo
     unsafe {
         let at = |offset| (*cycle.byte_add(offset).cast::<f64>()).max(0.0) as u64;

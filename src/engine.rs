@@ -1,3 +1,4 @@
+use crate::driver;
 use crate::eq::Band;
 use crate::native_run;
 use crate::spectrum::Ring;
@@ -48,6 +49,8 @@ pub struct NativeConfig {
     pub bands: Vec<Band>,
     pub preamp: f64,
     pub limiter: bool,
+    /// Through CamillaTap.driver when it can be used.
+    pub low_latency: bool,
 }
 
 pub type WakeUi = Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>;
@@ -118,6 +121,8 @@ pub struct Status {
     pub error: String,
     /// Our process tap exists, so system audio is captured (and muted at the source while camilladsp reads it).
     pub tap_active: bool,
+    /// What the low latency path is doing, for the settings window; empty when it's off.
+    pub low_latency: &'static str,
     /// Shared, so the UI's per-frame Status clone doesn't copy every device name.
     pub playback_devices: Arc<[String]>,
 }
@@ -552,8 +557,8 @@ fn device_names(v: Value) -> Vec<String> {
 pub fn filter_playback_devices(names: Vec<String>) -> Vec<String> {
     names
         .into_iter()
-        // "CamillaTap Input", and the native engine's private device
-        .filter(|n| !n.starts_with("CamillaTap "))
+        // the driver's output, "CamillaTap Input", and the native engine's private device
+        .filter(|n| n != driver::OUTPUT_NAME && !n.starts_with("CamillaTap "))
         .collect()
 }
 

@@ -156,6 +156,8 @@ pub struct Settings {
     pub exclude_call_apps: bool,
     /// Run the EQ in this process instead of in camilladsp.
     pub native_engine: bool,
+    /// The native engine takes the sound from CamillaTap.driver, when it's installed, instead of from a tap.
+    pub low_latency: bool,
     /// Draw the live spectrum behind the response curve.
     pub analyzer: bool,
     pub presets: BTreeMap<String, Preset>,
@@ -199,6 +201,7 @@ impl Default for Settings {
             follow_default_output: true,
             exclude_call_apps: true,
             native_engine: false,
+            low_latency: true,
             analyzer: true,
             presets: BTreeMap::new(),
             preset: String::new(),

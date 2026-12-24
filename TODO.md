@@ -11,7 +11,15 @@ Baseline measured on `5b44756` (`dist/CamillaTap.app` rebuilt & signed):
 - [ ] **Benchmark under active music playback**: measure `camillatap` + `camilladsp` CPU while real audio is playing with the Full EQ window + Spectrum Analyzer animating at 30 fps.
 - [ ] **Manual UX checks**: verify audio quality by ear, popover mode behavior, and the tray menu's Quit item (plus re-clicking the active preset checkmark).
 
-## 가상 출력 드라이버 (계획, 구현 전)
+## 가상 출력 드라이버
+
+**구현함 (2026-12-24).** 아래 계획과 다른 점: C++ libASPL과 `camilladsp` 대신 Rust 드라이버(`driver/`)와 내장 엔진(`src/driver.rs`, `src/native.rs`)을 쓴다. heartbeat 대신 드라이버가 앱 프로세스의 종료를 감시한다. BOOM, 버퍼 128에서 앱 전체 12.1 ms(탭은 53.7 ms).
+
+남은 확인:
+- [ ] 1시간 재생, 잠자기 복귀, 블루투스, BOOM 케이블 뽑기, 영상 싱크, 통화 에코
+- [ ] 저지연 모드에서 통화 앱 제외가 안 된다. 통화 중에만 탭으로 바꿀지 결정
+
+### 처음 계획 (기록용)
 
 - 탭 경로는 macOS 15.8.3에서 바닥이 약 50 ms라 CamillaTap이 62-64 ms다. 탭 대신 우리 AudioServerPlugIn 루프백 장치를 `camilladsp` 입력으로 쓰는 "driver 모드"를 탭 모드 옆에 추가한다.
 - 드라이버를 쓰기 전에 Phase 0에서 둘을 확인한다. 순정 BlackHole 2ch 경로가 32 ms 이하인지, `Camilla Easy Local` 서명 플러그인이 이 Mac에서 로드되는지. 하나라도 실패하면 중단한다.

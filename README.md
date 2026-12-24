@@ -1,6 +1,6 @@
 # CamillaTap
 
-Menu bar app for [CamillaDSP](https://github.com/HEnquist/camilladsp) v5: system-wide parametric EQ on macOS 14.2+ through a Core Audio Process Tap. No BlackHole or other loopback driver.
+Menu bar app for [CamillaDSP](https://github.com/HEnquist/camilladsp) v5: system-wide parametric EQ on macOS 14.2+ through a Core Audio Process Tap. No BlackHole or other loopback driver needed.
 
 System audio → process tap (`CamillaTap Input`) → camilladsp (AsyncSinc resampler, preamp + 8-band PEQ, peak limiter) → your DAC/speakers.
 
@@ -20,6 +20,7 @@ System audio → process tap (`CamillaTap Input`) → camilladsp (AsyncSinc resa
 - Start creates a public global tap that mutes tapped audio at the source while it's read, plus a tap-only aggregate device `CamillaTap Input` (UID `dev.local.camillatap.tap`) that camilladsp captures from.
 - The tap is created with camilladsp's own process already excluded, so it never hears itself. If that fails, processing doesn't start and shows an error.
 - **Built-in engine (experimental)** in Settings runs the EQ inside the app instead of in camilladsp, about 9 ms faster. It only processes what plays to the chosen output. On outputs with four channels (e.g. Apogee BOOM) camilladsp mode plays 6 dB too quiet, because macOS halves the level when it mixes the tap to stereo; the built-in engine doesn't.
+- **Low latency** (built-in engine only) adds about 12 ms at a buffer of 128 instead of 54. It needs CamillaTap.driver, a virtual output that macOS plays into and the app reads directly, without the tap: `driver/build.sh`, then `driver/install.sh` (administrator password; restarts the Mac's audio for a moment; `-u` removes it) and the Microphone permission. macOS then shows `CamillaTap` as the output; its volume and mute are those of the real one. The device exists only while the app plays, so quitting or a crash gives the real output back. Call apps go through the EQ too, and an app set to a particular output (often a DAW) skips it. Without the driver the app uses the tap
 - **Stop** and **Quit** destroy the tap at once, so audio plays straight to the output again.
 - Call apps (FaceTime, Zoom, Discord, Teams, Slack, WhatsApp, Telegram, KakaoTalk and their helper processes) are excluded by default, so calls and anything else those apps play skip the EQ. One opened while the EQ runs is picked up within about 2 s.
 - **Undo** and **Redo** (Cmd+Z, Shift+Cmd+Z) cover EQ and preamp edits and preset loads, up to 100 steps until you quit. **More › Copy as EqAPO** puts the EQ on the clipboard as Equalizer APO text, which **Import** reads back.

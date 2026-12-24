@@ -51,7 +51,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key><true/>
   <key>LSUIElement</key><true/>
   <key>NSAudioCaptureUsageDescription</key><string>CamillaTap captures system audio via Core Audio Process Tap to apply real-time EQ without a loopback driver.</string>
-  <key>NSMicrophoneUsageDescription</key><string>CamillaDSP opens the CamillaTap virtual tap device to apply real-time EQ.</string>
+  <key>NSMicrophoneUsageDescription</key><string>CamillaTap reads the sound macOS plays to its virtual output to apply the EQ. It never records a microphone.</string>
 </dict>
 </plist>
 PLIST

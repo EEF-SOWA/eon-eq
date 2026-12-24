@@ -1,8 +1,7 @@
 //! macOS default output device and device IO buffer limits and rates, read and switched through CoreAudio directly.
 
 use crate::tap::{
-    DEFAULT_OUTPUT, OBJECT_NAME, ObjectId, SCOPE_GLOBAL, SYSTEM_OBJECT, fourcc, get, get_bytes,
-    get_ids, get_string, set,
+    OBJECT_NAME, ObjectId, SCOPE_GLOBAL, SYSTEM_OBJECT, fourcc, get, get_bytes, get_ids, get_string,
 };
 use std::ffi::c_void;
 
@@ -74,9 +73,10 @@ pub fn default_output_name() -> Option<String> {
     get_string(crate::tap::default_output()?, OBJECT_NAME)
 }
 
-/// (id, name, nominal rate) of the macOS default output device in one `default_output()` lookup.
+/// (id, name, nominal rate) of the macOS default output device in one `default_output()` lookup; the real output
+/// while the driver's stands in for it.
 pub fn default_output_info() -> (Option<ObjectId>, Option<String>, Option<u32>) {
-    let Some(id) = crate::tap::default_output() else {
+    let Some(id) = crate::tap::default_output().map(crate::driver::real_output) else {
         return (None, None, None);
     };
     (Some(id), get_string(id, OBJECT_NAME), rounded_rate(id))
@@ -109,14 +109,7 @@ pub fn default_output_rate() -> Option<u32> {
 pub fn set_default_output_by_name(target: &str) -> Result<(), String> {
     let id =
         find_output(target)?.ok_or_else(|| format!("No macOS output device named {target}"))?;
-    // ahead of the listener, which can run after the caller has already sent the new config
-    crate::tap::mark_default_output_changed();
-    set(
-        SYSTEM_OBJECT,
-        DEFAULT_OUTPUT,
-        &id,
-        &format!("Switching the macOS output to {target}"),
-    )
+    crate::tap::set_default_output(id).map_err(|e| format!("{target}: {e}"))
 }
 
 #[cfg(test)]

@@ -1,14 +1,15 @@
-//! The native engine's device side: one private aggregate holding the real output and our muting process tap, and
-//! one IOProc that reads the tap, runs `Dsp` and writes the output.
+//! The native engine's device side: one private aggregate holding the real output and a source, our muting process
+//! tap or the driver's loopback, and one IOProc that reads the source, runs `Dsp` and writes the output.
 
 use crate::audio::{AudioBuffer, BUFFER_FRAME_SIZE_RANGE, SCOPE_OUTPUT, find_output, rate_of};
+use crate::driver::{self, Devices, LOOPBACK_UID, Route};
 use crate::dsp::{BlockStats, Dsp, Params};
 use crate::eq::N_BANDS;
 use crate::spectrum::Ring;
 use crate::tap::{
-    self, AggregateSpec, IoProcGuard, OVERLOADS, ObjectId, OverloadWatch, SCOPE_GLOBAL,
-    SCOPE_INPUT, TapDescription, TapDevice, fourcc, get, get_ids, get_string, set,
-    set_nominal_rate,
+    self, AggregateGuard, AggregateInput, AggregateSpec, IoProcGuard, OVERLOADS, ObjectId,
+    OverloadWatch, SCOPE_GLOBAL, SCOPE_INPUT, TapDescription, TapDevice, fourcc, get, get_ids,
+    get_string, set, set_nominal_rate,
 };
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -24,6 +25,8 @@ const BUFFER_FRAME_SIZE: u32 = fourcc(b"fsiz");
 const STREAMS: u32 = fourcc(b"stm#");
 const STREAM_FORMAT: u32 = fourcc(b"sfmt");
 const STREAM_TERMINAL: u32 = fourcc(b"term");
+const LATENCY: u32 = fourcc(b"ltnc");
+const SAFETY_OFFSET: u32 = fourcc(b"saft");
 const LINEAR_PCM: u32 = fourcc(b"lpcm");
 const FLAG_IS_FLOAT: u32 = 1;
 /// How long a new rate or a new aggregate may take to show up.
@@ -438,11 +441,53 @@ fn tap_description(
     Ok(desc)
 }
 
-/// Fields drop in order: the IOProc stops before its device goes, and the Callback goes last.
+/// Frames from playing into the driver to the speaker: the output's own latency, two buffers, the aggregate's
+/// offsets and the limiter's lookahead. Within 1 ms of what was measured.
+fn reported_latency(aggregate: ObjectId, output: ObjectId, buffer: u32) -> u32 {
+    let frames = |id, selector, scope| get::<u32>(id, selector, scope).unwrap_or(0);
+    let stream = get_ids(output, STREAMS, SCOPE_OUTPUT)
+        .first()
+        .map_or(0, |&s| frames(s, LATENCY, SCOPE_GLOBAL));
+    let ours = 2 * buffer
+        + frames(aggregate, SAFETY_OFFSET, SCOPE_INPUT)
+        + frames(aggregate, SAFETY_OFFSET, SCOPE_OUTPUT)
+        + 2 * frames(aggregate, LATENCY, SCOPE_INPUT)
+        + 48;
+    ours + stream + frames(output, LATENCY, SCOPE_OUTPUT)
+}
+
+/// Where the sound comes from, with the aggregate that reads it.
+enum Source {
+    Tap(TapDevice),
+    /// Dropped in order: the aggregate before the driver's devices.
+    Loopback {
+        aggregate: AggregateGuard,
+        devices: Devices,
+    },
+}
+
+impl Source {
+    fn aggregate(&self) -> ObjectId {
+        match self {
+            Source::Tap(dev) => dev.aggregate.id,
+            Source::Loopback { aggregate, .. } => aggregate.id,
+        }
+    }
+}
+
+/// Which `Source` to open.
+enum Via<'a> {
+    Tap(&'a TapDescription),
+    Loopback,
+}
+
+/// Fields drop in order: apps go back to the real output, the IOProc stops before its device goes, and the Callback
+/// goes last.
 pub struct NativeIo {
+    route: Option<Route>,
     _io: IoProcGuard,
     _overloads: OverloadWatch,
-    dev: TapDevice,
+    source: Source,
     _callback: CallbackPtr,
     shared: Arc<Shared>,
     output: ObjectId,
@@ -470,11 +515,25 @@ impl NativeIo {
         let own = tap::process_object(std::process::id() as i32)
             .ok_or("Couldn't leave CamillaTap itself out of the process tap")?;
         let desc = tap_description(device, own, call_apps)?;
-        Self::open(&desc, own, device, rate, buffer, params, ring)
+        Self::open(Via::Tap(&desc), own, device, rate, buffer, params, ring)
+    }
+
+    /// `start` with the sound from CamillaTap.driver, which then takes the place of `output` as the macOS output.
+    /// It carries whatever plays to the macOS output, call apps too.
+    pub fn start_low_latency(
+        output: &str,
+        rate: u32,
+        buffer: u32,
+        params: &Params,
+        ring: Arc<Ring>,
+    ) -> Result<NativeIo, String> {
+        let device =
+            find_output(output)?.ok_or_else(|| format!("No macOS output device named {output}"))?;
+        Self::open(Via::Loopback, 0, device, rate, buffer, params, ring)
     }
 
     fn open(
-        desc: &TapDescription,
+        via: Via,
         own: ObjectId,
         output: ObjectId,
         rate: u32,
@@ -498,23 +557,31 @@ impl NativeIo {
         let own_inputs =
             streams(output, SCOPE_INPUT).ok_or("Couldn't read the output's streams")?;
 
-        let dev = TapDevice::create(
-            desc,
-            &AggregateSpec {
-                uid: AGGREGATE_UID,
-                name: AGGREGATE_NAME,
-                private: true,
-                output_uid: Some(&uid),
-            },
-        )?;
-        let device = dev.aggregate.id;
+        let spec = AggregateSpec {
+            uid: AGGREGATE_UID,
+            name: AGGREGATE_NAME,
+            private: true,
+            output_uid: Some(&uid),
+        };
+        let source = match via {
+            Via::Tap(desc) => Source::Tap(TapDevice::create(desc, &spec)?),
+            Via::Loopback => {
+                let devices = Devices::on()?;
+                devices.set_rate(rate)?;
+                Source::Loopback {
+                    aggregate: AggregateGuard::create(&spec, AggregateInput::Device(LOOPBACK_UID))?,
+                    devices,
+                }
+            }
+        };
+        let device = source.aggregate();
         let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
         if !settles(|| {
             inputs = streams(device, SCOPE_INPUT).unwrap_or_default();
             outputs = streams(device, SCOPE_OUTPUT).unwrap_or_default();
             inputs.len() > own_inputs.len() && !outputs.is_empty() && rate_of(device) == Some(rate)
         }) {
-            return Err("The tap's aggregate device didn't come up".into());
+            return Err("The aggregate device didn't come up".into());
         }
         let tap_index = tap_index(&own_inputs, &inputs)?;
         if !outputs.iter().all(|s| s.format.is_f32())
@@ -545,10 +612,18 @@ impl NativeIo {
         io.start()?;
         // a slow start isn't a stall
         shared.last.fetch_max(shared.now(), Ordering::Relaxed);
+        let mut route = None;
+        if let Source::Loopback { devices, .. } = &source {
+            // no picture sync is worse than no EQ, so this may fail
+            let _ = devices.set_latency(reported_latency(device, output, buffer));
+            // only now that it plays, so nothing is lost
+            route = Some(Route::new(devices, output, rate)?);
+        }
         Ok(NativeIo {
+            route,
             _io: io,
             _overloads: overloads,
-            dev,
+            source,
             _callback: callback,
             shared,
             output,
@@ -563,11 +638,26 @@ impl NativeIo {
         self.shared.params.write(params);
     }
 
-    /// Edits the live tap in place.
+    /// Edits the live tap in place; the loopback can't leave anyone out.
     pub fn set_call_apps(&self, call_apps: &[ObjectId]) -> Result<(), String> {
+        let Source::Tap(dev) = &self.source else {
+            return Ok(());
+        };
         let desc = tap_description(self.output, self.own, call_apps)?;
-        desc.set_uuid(&self.dev.tap_uid)?;
-        self.dev.tap.set_description(&desc)
+        desc.set_uuid(&dev.tap_uid)?;
+        dev.tap.set_description(&desc)
+    }
+
+    /// Whether the sound comes from the driver.
+    pub fn low_latency(&self) -> bool {
+        matches!(self.source, Source::Loopback { .. })
+    }
+
+    /// Keeps macOS playing into the driver when the output it stands for gets picked.
+    pub fn sync_route(&self) {
+        if let Some(route) = &self.route {
+            route.sync();
+        }
     }
 
     /// Whether the callback also feeds the analyzer's Ring with the sound before the EQ.
@@ -596,6 +686,7 @@ impl NativeIo {
             None => Health::OutputGone,
             Some(rate) if rate != self.rate => Health::RateChanged(rate),
             _ if self.shared.stalled() => Health::Stalled,
+            _ if self.route.as_ref().is_some_and(Route::broken) => Health::Stalled,
             _ => Health::Running,
         }
     }
@@ -612,6 +703,7 @@ impl NativeIo {
 
     /// Drops it without touching CoreAudio objects, whose ids are stale after coreaudiod restarted.
     pub fn forget(self) {
+        driver::forget();
         // leaks the Callback too, in case the old IO thread is still in it
         std::mem::forget(self);
     }
@@ -917,16 +1009,17 @@ mod tests {
         let rate = rate_of(device).unwrap();
         let flat = Params::new(&[], 0.0, false, false, rate.into());
         let ring = Arc::new(Ring::new());
-        let io = NativeIo::open(&desc, own, device, rate, 256, &flat, ring.clone()).unwrap();
+        let io =
+            NativeIo::open(Via::Tap(&desc), own, device, rate, 256, &flat, ring.clone()).unwrap();
         println!("TCC {:?}", tap::tcc_preflight());
-        println!("in {:?}", streams(io.dev.aggregate.id, SCOPE_INPUT));
+        println!("in {:?}", streams(io.source.aggregate(), SCOPE_INPUT));
         // `tap_index` relies on an aggregate passing these through
         let terminals = |id| -> Vec<u32> {
             let streams = streams(id, SCOPE_OUTPUT).unwrap();
             streams.iter().map(|s| s.terminal).collect()
         };
         println!("out terminals {:x?}", terminals(device));
-        assert_eq!(terminals(io.dev.aggregate.id), terminals(device));
+        assert_eq!(terminals(io.source.aggregate()), terminals(device));
         io.set_analyze(true);
         thread::sleep(Duration::from_secs(1));
         for _ in 0..3 {

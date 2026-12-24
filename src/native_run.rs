@@ -1,5 +1,6 @@
 //! The native engine's control thread: the counterpart of `engine::run`, without a camilladsp process.
 
+use crate::driver;
 use crate::dsp::Params;
 use crate::engine::{
     CALL_APP_SCAN, Cmd, FAST_POLL_MS, NativeConfig, SILENT_AFTER, SILENT_POLL_MS, Status,
@@ -19,6 +20,13 @@ const RETRY: Duration = Duration::from_secs(2);
 const RETRY_MAX: Duration = Duration::from_secs(60);
 /// An engine that ran this long wasn't failing right away.
 const PROVEN: Duration = Duration::from_secs(10);
+/// How often an engine on the tap looks whether the driver can take over.
+const LOW_LATENCY_CHECK: Duration = Duration::from_secs(2);
+/// The first and the longest wait before the driver gets another chance after it failed.
+const LOW_LATENCY_RETRY: Duration = Duration::from_secs(60);
+const LOW_LATENCY_RETRY_MAX: Duration = Duration::from_secs(3600);
+/// A driver that ran this long before it failed starts over with the first wait.
+const DRIVER_PROVEN: Duration = Duration::from_secs(600);
 /// The mute fade, so stopping and moving to another device don't click.
 const FADE: Duration = Duration::from_millis(420);
 
@@ -51,6 +59,9 @@ struct Runner {
     retry: Duration,
     /// Clips counted before the last reset.
     clipped_base: u64,
+    /// When the driver may be tried next, and the wait after its next failure.
+    driver_after: Instant,
+    driver_retry: Duration,
 }
 
 const AUDIBLE_DBFS: f32 = -60.0;
@@ -62,7 +73,7 @@ fn dbfs(v: f32) -> f32 {
 /// Whether `new` needs other devices or buffers than `old`, which runs at `rate`; anything else only changes
 /// parameters.
 fn needs_restart(old: &NativeConfig, new: &NativeConfig, rate: u32) -> bool {
-    (&old.output, old.buffer) != (&new.output, new.buffer)
+    (&old.output, old.buffer, old.low_latency) != (&new.output, new.buffer, new.low_latency)
         || (new.rate != old.rate && new.rate != rate)
 }
 
@@ -97,16 +108,79 @@ impl Runner {
                 thread::sleep(FADE + Duration::from_millis(buffers));
             }
         }
-        self.sh.status.lock().unwrap().tap_active = false;
+        let mut st = self.sh.status.lock().unwrap();
+        st.tap_active = false;
+        st.low_latency = "";
     }
 
-    /// Starts `wanted` at `rate`.
+    /// Whether `c` can play through the driver at `rate` now; says why not in the status.
+    fn driver_ready(&self, c: &NativeConfig, rate: u32) -> bool {
+        let (ready, note) = if !c.low_latency {
+            (false, "")
+        } else if driver::installed().is_none() {
+            (
+                false,
+                "Not installed: run driver/install.sh. Using the tap.",
+            )
+        } else if !driver::RATES.contains(&rate) {
+            (false, "The driver has no such sample rate. Using the tap.")
+        } else if !driver::permitted() {
+            (false, "Needs the Microphone permission. Using the tap.")
+        } else if Instant::now() < self.driver_after {
+            (
+                false,
+                "The driver failed; trying again later. Using the tap.",
+            )
+        } else {
+            (true, "Playing through CamillaTap.driver")
+        };
+        self.sh.status.lock().unwrap().low_latency = note;
+        ready
+    }
+
+    fn driver_failed(&mut self) {
+        if self.live.is_some() && self.last_try.elapsed() >= DRIVER_PROVEN {
+            self.driver_retry = LOW_LATENCY_RETRY;
+        }
+        self.driver_after = Instant::now() + self.driver_retry;
+        self.driver_retry = (self.driver_retry * 4).min(LOW_LATENCY_RETRY_MAX);
+    }
+
+    /// Starts `wanted` at `rate`, through the driver if possible.
     fn open(&mut self, rate: u32) -> Result<(), String> {
         self.last_try = Instant::now();
         self.rate = rate;
         let Some(c) = &self.wanted else {
             return Ok(());
         };
+        if self.driver_ready(c, rate) {
+            let io = NativeIo::start_low_latency(
+                &c.output,
+                rate,
+                c.buffer,
+                &self.params(c, rate),
+                self.sh.spectrum.clone(),
+            );
+            match io {
+                Ok(io) => {
+                    self.went_live(io, rate, Vec::new());
+                    return Ok(());
+                }
+                Err(e) => {
+                    eprintln!("low latency path: {e}");
+                    // an output that is gone or at another rate isn't the driver's fault
+                    if crate::audio::device_sample_rate(&c.output) != Some(rate) {
+                        self.sh.status.lock().unwrap().low_latency = "";
+                        return Err(e);
+                    }
+                    self.driver_failed();
+                }
+            }
+        }
+        let Some(c) = &self.wanted else {
+            return Ok(());
+        };
+        self.driver_ready(c, rate);
         if tap::tcc_preflight() != TccStatus::Granted {
             return Err(TCC_REQUIRED.into());
         }
@@ -119,14 +193,32 @@ impl Runner {
             &self.params(c, rate),
             self.sh.spectrum.clone(),
         )?;
+        self.went_live(io, rate, apps);
+        Ok(())
+    }
+
+    fn went_live(&mut self, io: NativeIo, rate: u32, call_apps: Vec<ObjectId>) {
         self.clipped_base = 0;
         self.live = Some(Live {
             io,
             rate,
-            call_apps: apps,
+            call_apps,
         });
         self.sh.status.lock().unwrap().tap_active = true;
-        Ok(())
+    }
+
+    /// Moves a healthy engine to the driver once that can be used, e.g. was just installed, and back to the tap when
+    /// it no longer can, e.g. without the Microphone permission, which would be silent.
+    fn sync_source(&mut self) -> Result<(), String> {
+        let (Some(l), Some(c)) = (&self.live, &self.wanted) else {
+            return Ok(());
+        };
+        if l.io.health() != Health::Running || l.io.low_latency() == self.driver_ready(c, l.rate) {
+            return Ok(());
+        }
+        let rate = l.rate;
+        self.close();
+        self.open(rate)
     }
 
     fn apply(&mut self, c: NativeConfig) -> Result<(), String> {
@@ -140,6 +232,9 @@ impl Runner {
         let rate = c.rate;
         self.retry = RETRY;
         self.wanted = Some(c);
+        if !keep {
+            (self.driver_after, self.driver_retry) = (Instant::now(), LOW_LATENCY_RETRY);
+        }
         if keep {
             self.push_params();
             return Ok(());
@@ -169,6 +264,9 @@ impl Runner {
                 // follow it instead of fighting whoever changed it, e.g. a DAW opening a project
                 Health::RateChanged(r) => r,
                 bad => {
+                    if bad == Health::Stalled && l.io.low_latency() {
+                        self.driver_failed();
+                    }
                     // it mutes the Mac as long as it's open, so give the plain sound back before trying again
                     self.retry = next_retry(self.retry, self.last_try.elapsed());
                     self.close();
@@ -261,7 +359,10 @@ pub fn run(rx: Receiver<Cmd>, sh: Shared, mute: bool, exclude_call_apps: bool) {
         rate: 0,
         retry: RETRY,
         clipped_base: 0,
+        driver_after: Instant::now(),
+        driver_retry: LOW_LATENCY_RETRY,
     };
+    let mut last_driver_check = Instant::now();
     let _ = tap::watch_coreaudio_restarts();
     let process_watch_ok = tap::watch_process_list().is_ok();
     let mut last_call_scan = Instant::now();
@@ -339,7 +440,14 @@ pub fn run(rx: Receiver<Cmd>, sh: Shared, mute: bool, exclude_call_apps: bool) {
                 tap::PROCESSES_CHANGED.store(true, Ordering::Release);
             }
         }
+        if last_driver_check.elapsed() >= LOW_LATENCY_CHECK {
+            last_driver_check = Instant::now();
+            if let Err(e) = r.sync_source() {
+                error = Some(e);
+            }
+        }
         if let Some(l) = &r.live {
+            l.io.sync_route();
             l.io.set_analyze(r.sh.analyze.load(Ordering::Relaxed));
         }
         let (changed, audible) = r.publish(error);
@@ -390,6 +498,7 @@ mod tests {
         // the UI catching up with a rate we already followed
         assert!(!edit(|c| c.rate = 96000));
         assert!(edit(|c| c.buffer = 64));
+        assert!(edit(|c| c.low_latency = true));
     }
 
     #[test]

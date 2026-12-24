@@ -1,6 +1,7 @@
 use super::*;
 use std::mem::offset_of;
 use std::ptr::{null, null_mut};
+use std::sync::Mutex;
 
 /// The driver is one global, so tests that change it take turns.
 static TURN: Mutex<()> = Mutex::new(());
@@ -151,43 +152,99 @@ fn loop_back(sample: f64) -> f32 {
 #[test]
 fn each_device_changes_rate_in_its_own_turn() {
     let _turn = turn();
-    let perform =
-        |device, action| unsafe { perform_change(null_mut(), device, action, null_mut()) };
-    let seed = || STATE.target.lock().unwrap().seed;
+    let perform = |device, rate| unsafe { perform_change(null_mut(), device, rate, null_mut()) };
     assert_eq!((rates(), loop_back(7000.0)), ([48_000.0; 2], 0.5));
     assert_eq!(request_rate(96_000.0), OK);
-    let stale = seed();
     assert_eq!(rates(), [48_000.0; 2]);
-    perform(OUT_DEVICE, stale);
+    perform(OUT_DEVICE, 96_000);
     assert_eq!((rates(), loop_back(7000.0)), ([96_000.0, 48_000.0], 0.0));
-    perform(IN_DEVICE, stale);
+    perform(IN_DEVICE, 96_000);
     assert_eq!((rates(), loop_back(7000.0)), ([96_000.0; 2], 0.5));
     // back again before a change to 44.1 kHz was carried out: the last one wins
     assert_eq!(request_rate(44_100.0), OK);
-    let stale = seed();
     assert_eq!(request_rate(48_000.0), OK);
-    for action in [stale, seed(), stale] {
-        perform(OUT_DEVICE, action);
-        perform(IN_DEVICE, action);
+    for rate in [44_100, 48_000, 44_100] {
+        perform(OUT_DEVICE, rate);
+        perform(IN_DEVICE, rate);
     }
     assert_eq!(rates(), [48_000.0; 2]);
     assert_eq!(request_rate(12_345.0), BAD_FORMAT);
     // an owner that dies in between leaves nothing behind for the next one
     assert_eq!(request_rate(44_100.0), OK);
-    perform(OUT_DEVICE, seed());
+    perform(OUT_DEVICE, 44_100);
     assert_eq!(loop_back(7000.0), 0.0);
     set_active(me(), "0");
     assert_eq!((rates(), loop_back(7000.0)), ([44_100.0; 2], 0.5));
     set_active(me(), "");
-    // a refused change can be asked for again
     assert_eq!(request_rate(48_000.0), OK);
-    unsafe { abort_change(null_mut(), OUT_DEVICE, seed(), null_mut()) };
-    let refused = seed();
+    perform(OUT_DEVICE, 48_000);
+    perform(IN_DEVICE, 48_000);
+}
+
+fn clock(device: Id) -> (f64, u64) {
+    let (mut sample, mut host, mut seed) = (0.0, 0, 0);
+    unsafe { zero_time_stamp(null_mut(), device, 1, &mut sample, &mut host, &mut seed) };
+    (sample, host)
+}
+
+/// Found live: macOS put a remembered rate back while ours was on its way, and only the output went through both.
+#[test]
+fn devices_at_one_rate_share_one_time_line_however_they_got_there() {
+    let _turn = turn();
+    let perform = |device, rate| unsafe { perform_change(null_mut(), device, rate, null_mut()) };
+    assert_eq!(request_rate(96_000.0), OK);
+    perform(OUT_DEVICE, 96_000);
     assert_eq!(request_rate(48_000.0), OK);
-    assert!(seed() > refused);
-    perform(OUT_DEVICE, seed());
-    perform(IN_DEVICE, seed());
-    assert_eq!(rates(), [48_000.0; 2]);
+    perform(OUT_DEVICE, 48_000);
+    assert_eq!((rates(), loop_back(7000.0)), ([48_000.0; 2], 0.5));
+    let (a, b) = (clock(OUT_DEVICE), clock(IN_DEVICE));
+    // a time stamp may have passed between the two
+    assert!(a == b || a.0 + f64::from(PERIOD) == b.0, "{a:?} {b:?}");
+}
+
+/// The host may drop a request, and then the app asks for the same rate again.
+#[test]
+fn a_lost_request_can_be_repeated() {
+    use std::sync::mpsc::{Sender, channel};
+    static SENT: Mutex<Option<Sender<(Id, u64)>>> = Mutex::new(None);
+    unsafe extern "C" fn note(_: *const Host, device: Id, rate: u64, _: *mut c_void) -> i32 {
+        SENT.lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .send((device, rate))
+            .unwrap();
+        ILLEGAL
+    }
+    unsafe extern "C" fn quiet(_: *const Host, _: Id, _: u32, _: *const Address) -> i32 {
+        OK
+    }
+    let _turn = turn();
+    let (tx, rx) = channel();
+    *SENT.lock().unwrap() = Some(tx);
+    let mut host = Host {
+        properties_changed: quiet,
+        storage: [null(); 3],
+        request_change: note,
+    };
+    HOST.store(&mut host, Ordering::Release);
+    let next = || rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    for _ in 0..2 {
+        assert_eq!(request_rate(96_000.0), OK);
+        assert_eq!(
+            [next(), next()],
+            [(OUT_DEVICE, 96_000), (IN_DEVICE, 96_000)]
+        );
+    }
+    assert_eq!(request_rate(48_000.0), OK);
+    assert_eq!(
+        [next(), next()],
+        [(OUT_DEVICE, 48_000), (IN_DEVICE, 48_000)]
+    );
+    assert_eq!(request_rate(48_000.0), OK);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(rx.try_recv().is_err(), "already there");
+    HOST.store(null_mut(), Ordering::Release);
 }
 
 #[test]
@@ -247,8 +304,8 @@ fn the_clock_runs_at_the_rate() {
     unsafe { initialize(null_mut(), null_mut()) };
     let ticks = ticks_per_second() / 48_000.0;
     // pretend it started ten seconds ago
-    STATE.clocks[0]
-        .anchor
+    STATE
+        .start
         .fetch_sub((ticks * 480_000.0) as u64, Ordering::Relaxed);
     let (mut sample, mut host, mut seed) = (0.0, 0, 0);
     unsafe { zero_time_stamp(null_mut(), OUT_DEVICE, 1, &mut sample, &mut host, &mut seed) };
