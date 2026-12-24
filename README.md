@@ -30,9 +30,11 @@ The app lives in the menu bar only (`LSUIElement`). Three small bars next to the
 Left-click opens a popover (status, EQ on/Bypassed and Mute, presets, mini EQ curve, meters, CPU/RAM/DSP gauges, output picker, Start/Stop, Full EQ, Troubleshooting, Quit). Right-click opens the native menu. Closing the window, Cmd+W and Cmd+Q only hide it. If the notch hides the icon, Cmd-drag it to the right. Start silently with `--background` or "Start hidden in menu bar".
 
 ## Engine
-Spawns `camilladsp -w -p 1235` and drives it over the v5 websocket protocol. v5 is needed for low latency: it sizes the CoreAudio IO buffers from the Buffer setting, where v4 always runs with 512 frames. `CAMILLA_TAP_PORT` picks another port, `CAMILLA_TAP_LOG` the log level (error/warn/info/debug/trace, default warn). A v5 engine already on the port is attached read-only until Start; one left behind by a crash is killed on the next launch.
+Spawns `camilladsp -w -p <port>` on a free loopback port, a new one each time it starts, and drives it over the v5 websocket protocol. If it dies or stops answering, it's restarted. v5 is needed for low latency: it sizes the CoreAudio IO buffers from the Buffer setting, where v4 always runs with 512 frames. `CAMILLA_TAP_LOG` sets the log level (error/warn/info/debug/trace, default warn). An engine left behind by a crash is killed on the next launch.
 
-Files live in `~/Library/Application Support/camilla-tap/`: the `camilladsp` binary, `settings.json`, `camilladsp.log` (previous run: `camilladsp.prev.log`), `camilladsp.pid`, `tap.lock` (held by the CamillaTap that owns the system tap, whatever its port), and `camillatap.yml` from More › Export config.
+Only one CamillaTap runs at a time: a second one says so and exits. Quit the first from the menu bar to switch to another copy.
+
+Files live in `~/Library/Application Support/camilla-tap/`: the `camilladsp` binary, `settings.json`, `camilladsp.log` (previous run: `camilladsp.prev.log`), `camilladsp.pid`, `tap.lock` (locked by the running CamillaTap, so a second one can't start), and `camillatap.yml` from More › Export config.
 
 ## Tests
 `cargo test` runs the unit tests. `cargo test -- --ignored camilladsp_accepts_generated_config` checks generated configs with `camilladsp -c`. The other ignored tests read real CoreAudio devices or create a live tap; run them by hand only. Quit CamillaTap before running `smoke_silent_engine` or `coreaudio_config_runs`: they replace its live tap, and they need Audio Capture permission for the terminal that runs them.

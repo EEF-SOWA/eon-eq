@@ -13,7 +13,9 @@ use eframe::egui::{
 };
 use engine::{Cmd, Engine, Status};
 use eq::{Band, F_MAX, F_MIN, Kind, Preset, Settings};
+use std::fs::{File, TryLockError};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -697,8 +699,6 @@ struct Shared {
     probed_for: Option<(String, u32)>,
     /// When the last IO buffer probe couldn't read a named device.
     io_missed_at: Option<Instant>,
-    /// Attached to an engine we didn't spawn: mute stays read-only until Start.
-    foreign_attached: bool,
     /// Audio Capture permission; START stays off until it's granted.
     tcc: tap::TccStatus,
     tcc_checked: Instant,
@@ -749,10 +749,8 @@ impl Shared {
         s.presets
             .values_mut()
             .for_each(|p| eq::fit_bands(&mut p.bands));
-        let port = engine::port();
         let engine = Engine::start(
-            port,
-            engine::log_path(&data_dir(), port),
+            data_dir().join("camilladsp.log"),
             s.mute,
             s.exclude_call_apps,
         );
@@ -775,7 +773,6 @@ impl Shared {
             io_frames: None,
             probed_for: None,
             io_missed_at: None,
-            foreign_attached: false,
             tcc: tap::tcc_preflight(),
             tcc_checked: Instant::now(),
             tcc_requesting: Arc::new(AtomicBool::new(false)),
@@ -848,12 +845,8 @@ impl Shared {
         io_frames
     }
 
-    /// Current IO buffer warning, recomputed so chunksize or samplerate edits never leave it stale. None while
-    /// attached to a foreign engine, which doesn't run our settings.
+    /// Current IO buffer warning, recomputed so chunksize or samplerate edits never leave it stale.
     fn io_warning(&self) -> Option<String> {
-        if self.foreign_attached {
-            return None;
-        }
         io_buffer_warning(self.s.chunksize, self.s.samplerate, self.io_frames?)
     }
 
@@ -868,7 +861,6 @@ impl Shared {
 
     fn start(&mut self) {
         self.running = true;
-        self.foreign_attached = false;
         // another device may have taken this name since the last probe
         self.probed_for = None;
         self.apply();
@@ -925,30 +917,13 @@ impl Shared {
         }
     }
 
-    /// Engine status, foreign attach, permission recheck, first-run output pick, following the macOS output,
-    /// autostart and due flushes. Runs every frame and on the menu bar timer, so all of it keeps working with the
-    /// window hidden. The flag is true when a foreign engine was just adopted.
-    fn tick(&mut self) -> (Status, bool) {
-        let mut adopted = false;
+    /// Engine status, permission recheck, first-run output pick, following the macOS output, autostart and due
+    /// flushes. Runs every frame and on the menu bar timer, so all of it keeps working with the window hidden.
+    fn tick(&mut self) -> Status {
         let st: Status = match &self.engine {
             None => Status::default(),
-            Some(e) => {
-                let mut g = e.status.lock().unwrap();
-                // adopt an attached engine's mute once instead of overwriting it
-                if let Some(m) = g.foreign.take() {
-                    self.s.mute = m;
-                    self.foreign_attached = true;
-                    adopted = true;
-                    // Start must be pressed again; nothing pending may reach the foreign engine
-                    self.running = false;
-                    self.dirty_eq = None;
-                }
-                g.clone()
-            }
+            Some(e) => e.status.lock().unwrap().clone(),
         };
-        if !st.connected {
-            self.foreign_attached = false;
-        }
         let engine = self.engine.as_ref().and_then(Engine::child_pid);
         let dsp = (st.connected && st.state == "Running").then_some(st.load);
         self.usage.sample(engine, dsp);
@@ -973,19 +948,14 @@ impl Shared {
             self.default_output = audio::default_output_name();
             self.output_checked = Instant::now();
             let default_rate = audio::default_output_rate();
-            // an attached foreign engine runs its own settings; ours stay as they are
-            let update = (!self.foreign_attached)
-                .then(|| {
-                    follow_output_update(
-                        self.s.follow_default_output,
-                        self.default_output.as_deref(),
-                        default_rate,
-                        self.last_default_rate,
-                        &self.s.playback,
-                        self.s.samplerate,
-                    )
-                })
-                .flatten();
+            let update = follow_output_update(
+                self.s.follow_default_output,
+                self.default_output.as_deref(),
+                default_rate,
+                self.last_default_rate,
+                &self.s.playback,
+                self.s.samplerate,
+            );
             self.last_default_rate = default_rate;
             if let Some((pb, rate)) = update {
                 if let Some(pb) = pb {
@@ -998,11 +968,10 @@ impl Shared {
                 self.commit();
             }
         }
-        // once per launch; never auto-start over someone else's engine
+        // once per launch
         if !self.autostart_checked && st.connected && !st.playback_devices.is_empty() {
             self.autostart_checked = true;
             if self.s.autostart
-                && !self.foreign_attached
                 && !self.s.playback.is_empty()
                 && self.tcc == tap::TccStatus::Granted
             {
@@ -1021,7 +990,7 @@ impl Shared {
         self.flush();
         // runs on every frame and on the menu bar timer, so an engine error or disconnect drops back to 10 Hz
         self.sync_poll_rate(st.connected && st.state == "Running");
-        (st, adopted)
+        st
     }
 
     /// The user picked an output: macOS plays there too, and the sample rate follows the device.
@@ -1112,7 +1081,7 @@ impl Shared {
                 self.s.bypass = !self.s.bypass;
                 self.commit();
             }
-            tray::MUTE if !self.foreign_attached => self.toggle_mute(),
+            tray::MUTE => self.toggle_mute(),
             tray::START if self.running => self.stop(),
             tray::START => self.start(),
             tray::OPEN | tray::HELP => self.open_full(ctx, id == tray::HELP),
@@ -1350,12 +1319,6 @@ impl Shared {
             });
         }
         self.tcc_banner(ui);
-        if self.foreign_attached && !self.running {
-            ui.colored_label(
-                WARN,
-                "Attached to an already running camilladsp — read-only until Start replaces its config.",
-            );
-        }
         if let Some(w) = self.io_warning() {
             ui.colored_label(WARN, w).on_hover_text(
                 "CoreAudio pulls more frames per callback than CamillaDSP's max 6x chunksize ringbuffer.",
@@ -1378,8 +1341,6 @@ impl Shared {
 
     /// Right-hand channel strip: in/out meters, preamp, clip counter, mute. Returns true if the preamp changed.
     fn io_strip(&mut self, ui: &mut egui::Ui, st: &Status) -> bool {
-        let read_only =
-            "Read-only while attached to an existing camilladsp. Click Start to take control.";
         let h = (ui.available_height() - 158.0).max(120.0);
         meters(
             ui,
@@ -1396,20 +1357,14 @@ impl Shared {
                 self.preamp(ui)
             })
             .inner;
-        // someone else's engine: show its mute, don't change it until Start
         let b = mute_button(self.s.mute, Vec2::new(ui.available_width(), 32.0));
         let muted = ui
-            .vertical_centered_justified(|ui| {
-                ui.add_enabled(!self.foreign_attached, b)
-                    .on_hover_text(MUTE_TIP)
-                    .on_disabled_hover_text(read_only)
-                    .clicked()
-            })
+            .vertical_centered_justified(|ui| ui.add(b).on_hover_text(MUTE_TIP).clicked())
             .inner;
         if muted {
             self.toggle_mute();
         }
-        self.clip_counter(ui, st, read_only);
+        self.clip_counter(ui, st);
         changed
     }
 
@@ -1463,11 +1418,10 @@ impl Shared {
     }
 
     /// Red clipped-sample count, shown once there is one; a click resets it.
-    fn clip_counter(&mut self, ui: &mut egui::Ui, st: &Status, read_only: &str) {
+    fn clip_counter(&mut self, ui: &mut egui::Ui, st: &Status) {
         if st.clipped > 0
             && ui
-                .add_enabled(
-                    !self.foreign_attached,
+                .add(
                     egui::Button::new(
                         RichText::new(format!("{} clipped samples", st.clipped))
                             .small()
@@ -1476,7 +1430,6 @@ impl Shared {
                     .frame(false),
                 )
                 .on_hover_text("Lower the preamp if this keeps rising. Click to reset.")
-                .on_disabled_hover_text(read_only)
                 .clicked()
         {
             self.send(Cmd::ResetClipped);
@@ -1571,9 +1524,9 @@ impl Shared {
             self.save_soon();
         }
         changed |= ui
-                    .checkbox(&mut self.s.autostart, "Start processing when the app opens")
-                    .on_hover_text("Start processing at launch once Audio Capture is granted, unless attached to an existing engine.")
-                    .changed();
+            .checkbox(&mut self.s.autostart, "Start processing when the app opens")
+            .on_hover_text("Start processing at launch once Audio Capture is granted.")
+            .changed();
         changed |= ui
             .checkbox(&mut self.s.start_hidden, "Start hidden in menu bar")
             .on_hover_text("Open in the menu bar without showing this window.")
@@ -2262,10 +2215,8 @@ fn meters(
             egui::pos2(x0, rect.top()),
             egui::pos2(x0 + pair_w, rect.bottom()),
         );
-        // the strip is disabled while foreign-attached, but the meters stay meaningful
         ui.interact(pair, ui.scope_id().with(("meter", k)), Sense::hover())
-            .on_hover_text(tip)
-            .on_disabled_hover_text(tip);
+            .on_hover_text(tip);
         p.text(
             egui::pos2(mid, rect.top()),
             Align2::CENTER_TOP,
@@ -2385,7 +2336,7 @@ fn hide_shortcut(events: &[egui::Event]) -> bool {
 
 impl Shared {
     fn frame(&mut self, ui: &mut egui::Ui) {
-        let (st, _) = self.tick();
+        let st = self.tick();
         let mut changed = false;
 
         let ctx = ui.ctx().clone();
@@ -2403,7 +2354,7 @@ impl Shared {
             if b {
                 self.toggle_bypass();
             }
-            if m && !self.foreign_attached {
+            if m {
                 self.toggle_mute();
             }
         }
@@ -2565,7 +2516,7 @@ impl Shared {
                     .button("Open log folder")
                     .on_hover_text("Show camilladsp.log and settings.json in Finder")
                     .clicked()
-                    && let Err(e) = std::process::Command::new("open").arg(data_dir()).status()
+                    && let Err(e) = Command::new("open").arg(data_dir()).status()
                 {
                     self.note = format!("open failed: {e}");
                 }
@@ -2623,8 +2574,6 @@ impl Shared {
     }
 
     fn popover_rows(&mut self, ui: &mut egui::Ui, st: &Status, ctx: &egui::Context) {
-        let read_only =
-            "Read-only while attached to an existing camilladsp. Click Start to take control.";
         ui.horizontal_wrapped(|ui| {
             let (lamp, state) = match (st.connected, st.state.as_str()) {
                 (false, _) => (OFF, "Starting…"),
@@ -2688,13 +2637,6 @@ impl Shared {
                 }
             });
         }
-        if self.foreign_attached && !self.running {
-            ui.label(
-                RichText::new("Attached to a running camilladsp — read-only until Start.")
-                    .small()
-                    .color(WARN),
-            );
-        }
         if let Some(w) = self.io_warning() {
             ui.label(RichText::new(w).small().color(WARN));
         }
@@ -2712,16 +2654,15 @@ impl Shared {
                 .clicked();
             let m = mute_button(self.s.mute, size);
             mute = c[1]
-                .vertical_centered_justified(|ui| ui.add_enabled(!self.foreign_attached, m))
+                .vertical_centered_justified(|ui| ui.add(m))
                 .inner
                 .on_hover_text(MUTE_TIP)
-                .on_disabled_hover_text(read_only)
                 .clicked();
         });
         if bypass {
             self.toggle_bypass();
         }
-        if mute && !self.foreign_attached {
+        if mute {
             self.toggle_mute();
         }
 
@@ -2787,7 +2728,7 @@ impl Shared {
             &self.hold[1],
             self.readout[1].0,
         );
-        self.clip_counter(ui, st, read_only);
+        self.clip_counter(ui, st);
 
         let tip = format!("{USAGE_TIP}\n{}", self.usage.app_line());
         ui.columns(3, |c| {
@@ -2815,31 +2756,26 @@ impl Shared {
             }
         });
 
-        // a foreign engine keeps its own output, so the pick would do nothing until Start
-        let picker = ui.add_enabled_ui(!self.foreign_attached, |ui| {
-            ui.horizontal(|ui| {
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                ui.label("Output");
-                let outs: Vec<String> = st
-                    .playback_devices
-                    .iter()
-                    .filter(|d| !is_virtual(d))
-                    .cloned()
-                    .collect();
-                let w = ui.available_width();
-                device_combo(
-                    ui,
-                    "pop_pb",
-                    &mut self.s.playback,
-                    &outs,
-                    w,
-                    "Real output that plays the EQ'd audio (speakers, headphones or DAC)",
-                )
-            })
-            .inner
+        let picked = ui.horizontal(|ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            ui.label("Output");
+            let outs: Vec<String> = st
+                .playback_devices
+                .iter()
+                .filter(|d| !is_virtual(d))
+                .cloned()
+                .collect();
+            let w = ui.available_width();
+            device_combo(
+                ui,
+                "pop_pb",
+                &mut self.s.playback,
+                &outs,
+                w,
+                "Real output that plays the EQ'd audio (speakers, headphones or DAC)",
+            )
         });
-        picker.response.on_disabled_hover_text(read_only);
-        if picker.inner {
+        if picked.inner {
             self.pick_output();
         }
     }
@@ -3066,7 +3002,36 @@ impl eframe::App for App {
     }
 }
 
+/// The lock that makes this the only running copy; without it, says why and exits.
+fn lock_or_exit() -> File {
+    let (title, text) = match engine::lock_instance(&data_dir()) {
+        Ok(lock) => return lock,
+        Err(TryLockError::WouldBlock) => (
+            "CamillaTap is already running",
+            "Quit it from the menu bar first, then open this one again.".to_string(),
+        ),
+        Err(TryLockError::Error(e)) => (
+            "CamillaTap can't start",
+            format!("Couldn't lock tap.lock in {}: {e}", data_dir().display()),
+        ),
+    };
+    eprintln!("{title}. {text}");
+    // passed as arguments, so quotes in an error can't break the script
+    let _ = Command::new("osascript")
+        .args(["-e", "on run argv"])
+        .args([
+            "-e",
+            "display alert (item 1 of argv) message (item 2 of argv)",
+        ])
+        .args(["-e", "end run", title, &text])
+        .stdout(Stdio::null())
+        .status();
+    std::process::exit(1);
+}
+
 fn main() -> eframe::Result {
+    // before anything reads settings.json or touches the engine and tap; held until the process ends
+    let _lock = lock_or_exit();
     let mut shared = Shared::new();
     let hidden = std::env::args().any(|a| a == "--background") || shared.s.start_hidden;
     shared.window_visible = !hidden;
@@ -3108,13 +3073,9 @@ fn main() -> eframe::Result {
                     // Close wasn't processed (e.g. no frame ran); everything is already saved and stopped
                     std::process::exit(0);
                 }
-                // adopt a foreign engine before any queued click can act on it
-                let (st, adopted) = sh.tick();
+                let st = sh.tick();
                 while let Ok(ev) = tray_icon::menu::MenuEvent::receiver().try_recv() {
-                    // clicks queued before the adoption were meant for our engine (a stale Stop would now Start)
-                    if !adopted || ev.id.as_ref() == tray::QUIT {
-                        sh.menu_event(ev.id.as_ref(), &ctx);
-                    }
+                    sh.menu_event(ev.id.as_ref(), &ctx);
                 }
                 if sh.allow_quit {
                     return;
@@ -3129,7 +3090,7 @@ fn main() -> eframe::Result {
                         &sh.s,
                         &sh.usage,
                         sh.running,
-                        sh.foreign_attached,
+                        false,
                         sh.tcc == tap::TccStatus::Granted,
                     );
                 }
