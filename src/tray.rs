@@ -39,7 +39,7 @@ pub fn icon_state(
 }
 
 pub fn status_line(st: &Status, running: bool) -> String {
-    if let Some(e) = engine_error(st) {
+    if let Some(e) = engine_error(st, running) {
         return format!("Error: {e}");
     }
     let mut line = engine_state(st, running).1.to_string();
@@ -743,8 +743,9 @@ mod tests {
         st.stop_reason = "CaptureError".into();
         st.state = "Inactive".into();
         assert_eq!(status_line(&st, true), "Error: stopped: CaptureError");
+        assert_eq!(status_line(&st, false), "Stopped");
         st.state = "Running".into();
-        assert_eq!(engine_error(&st), None);
+        assert_eq!(engine_error(&st, true), None);
         st.error = "camilladsp not found".into();
         assert_eq!(status_line(&st, true), "Error: camilladsp not found");
         assert_eq!(status_line(&Status::default(), false), "Starting…");

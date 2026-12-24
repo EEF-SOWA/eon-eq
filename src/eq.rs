@@ -548,6 +548,13 @@ fn apo_filter(t: &[&str], pos: usize) -> Option<Band> {
             .and_then(|v| v.parse::<f64>().ok())
             .filter(|v| v.is_finite())
     };
+    // a number we can't read, e.g. with a decimal comma, must not turn into a default
+    if ["Gain", "Q"]
+        .iter()
+        .any(|k| t.contains(k) && val(k).is_none())
+    {
+        return None;
+    }
     let mut freq = val("Fc")?;
     let gain = val("Gain").unwrap_or(0.0);
     let q = if matches!(kind, Kind::Lowshelf | Kind::Highshelf) {
@@ -624,6 +631,7 @@ pub fn apo_warning(text: &str) -> Option<String> {
             }
         } else if let Some((command, args)) = line.split_once(':') {
             match command.trim().to_ascii_lowercase().as_str() {
+                "preamp" if parse_apo(line).1.is_none() => skipped += 1,
                 "graphiceq" | "convolution" | "delay" | "copy" | "include"
                 | "loudnesscorrection" | "vstplugin" => skipped += 1,
                 "channel" => {
@@ -979,6 +987,9 @@ mod tests {
         for line in [
             "Filter 1: ON NO Fc 50 Hz",
             "Filter 1: ON PK Fc x Hz Gain 1 dB Q 1",
+            "Filter 1: ON PK Fc 100 Hz Gain -3,5 dB Q 1",
+            "Filter 1: ON PK Fc 100 Hz Gain -3 dB Q 1,41",
+            "Preamp: -6,5 dB",
             "Filter 1: ON LS 6dB Fc 1e308 Hz Gain 12 dB",
             "GraphicEQ: 25 0; 40 -1.5",
             "  Include:other.txt",

@@ -1280,7 +1280,7 @@ impl Shared {
                 }
             });
         });
-        if let Some(e) = engine_error(st) {
+        if let Some(e) = engine_error(st, self.running) {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(ERR, e);
                 self.help_button(ui);
@@ -2313,11 +2313,11 @@ fn engine_state(st: &Status, running: bool) -> (Color32, &str) {
     }
 }
 
-/// The engine's error, else the error it stopped with.
-fn engine_error(st: &Status) -> Option<String> {
+/// The engine's error, else the error it stopped with; camilladsp keeps that one after Stop.
+fn engine_error(st: &Status, running: bool) -> Option<String> {
     if !st.error.is_empty() {
         Some(st.error.clone())
-    } else if engine::is_error_stop(&st.stop_reason) && st.state != "Running" {
+    } else if running && engine::is_error_stop(&st.stop_reason) && st.state != "Running" {
         Some(format!("stopped: {}", st.stop_reason))
     } else {
         None
@@ -2651,7 +2651,7 @@ impl Shared {
         if let Some(hint) = self.virtual_output_hint() {
             ui.label(RichText::new(hint).small().color(WARN));
         }
-        if let Some(e) = engine_error(st) {
+        if let Some(e) = engine_error(st, self.running) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(e).small().color(ERR));
                 if ui

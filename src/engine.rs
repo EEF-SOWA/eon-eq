@@ -410,11 +410,11 @@ enum PollAction {
     Nothing,
 }
 
-/// What a full poll does about a stopped engine.
-fn poll_action(state: &str, stop_reason: &str) -> PollAction {
+/// What a full poll does about a stopped engine; `failed` is whether the last apply did.
+fn poll_action(state: &str, stop_reason: &str, failed: bool) -> PollAction {
     if state == "Inactive" && is_format_change(stop_reason) {
         PollAction::FormatChange
-    } else if should_auto_restart(state, stop_reason) {
+    } else if should_auto_restart(state, stop_reason) || (failed && state == "Inactive") {
         PollAction::Retry
     } else {
         PollAction::Nothing
@@ -604,6 +604,8 @@ fn load_config(
 struct Applier {
     /// What a reconnect or auto-restart replays.
     last_config: Option<SavedConfig>,
+    /// The last apply failed, so a stopped engine may have no stop reason to retry on.
+    failed: bool,
     mute: bool,
     exclude_call_apps: bool,
     /// Our camilladsp's process object once it's out of the tap; None until then and after it dies.
@@ -619,6 +621,7 @@ impl Applier {
     fn apply(&mut self, w: &mut Ws, config: Config) -> Result<Value, String> {
         let r = self.apply_tapped(w, &config);
         record_apply(&mut self.last_config, config, &r);
+        self.failed = r.is_err();
         if r.is_ok() {
             // the engine never resets it on its own; the clip warning should describe these settings
             let _ = call(w, json!({"command": "ResetClippedSamples"}));
@@ -767,6 +770,7 @@ impl Engine {
         let analyze = Arc::new(AtomicBool::new(false));
         let applier = Applier {
             last_config: None,
+            failed: false,
             mute,
             exclude_call_apps,
             excluded_cdsp: None,
@@ -1064,7 +1068,7 @@ fn run(
             && let Some(SavedConfig { config: c, .. }) = a.last_config.clone()
             && last_restart.elapsed() >= Duration::from_secs(2)
         {
-            match poll_action(state, reason) {
+            match poll_action(state, reason, a.failed) {
                 PollAction::FormatChange => {
                     // stop replaying the stale config and tell the user what to fix
                     a.last_config = None;
@@ -1544,12 +1548,18 @@ mod tests {
     fn a_stopped_engine_is_retried_unless_the_format_changed() {
         for reason in ["CaptureFormatChange", "PlaybackFormatChange"] {
             let reason = format!("{{\"{reason}\":44100}}");
-            assert_eq!(poll_action("Inactive", &reason), PollAction::FormatChange);
+            assert_eq!(
+                poll_action("Inactive", &reason, false),
+                PollAction::FormatChange
+            );
         }
-        assert_eq!(poll_action("Inactive", "None"), PollAction::Nothing);
+        assert_eq!(poll_action("Inactive", "None", false), PollAction::Nothing);
         let error = r#"{"PlaybackError":"gone"}"#;
-        assert_eq!(poll_action("Inactive", error), PollAction::Retry);
-        assert_eq!(poll_action("Running", "None"), PollAction::Nothing);
+        assert_eq!(poll_action("Inactive", error, false), PollAction::Retry);
+        assert_eq!(poll_action("Running", "None", false), PollAction::Nothing);
+        // e.g. a respawned engine that never got its config because the tap couldn't be made yet
+        assert_eq!(poll_action("Inactive", "None", true), PollAction::Retry);
+        assert_eq!(poll_action("Running", "None", true), PollAction::Nothing);
     }
 
     #[test]
@@ -1676,6 +1686,49 @@ mod tests {
         assert_eq!((last, apply), (old(), Some(config("new", -6.0))));
     }
 
+    /// The port our camilladsp was started with.
+    fn child_port(e: &Engine) -> Option<u16> {
+        let ps = Command::new("ps")
+            .args(["-p", &e.child_pid()?.to_string(), "-o", "command="])
+            .output()
+            .ok()?;
+        let cmd = String::from_utf8_lossy(&ps.stdout).into_owned();
+        cmd.split_once(" -p ")?.1.split(' ').next()?.parse().ok()
+    }
+
+    /// Kills, then freezes a real but idle camilladsp: both times a new one must answer on a new port.
+    /// No tap and no audio, but it needs the camilladsp binary.
+    #[test]
+    #[ignore]
+    fn engine_comes_back_on_a_new_port() {
+        let dir = std::env::temp_dir().join(format!("camillatap-respawn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let e = Engine::start(dir.join("camilladsp.log"), false, false);
+        let answers_after = |old: Option<(i32, u16)>| {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(20) {
+                thread::sleep(Duration::from_millis(100));
+                let now = e.child_pid().zip(child_port(&e));
+                if now.is_some() && now != old && e.status.lock().unwrap().connected {
+                    return now;
+                }
+            }
+            panic!("no engine: {}", e.status.lock().unwrap().error);
+        };
+        let mut engine = answers_after(None);
+        for signal in ["-KILL", "-STOP"] {
+            let (pid, port) = engine.unwrap();
+            Command::new("kill")
+                .args([signal, &pid.to_string()])
+                .status()
+                .unwrap();
+            engine = answers_after(engine);
+            assert_ne!(engine.unwrap().1, port, "{signal}");
+        }
+        drop(e);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Spawns a real camilladsp with a silent config. Every Apply goes through the process tap,
     /// so it needs Audio Capture permission for the test binary and creates a live tap; run it only by hand.
     #[test]
@@ -1693,15 +1746,7 @@ mod tests {
         e.tx.send(Cmd::Apply(config(&silent.to_string(), 0.0)))
             .unwrap();
         // File playback stays in "Starting", where Status hides levels, so ask the engine itself
-        let port = || {
-            let ps = Command::new("ps")
-                .args(["-p", &e.child_pid()?.to_string(), "-o", "command="])
-                .output()
-                .ok()?;
-            let cmd = String::from_utf8_lossy(&ps.stdout).into_owned();
-            cmd.split_once(" -p ")?.1.split(' ').next()?.parse().ok()
-        };
-        let levels = || connect(port()?).and_then(|mut ws| signal_levels(&mut ws).ok());
+        let levels = || connect(child_port(&e)?).and_then(|mut ws| signal_levels(&mut ws).ok());
         let t = Instant::now();
         while levels().is_none_or(|l| l.playback_peak.is_empty())
             && t.elapsed() < Duration::from_secs(8)
@@ -1718,7 +1763,7 @@ mod tests {
             peak.first().is_some_and(|p| (p + 23.0).abs() < 0.5),
             "{peak:?}"
         );
-        let port = port().unwrap();
+        let port = child_port(&e).unwrap();
         drop(e);
         thread::sleep(Duration::from_millis(300));
         assert!(
