@@ -604,7 +604,7 @@ struct CurveCache {
     mini: Vec<[f64; 2]>,
     pre: f64,
     /// The preamp doesn't cover the largest boost.
-    can_clip: bool,
+    limiting: bool,
     /// (version, band) that `band_db` was computed for.
     band_key: Option<(u64, usize)>,
     /// One band's own response at the `full` frequencies.
@@ -622,7 +622,7 @@ impl CurveCache {
             self.full_x = self.full.iter().map(|p| norm_x(p[0])).collect();
             self.mini = eq::response(&s.bands, fs, 96);
             self.pre = eq::effective_preamp(s);
-            self.can_clip = eq::boost_exceeds_preamp(s);
+            self.limiting = eq::boost_exceeds_preamp(s);
             self.key = Some((s.bands.clone(), s.samplerate, s.auto_preamp, s.preamp));
             self.version += 1;
         }
@@ -1404,17 +1404,17 @@ impl Shared {
         changed
     }
 
-    /// Preamp value, its auto switch and whether the peak limiter guards the output.
+    /// Preamp value, its auto switch and whether the peak limiter has to hold the EQ's boost back.
     fn preamp(&mut self, ui: &mut egui::Ui) -> bool {
         let mut changed = false;
         let curves = self.curves.get(&self.s);
-        let (pre, limiter) = (curves.pre, curves.can_clip && !self.s.bypass);
+        let (pre, limiter) = (curves.pre, curves.limiting && !self.s.bypass);
         let name = ui.label(cap("Preamp")).id;
         ui.horizontal(|ui| {
             changed |= ui
                 .checkbox(&mut self.s.auto_preamp, "Auto")
                 .on_hover_text(
-                    "Turn everything down by the largest EQ boost, so the EQ adds no clipping",
+                    "Turn everything down by the largest EQ boost, so the limiter has little to do",
                 )
                 .changed();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1436,16 +1436,16 @@ impl Shared {
         });
         let (text, color, tip) = if limiter {
             (
-                "Limiter on",
+                "Limiter active",
                 ACCENT,
                 "The EQ boosts more than the preamp takes away, so loud peaks are turned down instead of clipping. \
                  Lower the preamp or use Auto to keep the full dynamics.",
             )
         } else {
             (
-                "Limiter off",
+                "Limiter ready",
                 INK_DIM,
-                "The preamp covers the EQ's boost, so the signal passes untouched.",
+                "The preamp covers the EQ's boost, so only a rare peak of a loud song is turned down.",
             )
         };
         ui.label(RichText::new(text).small().color(color))

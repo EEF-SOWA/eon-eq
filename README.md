@@ -2,7 +2,7 @@
 
 Menu bar app for [CamillaDSP](https://github.com/HEnquist/camilladsp) v5: system-wide parametric EQ on macOS 14.2+ through a Core Audio Process Tap. No BlackHole or other loopback driver.
 
-System audio → process tap (`CamillaTap Input`) → camilladsp (AsyncSinc resampler, preamp + 8-band PEQ, peak limiter when the EQ boosts more than the preamp allows) → your DAC/speakers.
+System audio → process tap (`CamillaTap Input`) → camilladsp (AsyncSinc resampler, preamp + 8-band PEQ, peak limiter) → your DAC/speakers.
 
 ## Setup
 1. Install `camilladsp` v5.0.0-beta.3 into the app's data folder (Apple silicon; on Intel use `camilladsp-macos-amd64.tar.gz`). A `camilladsp` elsewhere in PATH isn't used.

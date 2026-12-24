@@ -369,7 +369,7 @@ pub fn effective_preamp(s: &Settings) -> f64 {
     }
 }
 
-/// The bands boost more than the preamp takes away, so loud passages would clip without the peak limiter.
+/// The bands boost more than the preamp takes away, so the peak limiter turns loud passages down.
 pub fn boost_exceeds_preamp(s: &Settings) -> bool {
     effective_preamp(s) > auto_preamp(&s.bands, s.samplerate as f64)
 }
@@ -402,13 +402,12 @@ pub fn build_config_with_io(s: &Settings, io_frames: u32) -> Value {
         "preamp".into(),
         json!({"type": "Gain", "parameters": {"gain": effective_preamp(s)}}),
     );
-    for (i, b) in s
-        .bands
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| b.on && !s.bypass)
-        .map(|(i, b)| (i, b.sane(s.samplerate as f64)))
-    {
+    for (i, b) in s.bands.iter().enumerate() {
+        let mut b = b.sane(s.samplerate as f64);
+        // off is a 0 dB bell, which changes nothing: camilladsp clicks when a filter or step comes or goes
+        if !b.on || s.bypass {
+            (b.kind, b.gain) = (Kind::Peaking, 0.0);
+        }
         let name = format!("band{}", i + 1);
         let mut p = json!({"type": format!("{:?}", b.kind), "freq": b.freq, "q": b.q});
         if b.kind.has_gain() {
@@ -431,18 +430,17 @@ pub fn build_config_with_io(s: &Settings, io_frames: u32) -> Value {
             "playback": {"type": "CoreAudio", "channels": 2, "device": s.playback},
         },
         "filters": filters,
-        "pipeline": [{"type": "Filter", "channels": [0, 1], "names": names}],
-    });
-    if !s.bypass && boost_exceeds_preamp(s) {
         // delays the sound by the attack time, so it's already turned down when a peak arrives;
+        // always in, since cuts alone can raise the peaks of a loud master by several dB;
         // a peak at exactly 0 dB counts as clipped on integer DAC formats
-        config["processors"]["limiter"] = json!({"type": "LookaheadLimiter", "parameters": {
+        "processors": {"limiter": {"type": "LookaheadLimiter", "parameters": {
             "channels": 2, "limit": -0.1, "attack": 1.0, "attack_unit": "ms", "release": 150.0, "release_unit": "ms",
-        }});
-        if let Some(steps) = config["pipeline"].as_array_mut() {
-            steps.push(json!({"type": "Processor", "name": "limiter"}));
-        }
-    }
+        }}},
+        "pipeline": [
+            {"type": "Filter", "channels": [0, 1], "names": names},
+            {"type": "Processor", "name": "limiter"},
+        ],
+    });
     // the default target is one chunk, which underran 16-18/min on sustained CoreAudio at chunksize 64
     if s.chunksize > 0 {
         config["devices"]["target_level"] =
@@ -500,7 +498,7 @@ pub fn parse_apo(text: &str) -> (Vec<Band>, Option<f64>) {
         // shortcut: shelves without a Q import as Q 0.707 (LS/HS are fixed-slope, LSC/HSC conventions differ);
         // approximate, map slope/corner exactly if shelf imports sound off.
         let kind = match t.get(pos + 1).copied().unwrap_or("") {
-            "PK" | "PEQ" => Kind::Peaking,
+            "PK" | "PEQ" | "Modal" => Kind::Peaking,
             "LS" | "LSC" | "LSQ" => Kind::Lowshelf,
             "HS" | "HSC" | "HSQ" => Kind::Highshelf,
             "LP" | "LPQ" => Kind::Lowpass,
@@ -584,10 +582,12 @@ mod tests {
     fn parses_apo_lines() {
         let txt = "# comment\n\nDevice: all\nFilter  1: ON  PK       Fc   63.0 Hz  Gain  -3.50 dB  Q  4.000\n\
                    Filter  2: OFF LS       Fc   105 Hz  Gain   2.0 dB\nFilter  3: ON  None\n\
-                   Preamp: -6.2 dB\nFilter 4: ON HPQ Fc 25 Hz Q 0.5\nFilter 6: ON PEQ Fc 100 Hz Gain 1.0 dB BW Oct 1.0\nFilter 5: ON PK Fc x Hz Gain 1 dB Q 1";
+                   Preamp: -6.2 dB\nFilter 4: ON HPQ Fc 25 Hz Q 0.5\nFilter 6: ON PEQ Fc 100 Hz Gain 1.0 dB BW Oct 1.0\nFilter 5: ON PK Fc x Hz Gain 1 dB Q 1\n\
+                   Filter 7: ON  Modal    Fc     100 Hz  Gain   3.0 dB  Q  5.41  T60 target   100 ms";
         let (b, pre) = parse_apo(txt);
         assert_eq!(pre, Some(-6.2));
-        assert_eq!(b.len(), 4);
+        assert_eq!(b.len(), 5);
+        assert_eq!((b[4].kind, b[4].q), (Kind::Peaking, 5.41));
         assert!((b[3].q - std::f64::consts::SQRT_2).abs() < 1e-3);
         assert_eq!(
             b[0],
@@ -722,7 +722,7 @@ mod tests {
     }
 
     #[test]
-    fn config_skips_disabled_bands_and_gain_on_filters() {
+    fn config_flattens_disabled_bands_and_skips_gain_on_filters() {
         let s = Settings {
             bands: vec![
                 Band {
@@ -733,20 +733,24 @@ mod tests {
                 },
                 Band {
                     on: false,
+                    kind: Kind::Lowshelf,
+                    gain: 3.0,
                     ..Band::default()
                 },
             ],
             ..Settings::default()
         };
         let c = build_config(&s);
-        assert_eq!(c["pipeline"][0]["names"], json!(["preamp", "band1"]));
         assert!(c["filters"]["band1"]["parameters"].get("gain").is_none());
-        assert!(c["filters"].get("band2").is_none());
+        assert_eq!(
+            c["filters"]["band2"]["parameters"],
+            json!({"type": "Peaking", "freq": 1000.0, "q": 1.0, "gain": 0.0})
+        );
     }
 
     #[test]
-    fn bypass_keeps_preamp_drops_bands() {
-        let mut s = Settings {
+    fn bypass_keeps_preamp_flattens_bands() {
+        let s = Settings {
             bands: vec![Band {
                 gain: 3.0,
                 ..Band::default()
@@ -755,13 +759,31 @@ mod tests {
             ..Settings::default()
         };
         let c = build_config(&s);
-        assert_eq!(c["pipeline"][0]["names"], json!(["preamp"]));
         assert_eq!(c["filters"]["preamp"]["parameters"]["gain"], json!(-3.0));
-        s.bypass = false;
+        assert_eq!(c["filters"]["band1"]["parameters"]["gain"], json!(0.0));
+    }
+
+    /// camilladsp rebuilds its pipeline when a filter or step comes or goes, which clicks.
+    #[test]
+    fn edits_never_change_the_pipeline() {
+        let mut s = Settings::default();
+        let steps = |s: &Settings| {
+            let c = build_config(s);
+            (c["pipeline"].clone(), c["processors"].clone())
+        };
+        let all_off = steps(&s);
+        assert_eq!(all_off.0[0]["names"].as_array().unwrap().len(), 1 + N_BANDS);
         assert_eq!(
-            build_config(&s)["pipeline"][0]["names"],
-            json!(["preamp", "band1"])
+            all_off.0[1],
+            json!({"type": "Processor", "name": "limiter"})
         );
+        s.bands[7].on = true;
+        s.bands[7].gain = 8.0;
+        assert_eq!(steps(&s), all_off);
+        s.auto_preamp = false;
+        assert_eq!(steps(&s), all_off);
+        s.bypass = true;
+        assert_eq!(steps(&s), all_off);
     }
 
     /// JSON has no infinity: it saves as null, and settings.json with a null number doesn't load again.
@@ -772,7 +794,7 @@ mod tests {
     }
 
     #[test]
-    fn peak_limiter_runs_only_when_the_bands_outgrow_the_preamp() {
+    fn boost_exceeds_only_a_small_manual_preamp() {
         let mut s = Settings {
             auto_preamp: false,
             ..Settings::default()
@@ -784,24 +806,14 @@ mod tests {
             q: 0.7,
             on: true,
         };
-        let c = build_config(&s);
-        assert_eq!(
-            c["pipeline"].as_array().unwrap()[1..],
-            [json!({"type": "Processor", "name": "limiter"})]
-        );
-        assert_eq!(c["processors"]["limiter"]["type"], "LookaheadLimiter");
-        let limited = |s: &Settings| build_config(s).get("processors").is_some();
-        // bypass, enough manual preamp, auto preamp and a cut-only EQ all stay untouched
-        s.bypass = true;
-        assert!(!limited(&s));
-        s.bypass = false;
+        assert!(boost_exceeds_preamp(&s));
         s.preamp = -9.0;
-        assert!(!limited(&s));
+        assert!(!boost_exceeds_preamp(&s));
         (s.preamp, s.auto_preamp) = (0.0, true);
-        assert!(!limited(&s));
+        assert!(!boost_exceeds_preamp(&s));
         s.auto_preamp = false;
         s.bands[7].gain = -8.0;
-        assert!(!limited(&s));
+        assert!(!boost_exceeds_preamp(&s));
     }
 
     #[test]
@@ -1014,9 +1026,6 @@ mod engine_check {
                 ..Band::default()
             })
             .collect();
-        // the +2 dB bands with no preamp also put the peak limiter in the config
-        s.auto_preamp = false;
-        assert!(boost_exceeds_preamp(&s));
         let p = std::env::temp_dir().join("camillatap-check.yml");
         for chunksize in [1024, 256, 128, 64] {
             s.chunksize = chunksize;
