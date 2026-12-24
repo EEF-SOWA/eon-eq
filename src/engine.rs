@@ -56,6 +56,14 @@ pub struct Config {
     pub ramp_ms: u64,
 }
 
+/// The config a reconnect or auto-restart replays.
+#[derive(Debug, Clone, PartialEq)]
+struct SavedConfig {
+    config: Config,
+    /// The engine accepted it; false while it only waited for the tap or a dead websocket.
+    proven: bool,
+}
+
 /// Our live tap and the lock that keeps other CamillaTaps off it. Fields drop in order: the tap goes before the lock.
 struct OwnedTap {
     dev: TapDevice,
@@ -243,7 +251,7 @@ fn drop_stale_applies(cmds: &mut Vec<Cmd>) {
 /// newest Apply, which only becomes `config` once the engine accepts it.
 fn fold_queued(
     cmds: Vec<Cmd>,
-    config: &mut Option<Config>,
+    config: &mut Option<SavedConfig>,
     mute: &mut bool,
 ) -> (Vec<Cmd>, Option<Config>) {
     let mut rest = Vec::new();
@@ -582,7 +590,7 @@ fn load_config(
 fn apply_tapped(
     w: &mut Ws,
     config: &Config,
-    last_config: &mut Option<Config>,
+    last_config: &mut Option<SavedConfig>,
     mute: bool,
     excluded_cdsp: &mut Option<ObjectId>,
     exclude_call_apps: bool,
@@ -663,7 +671,7 @@ fn apply_tapped(
         let _ = call(w, json!({"command": "SetMute", "value": true}));
     }
     // with a new tap, `last_config` may have only waited for it: the engine's fader isn't at its preamp
-    let prev = last_config.as_ref().filter(|_| !created);
+    let prev = last_config.as_ref().filter(|_| !created).map(|s| &s.config);
     let r = load_config(w, config, prev, stop);
     if r.is_err() {
         if created || last_config.is_none() {
@@ -702,6 +710,28 @@ fn is_tap_taken(r: &Result<Value, String>) -> bool {
 /// Whether to replay a config later: a rejected one never is, one that didn't reach the engine is.
 fn keeps_config(r: &Result<Value, String>) -> bool {
     is_tap_taken(r) || r.as_ref().map_or_else(|e| e.starts_with("ws "), |_| true)
+}
+
+/// Updates what a reconnect or auto-restart replays after `apply_tapped` answered `r` for `config`. A rejected one
+/// leaves the last config, unless the engine never accepted that either.
+fn record_apply(
+    last_config: &mut Option<SavedConfig>,
+    tap_taken: &mut bool,
+    config: Config,
+    r: &Result<Value, String>,
+) {
+    let keeps = keeps_config(r);
+    if keeps {
+        let proven = r.is_ok()
+            || last_config
+                .as_ref()
+                .is_some_and(|s| s.proven && s.config == config);
+        *last_config = Some(SavedConfig { config, proven });
+    } else {
+        last_config.take_if(|s| !s.proven);
+    }
+    // a websocket error says nothing about the tap, so keep waiting for it
+    *tap_taken = is_tap_taken(r) || (*tap_taken && keeps && r.is_err());
 }
 
 impl Engine {
@@ -766,8 +796,9 @@ fn run(
     let mut known_call_apps: Vec<ObjectId> = Vec::new();
     let mut last_call_scan = Instant::now();
     let mut ws: Option<Ws> = None;
-    let mut last_config: Option<Config> = None;
-    // the last apply found another CamillaTap's tap; the engine may be blank, with no stop reason to retry on
+    let mut last_config: Option<SavedConfig> = None;
+    // the last apply found another CamillaTap's tap, and the engine hasn't answered one since; it may be blank,
+    // with no stop reason to retry on
     let mut tap_taken = false;
     // commands left over after a reconnect folded the rest into its replay
     let mut pending: Vec<Cmd> = Vec::new();
@@ -837,7 +868,7 @@ fn run(
                         // our (re)spawned engine starts blank: push the UI's state; the DAC knob sets the volume
                         let _ = call(w, json!({"command": "SetVolume", "value": 0.0}));
                         let _ = call(w, json!({"command": "SetMute", "value": mute}));
-                        if let Some(c) = queued.clone().or_else(|| last_config.clone()) {
+                        if let Some(c) = queued.or_else(|| last_config.clone().map(|s| s.config)) {
                             let r = apply_tapped(
                                 w,
                                 &c,
@@ -851,16 +882,12 @@ fn run(
                                 &stop,
                                 &log,
                             );
-                            tap_taken = is_tap_taken(&r);
-                            match &r {
+                            record_apply(&mut last_config, &mut tap_taken, c, &r);
+                            match r {
                                 Ok(_) => {
                                     let _ = call(w, json!({"command": "ResetClippedSamples"}));
                                 }
-                                Err(e) => set_err(e.clone()),
-                            }
-                            // same rule as Cmd::Apply: a rejected config is never replayed
-                            if queued.is_some() && keeps_config(&r) {
-                                last_config = queued;
+                                Err(e) => set_err(e),
                             }
                         }
                         // the poll below must not resend it right away
@@ -998,11 +1025,7 @@ fn run(
                         &stop,
                         &log,
                     );
-                    tap_taken = is_tap_taken(&r);
-                    // a config the engine rejected must not be replayed by auto-restart
-                    if keeps_config(&r) {
-                        last_config = Some(c);
-                    }
+                    record_apply(&mut last_config, &mut tap_taken, c, &r);
                     if r.is_ok() {
                         // the engine never resets it on its own; the clip warning should describe these settings
                         let _ = call(w, json!({"command": "ResetClippedSamples"}));
@@ -1132,12 +1155,11 @@ fn run(
             ));
         } else if !failed
             && let Ok(Some((state, reason))) = &polled
-            && let Some(c) = last_config.clone()
+            && let Some(SavedConfig { config: c, .. }) = last_config.clone()
             && poll_action(state, reason, tap_taken) == PollAction::Retry
             && last_restart.elapsed() >= Duration::from_secs(2)
         {
             last_restart = Instant::now();
-            let was_tap_taken = tap_taken;
             let r = apply_tapped(
                 w,
                 &c,
@@ -1151,11 +1173,7 @@ fn run(
                 &stop,
                 &log,
             );
-            tap_taken = is_tap_taken(&r);
-            // the engine hadn't seen this config while we waited: same rule as Cmd::Apply
-            if was_tap_taken && !keeps_config(&r) {
-                last_config = None;
-            }
+            record_apply(&mut last_config, &mut tap_taken, c, &r);
             match r {
                 Ok(_) => {
                     let _ = call(w, json!({"command": "ResetClippedSamples"}));
@@ -1692,6 +1710,86 @@ mod tests {
         assert!(!keeps_config(&Err("ConfigValidationError".into())));
     }
 
+    const REJECTED: Option<&str> = Some("ConfigValidationError: bad");
+    const WS_CLOSED: Option<&str> = Some("ws closed");
+
+    fn saved(json: &str, proven: bool) -> Option<SavedConfig> {
+        let config = config(json, 0.0);
+        Some(SavedConfig { config, proven })
+    }
+
+    /// `record_apply` on (last config, tap_taken) for `applied`, answered with `error` or Ok.
+    fn recorded(
+        (mut last, mut tap_taken): (Option<SavedConfig>, bool),
+        applied: &str,
+        error: Option<&str>,
+    ) -> (Option<SavedConfig>, bool) {
+        let r = error.map_or(Ok(Value::Null), |e| Err(e.into()));
+        record_apply(&mut last, &mut tap_taken, config(applied, 0.0), &r);
+        (last, tap_taken)
+    }
+
+    #[test]
+    fn a_rejection_forgets_a_config_that_only_waited_for_the_tap() {
+        let waiting = recorded((None, false), "c1", Some(TAP_TAKEN));
+        assert_eq!(waiting, (saved("c1", false), true));
+        // reconnect replay and poll retry send the waiting config itself, Cmd::Apply a newer one
+        for applied in ["c1", "c2"] {
+            let got = recorded(waiting.clone(), applied, REJECTED);
+            assert_eq!(got, (None, false));
+        }
+        // the connection drops in between
+        let undelivered = recorded(waiting, "c1", WS_CLOSED);
+        assert_eq!(undelivered, (saved("c1", false), true));
+        assert_eq!(recorded(undelivered, "c1", REJECTED), (None, false));
+    }
+
+    #[test]
+    fn a_rejection_forgets_a_config_that_never_reached_the_engine() {
+        for last in [None, saved("old", true)] {
+            let undelivered = recorded((last, false), "bad", WS_CLOSED);
+            assert_eq!(undelivered, (saved("bad", false), false));
+            assert_eq!(recorded(undelivered, "bad", REJECTED), (None, false));
+        }
+    }
+
+    #[test]
+    fn a_rejection_keeps_a_config_the_engine_accepted() {
+        let running = recorded((None, false), "old", None);
+        assert_eq!(running, (saved("old", true), false));
+        // a bad Cmd::Apply, then a retry while the USB DAC is unplugged
+        assert_eq!(recorded(running.clone(), "bad", REJECTED), running);
+        let unplugged = Some("DeviceError");
+        assert_eq!(recorded(running.clone(), "old", unplugged), running);
+        // another CamillaTap had the tap, or the connection dropped, before that retry
+        for (e, tap_taken) in [(Some(TAP_TAKEN), true), (WS_CLOSED, false)] {
+            let waiting = recorded(running.clone(), "old", e);
+            assert_eq!(waiting, (saved("old", true), tap_taken));
+            assert_eq!(recorded(waiting, "old", unplugged), running);
+        }
+    }
+
+    #[test]
+    fn a_failed_exclusion_leaves_no_config() {
+        // apply_tapped has already cleared the last config
+        for tap_taken in [false, true] {
+            let got = recorded((None, tap_taken), "c", Some(EXCLUDE_FAILED));
+            assert_eq!(got, (None, false));
+        }
+    }
+
+    #[test]
+    fn a_new_config_is_proven_only_once_the_engine_accepts_it() {
+        for last in [None, saved("old", false), saved("old", true)] {
+            for was in [false, true] {
+                let after = |e| recorded((last.clone(), was), "new", e);
+                assert_eq!(after(None), (saved("new", true), false));
+                assert_eq!(after(Some(TAP_TAKEN)), (saved("new", false), true));
+                assert_eq!(after(WS_CLOSED), (saved("new", false), was));
+            }
+        }
+    }
+
     #[test]
     fn playback_list_hides_our_tap() {
         let names = vec![
@@ -1714,7 +1812,7 @@ mod tests {
 
     #[test]
     fn queued_commands_win_over_the_replayed_config() {
-        let old = || Some(config("old", -1.0));
+        let old = || saved("old", true);
         let (mut last, mut mute) = (old(), false);
         let (rest, apply) = fold_queued(
             vec![
