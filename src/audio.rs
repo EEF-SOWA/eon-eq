@@ -16,8 +16,8 @@ pub(crate) struct AudioBuffer {
 
 const DEVICES: u32 = fourcc(b"dev#");
 const STREAM_CONFIGURATION: u32 = fourcc(b"slay");
-const BUFFER_FRAME_SIZE_RANGE: u32 = fourcc(b"fsz#");
-const SCOPE_OUTPUT: u32 = fourcc(b"outp");
+pub(crate) const BUFFER_FRAME_SIZE_RANGE: u32 = fourcc(b"fsz#");
+pub(crate) const SCOPE_OUTPUT: u32 = fourcc(b"outp");
 
 fn output_channels(id: ObjectId) -> u32 {
     let Some((buf, size)) = get_bytes(id, STREAM_CONFIGURATION, SCOPE_OUTPUT) else {
@@ -34,7 +34,7 @@ fn output_channels(id: ObjectId) -> u32 {
 }
 
 /// The output device named exactly `name`; Err when the device list can't be read.
-fn find_output(name: &str) -> Result<Option<ObjectId>, String> {
+pub(crate) fn find_output(name: &str) -> Result<Option<ObjectId>, String> {
     let ids = get_ids(SYSTEM_OBJECT, DEVICES, SCOPE_GLOBAL);
     if ids.is_empty() {
         return Err("Couldn't list the macOS audio devices".into());

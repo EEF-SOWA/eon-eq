@@ -6,7 +6,7 @@ use crate::spectrum::Ring;
 use std::ffi::{CStr, c_char, c_void};
 use std::mem::{MaybeUninit, size_of};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -60,10 +60,13 @@ const PROCESS_RUNNING_OUTPUT: u32 = fourcc(b"piro");
 const NOMINAL_RATE: u32 = fourcc(b"nsrt");
 const TAP_LIST: u32 = fourcc(b"tps#");
 const SERVICE_RESTARTED: u32 = fourcc(b"srst");
+const PROCESSOR_OVERLOAD: u32 = fourcc(b"over");
+const IO_PROC_STREAM_USAGE: u32 = fourcc(b"suse");
 pub const OBJECT_NAME: u32 = fourcc(b"lnam");
 const TAP_UID: u32 = fourcc(b"tuid");
 const TAP_DESCRIPTION: u32 = fourcc(b"tdsc");
 pub const SCOPE_GLOBAL: u32 = fourcc(b"glob");
+pub const SCOPE_INPUT: u32 = fourcc(b"inpt");
 const ELEMENT_MAIN: u32 = 0;
 /// kAudioHardwareBadPropertySizeError, used when CoreAudio returns fewer bytes than the type needs.
 const BAD_SIZE: i32 = fourcc(b"!siz") as i32;
@@ -113,6 +116,12 @@ unsafe extern "C" {
         data: *const c_void,
     ) -> i32;
     fn AudioObjectAddPropertyListener(
+        id: ObjectId,
+        address: *const PropertyAddress,
+        listener: PropertyListener,
+        client_data: *mut c_void,
+    ) -> i32;
+    fn AudioObjectRemovePropertyListener(
         id: ObjectId,
         address: *const PropertyAddress,
         listener: PropertyListener,
@@ -492,6 +501,11 @@ pub fn nominal_rate(id: ObjectId) -> Option<f64> {
     get(id, NOMINAL_RATE, SCOPE_GLOBAL).ok()
 }
 
+/// Returns before the device has switched.
+pub fn set_nominal_rate(id: ObjectId, rate: f64) -> Result<(), String> {
+    set(id, NOMINAL_RATE, &rate, "set the nominal sample rate")
+}
+
 /// 'uidd': the qualifier is the address of the CFStringRef, sized as a pointer.
 pub fn device_by_uid(uid: &str) -> Option<ObjectId> {
     let cf = Cf::string(uid);
@@ -632,6 +646,45 @@ pub fn watch_default_output() -> Result<(), String> {
         },
         "AudioObjectAddPropertyListener(dOut)",
     )
+}
+
+/// IO cycles missed on any device an `OverloadWatch` is on.
+// static, so a notification still in flight while its watch is removed can't touch freed memory
+pub static OVERLOADS: AtomicU64 = AtomicU64::new(0);
+
+unsafe extern "C" fn on_overload(
+    _id: ObjectId,
+    _count: u32,
+    _addresses: *const PropertyAddress,
+    _client: *mut c_void,
+) -> i32 {
+    OVERLOADS.fetch_add(1, Ordering::Relaxed);
+    0
+}
+
+/// Counts a device's missed IO cycles ('over') in `OVERLOADS` until dropped.
+pub struct OverloadWatch {
+    device: ObjectId,
+}
+
+impl OverloadWatch {
+    pub fn new(device: ObjectId) -> Result<Self, String> {
+        let addr = address(PROCESSOR_OVERLOAD, SCOPE_GLOBAL);
+        // SAFETY: the listener is a static function that ignores its client data
+        check(
+            unsafe { AudioObjectAddPropertyListener(device, &addr, on_overload, null_mut()) },
+            "AudioObjectAddPropertyListener(over)",
+        )?;
+        Ok(Self { device })
+    }
+}
+
+impl Drop for OverloadWatch {
+    fn drop(&mut self) {
+        let addr = address(PROCESSOR_OVERLOAD, SCOPE_GLOBAL);
+        // SAFETY: the same listener and client data `new` added
+        unsafe { AudioObjectRemovePropertyListener(self.device, &addr, on_overload, null_mut()) };
+    }
 }
 
 /// Destroys a leftover aggregate (`uid`) and any leftover taps named `tap_name` from a crashed run.
@@ -966,6 +1019,34 @@ impl IoProcGuard {
             id,
             started: false,
         })
+    }
+
+    /// Which of the device's input streams, all of them listed, this IOProc reads. An unread one isn't opened and
+    /// its buffer has null data.
+    pub fn set_input_usage(&self, on: &[bool]) -> Result<(), String> {
+        // AudioHardwareIOProcStreamUsage: the IOProc id, a u32 count and a u32 per stream
+        let mut buf = vec![0u64; 1 + (1 + on.len()).div_ceil(2)];
+        buf[0] = self.id as u64;
+        // SAFETY: the words after the first hold at least 1 + on.len() u32s
+        let words = unsafe {
+            std::slice::from_raw_parts_mut(buf.as_mut_ptr().add(1).cast::<u32>(), 1 + on.len())
+        };
+        words[0] = on.len() as u32;
+        for (word, &on) in words[1..].iter_mut().zip(on) {
+            *word = on.into();
+        }
+        // SAFETY: `buf` holds the 8 + 4 + 4 * on.len() bytes passed
+        let status = unsafe {
+            AudioObjectSetPropertyData(
+                self.device,
+                &address(IO_PROC_STREAM_USAGE, SCOPE_INPUT),
+                0,
+                null(),
+                12 + 4 * on.len() as u32,
+                buf.as_ptr().cast(),
+            )
+        };
+        check(status, "set kAudioDevicePropertyIOProcStreamUsage")
     }
 
     pub fn start(&mut self) -> Result<(), String> {
