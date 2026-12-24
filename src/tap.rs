@@ -169,7 +169,7 @@ unsafe extern "C" {}
 unsafe extern "C" {
     fn objc_getClass(name: *const c_char) -> Id;
     fn sel_registerName(name: *const c_char) -> Sel;
-    fn objc_msgSend();
+    pub(crate) fn objc_msgSend();
     fn objc_autoreleasePoolPush() -> *mut c_void;
     fn objc_autoreleasePoolPop(pool: *mut c_void);
 }
@@ -180,10 +180,10 @@ unsafe extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 }
 
-type MsgId = unsafe extern "C" fn(Id, Sel) -> Id;
+pub(crate) type MsgId = unsafe extern "C" fn(Id, Sel) -> Id;
 type MsgIdId = unsafe extern "C" fn(Id, Sel, Id) -> Id;
-type MsgSetId = unsafe extern "C" fn(Id, Sel, Id);
-type MsgSetBool = unsafe extern "C" fn(Id, Sel, bool);
+pub(crate) type MsgSetId = unsafe extern "C" fn(Id, Sel, Id);
+pub(crate) type MsgSetBool = unsafe extern "C" fn(Id, Sel, bool);
 type MsgSetInt = unsafe extern "C" fn(Id, Sel, isize);
 type MsgNumber = unsafe extern "C" fn(Id, Sel, u32) -> Id;
 type MsgArray = unsafe extern "C" fn(Id, Sel, *const Id, usize) -> Id;
@@ -192,16 +192,17 @@ type MsgVoid = unsafe extern "C" fn(Id, Sel);
 /// objc_msgSend cast to the exact C signature of the method it dispatches to.
 macro_rules! msg {
     ($ty:ty) => {
-        std::mem::transmute::<unsafe extern "C" fn(), $ty>(objc_msgSend)
+        std::mem::transmute::<unsafe extern "C" fn(), $ty>($crate::tap::objc_msgSend)
     };
 }
+pub(crate) use msg;
 
-fn sel(name: &CStr) -> Sel {
+pub(crate) fn sel(name: &CStr) -> Sel {
     // SAFETY: registers or looks up a selector from a NUL-terminated name
     unsafe { sel_registerName(name.as_ptr()) }
 }
 
-fn class(name: &CStr) -> Id {
+pub(crate) fn class(name: &CStr) -> Id {
     // SAFETY: looks up a class by NUL-terminated name; null when it isn't loaded
     unsafe { objc_getClass(name.as_ptr()) }
 }
