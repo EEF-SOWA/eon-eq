@@ -22,7 +22,7 @@ pub const SECTIONS: &[(&str, &[&str])] = &[
             "Check Mute in the menu bar (M key).",
             "Pick your speakers or DAC as Output. CamillaTap also makes it the macOS default output.",
             "An amber hint about a virtual output (e.g. BlackHole 2ch) means macOS plays into a device nobody hears: pick a real output.",
-            "Red error 'Couldn't exclude camilladsp from process tap': processing stopped so it can't feed back into itself. Click Start again.",
+            "Red error 'Couldn't exclude camilladsp from process tap': processing stopped so it can't feed back into itself. Click Stop, then Start.",
         ],
     ),
     (
@@ -36,7 +36,7 @@ pub const SECTIONS: &[(&str, &[&str])] = &[
         "Sample rate / changing the DAC",
         &[
             "With 'Follow macOS default output' on, Output and Sample rate track the macOS default output within 2 s.",
-            "After 'Device sample rate changed', set the rate you want in Audio MIDI Setup, then click Start.",
+            "After 'Device sample rate changed', set the rate you want in Audio MIDI Setup, click Stop, then Start.",
         ],
     ),
     (

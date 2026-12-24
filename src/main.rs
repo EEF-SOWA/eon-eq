@@ -2,6 +2,7 @@ mod audio;
 mod engine;
 mod eq;
 mod help;
+mod spectrum;
 mod tap;
 mod tray;
 mod usage;
@@ -12,7 +13,9 @@ use eframe::egui::{
 };
 use engine::{Cmd, Engine, Status};
 use eq::{Band, F_MAX, F_MIN, Kind, Preset, Settings};
+use std::fs::{File, TryLockError};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -170,8 +173,10 @@ fn big(text: &str, color: Color32) -> RichText {
     RichText::new(text).font(strong(14.5)).color(color)
 }
 
-const USAGE_TIP: &str = "CPU (100% = one core) and memory of CamillaTap plus its camilladsp, and the load of \
-                         the real-time DSP thread.";
+const USAGE_TIP: &str = "CPU and memory in use on the whole Mac, and the load of camilladsp's real-time DSP \
+                         thread.";
+const ANALYZER_TIP: &str = "Live spectrum behind the curve: the filled area is the sound before the EQ, the line \
+                            after it. Tilted 4.5 dB/octave so music reads flat.";
 const EQ_TIP: &str = "A/B compare (B key). Bypass keeps the preamp so loudness stays matched.";
 const MUTE_TIP: &str = "Toggle mute (M key, 400 ms fade)";
 
@@ -679,7 +684,7 @@ struct Shared {
     dirty_eq: Option<Instant>,
     /// Changes waiting to be written to settings.json.
     dirty_save: Option<Instant>,
-    /// The last save failed; the frame loop waits for the next edit (or exit) instead of retrying every frame.
+    /// The last save failed; it's retried with the next edit or on exit, not every frame.
     save_failed: bool,
     /// settings.json couldn't be read or moved aside; saving would destroy it.
     save_blocked: bool,
@@ -694,8 +699,6 @@ struct Shared {
     probed_for: Option<(String, u32)>,
     /// When the last IO buffer probe couldn't read a named device.
     io_missed_at: Option<Instant>,
-    /// Attached to an engine we didn't spawn: mute stays read-only until Start.
-    foreign_attached: bool,
     /// Audio Capture permission; START stays off until it's granted.
     tcc: tap::TccStatus,
     tcc_checked: Instant,
@@ -727,9 +730,12 @@ struct Shared {
     /// The menu bar icon exists; without it closing the window quits, since a hidden window couldn't come back.
     has_tray: bool,
     usage: usage::Usage,
+    analyzer: spectrum::Analyzer,
     mode: ViewMode,
     /// Tracked here because eframe doesn't report whether a hidden window is shown again.
     window_visible: bool,
+    /// Another window covers ours or it's minimized, so eframe draws nothing; read in `App::logic`.
+    covered: bool,
     popover_opened_at: Option<Instant>,
     /// Popover height that fits its content, measured every frame.
     pop_h: f32,
@@ -745,10 +751,8 @@ impl Shared {
         s.presets
             .values_mut()
             .for_each(|p| eq::fit_bands(&mut p.bands));
-        let port = engine::port();
         let engine = Engine::start(
-            port,
-            engine::log_path(&data_dir(), port),
+            data_dir().join("camilladsp.log"),
             s.mute,
             s.exclude_call_apps,
         );
@@ -771,7 +775,6 @@ impl Shared {
             io_frames: None,
             probed_for: None,
             io_missed_at: None,
-            foreign_attached: false,
             tcc: tap::tcc_preflight(),
             tcc_checked: Instant::now(),
             tcc_requesting: Arc::new(AtomicBool::new(false)),
@@ -792,32 +795,31 @@ impl Shared {
             allow_quit: false,
             has_tray: false,
             usage: usage::Usage::default(),
+            analyzer: spectrum::Analyzer::new(),
             mode: ViewMode::Full,
             window_visible: true,
+            covered: false,
             popover_opened_at: None,
             pop_h: 390.0,
             full_at: None,
         }
     }
 
-    /// Saves now. False on a write error, which leaves the change pending for a later retry.
-    fn persist(&mut self) -> bool {
+    /// Saves now. A write error stays in `note` until a later save works.
+    fn persist(&mut self) {
+        self.dirty_save = None;
         if self.save_blocked {
-            self.dirty_save = None;
             self.note =
                 "Not saving: settings.json couldn't be read and would be overwritten".into();
-            return true;
+            return;
         }
-        match eq::save_settings(&settings_path(), &self.s) {
-            Ok(()) => {
-                self.dirty_save = None;
-                true
-            }
-            Err(e) => {
-                self.note = e;
-                self.dirty_save.get_or_insert(Instant::now());
-                false
-            }
+        let saved = eq::save_settings(&settings_path(), &self.s);
+        let failed_before = std::mem::replace(&mut self.save_failed, saved.is_err());
+        match saved {
+            // any other note, e.g. about a broken settings.json, stays
+            Ok(()) if failed_before => self.note.clear(),
+            Ok(()) => {}
+            Err(e) => self.note = e,
         }
     }
 
@@ -843,12 +845,8 @@ impl Shared {
         io_frames
     }
 
-    /// Current IO buffer warning, recomputed so chunksize or samplerate edits never leave it stale. None while
-    /// attached to a foreign engine, which doesn't run our settings.
+    /// Current IO buffer warning, recomputed so chunksize or samplerate edits never leave it stale.
     fn io_warning(&self) -> Option<String> {
-        if self.foreign_attached {
-            return None;
-        }
         io_buffer_warning(self.s.chunksize, self.s.samplerate, self.io_frames?)
     }
 
@@ -863,7 +861,6 @@ impl Shared {
 
     fn start(&mut self) {
         self.running = true;
-        self.foreign_attached = false;
         // another device may have taken this name since the last probe
         self.probed_for = None;
         self.apply();
@@ -879,7 +876,9 @@ impl Shared {
     /// and in state Running), the same condition that animates the meters. Start goes fast via the next tick.
     fn sync_poll_rate(&self, engine_running: bool) {
         if let Some(e) = &self.engine {
-            e.set_fast_poll(self.window_visible && self.running && engine_running);
+            let shown = self.window_visible && !self.covered && self.running && engine_running;
+            e.set_fast_poll(shown);
+            e.set_analyze(shown && self.s.analyzer && self.mode == ViewMode::Full);
         }
     }
 
@@ -891,7 +890,6 @@ impl Shared {
 
     /// Saves within 100 ms without touching the engine config.
     fn save_soon(&mut self) {
-        self.save_failed = false;
         self.dirty_save.get_or_insert(Instant::now());
     }
 
@@ -901,7 +899,7 @@ impl Shared {
         if self.running {
             self.apply();
         }
-        self.save_failed = !self.persist();
+        self.persist();
     }
 
     /// Sends due EQ edits to the engine and writes due saves.
@@ -913,35 +911,18 @@ impl Shared {
                 self.apply();
             }
         }
-        if !self.save_failed && due(self.dirty_save) {
-            self.save_failed = !self.persist();
+        if due(self.dirty_save) {
+            self.persist();
         }
     }
 
-    /// Engine status, foreign attach, permission recheck, first-run output pick, following the macOS output,
-    /// autostart and due flushes. Runs every frame and on the menu bar timer, so all of it keeps working with the
-    /// window hidden. The flag is true when a foreign engine was just adopted.
-    fn tick(&mut self) -> (Status, bool) {
-        let mut adopted = false;
+    /// Engine status, permission recheck, first-run output pick, following the macOS output, autostart and due
+    /// flushes. Runs every frame and on the menu bar timer, so all of it keeps working with the window hidden.
+    fn tick(&mut self) -> Status {
         let st: Status = match &self.engine {
             None => Status::default(),
-            Some(e) => {
-                let mut g = e.status.lock().unwrap();
-                // adopt an attached engine's mute once instead of overwriting it
-                if let Some(m) = g.foreign.take() {
-                    self.s.mute = m;
-                    self.foreign_attached = true;
-                    adopted = true;
-                    // Start must be pressed again; nothing pending may reach the foreign engine
-                    self.running = false;
-                    self.dirty_eq = None;
-                }
-                g.clone()
-            }
+            Some(e) => e.status.lock().unwrap().clone(),
         };
-        if !st.connected {
-            self.foreign_attached = false;
-        }
         let engine = self.engine.as_ref().and_then(Engine::child_pid);
         let dsp = (st.connected && st.state == "Running").then_some(st.load);
         self.usage.sample(engine, dsp);
@@ -966,19 +947,14 @@ impl Shared {
             self.default_output = audio::default_output_name();
             self.output_checked = Instant::now();
             let default_rate = audio::default_output_rate();
-            // an attached foreign engine runs its own settings; ours stay as they are
-            let update = (!self.foreign_attached)
-                .then(|| {
-                    follow_output_update(
-                        self.s.follow_default_output,
-                        self.default_output.as_deref(),
-                        default_rate,
-                        self.last_default_rate,
-                        &self.s.playback,
-                        self.s.samplerate,
-                    )
-                })
-                .flatten();
+            let update = follow_output_update(
+                self.s.follow_default_output,
+                self.default_output.as_deref(),
+                default_rate,
+                self.last_default_rate,
+                &self.s.playback,
+                self.s.samplerate,
+            );
             self.last_default_rate = default_rate;
             if let Some((pb, rate)) = update {
                 if let Some(pb) = pb {
@@ -991,11 +967,10 @@ impl Shared {
                 self.commit();
             }
         }
-        // once per launch; never auto-start over someone else's engine
+        // once per launch
         if !self.autostart_checked && st.connected && !st.playback_devices.is_empty() {
             self.autostart_checked = true;
             if self.s.autostart
-                && !self.foreign_attached
                 && !self.s.playback.is_empty()
                 && self.tcc == tap::TccStatus::Granted
             {
@@ -1014,7 +989,7 @@ impl Shared {
         self.flush();
         // runs on every frame and on the menu bar timer, so an engine error or disconnect drops back to 10 Hz
         self.sync_poll_rate(st.connected && st.state == "Running");
-        (st, adopted)
+        st
     }
 
     /// The user picked an output: macOS plays there too, and the sample rate follows the device.
@@ -1105,7 +1080,7 @@ impl Shared {
                 self.s.bypass = !self.s.bypass;
                 self.commit();
             }
-            tray::MUTE if !self.foreign_attached => self.toggle_mute(),
+            tray::MUTE => self.toggle_mute(),
             tray::START if self.running => self.stop(),
             tray::START => self.start(),
             tray::OPEN | tray::HELP => self.open_full(ctx, id == tray::HELP),
@@ -1226,7 +1201,7 @@ impl Shared {
 
     /// Saves, stops our engine and removes the tap. Safe to call again: later calls do nothing.
     fn quit(&mut self) {
-        if self.dirty_save.is_some() {
+        if self.dirty_save.is_some() || self.save_failed {
             self.persist();
         }
         // Drop fades out through the mute ramp, kills the camilladsp we spawned and destroys the tap
@@ -1236,12 +1211,8 @@ impl Shared {
 
     fn header(&mut self, ui: &mut egui::Ui, st: &Status) {
         ui.horizontal(|ui| {
-            let (lamp, state) = match (st.connected, st.state.as_str()) {
-                (false, _) => (OFF, "engine starting…"),
-                (true, "Running") => (OK, "Running"),
-                (true, s) => (WARN, s),
-            };
-            let state_tip = "Engine status: grey while camilladsp starts, green when running. \
+            let (lamp, state) = engine_state(st, self.running);
+            let state_tip = "Engine status: grey while starting or stopped, green when running. \
                              After you start processing, device errors trigger retries every 2 s; \
                              a device sample-rate change stops and asks you to match rates.";
             let (r, lamp_resp) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
@@ -1289,32 +1260,10 @@ impl Shared {
                 self.help_button(ui);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.running {
-                    if ui
-                        .add(egui::Button::new(big("Stop", INK)).min_size(Vec2::new(86.0, 30.0)))
-                        .on_hover_text("Stop processing; the tap goes away and macOS plays straight to the output")
-                        .clicked()
-                    {
-                        self.stop();
-                    }
-                } else {
-                    let b = egui::Button::new(big("Start", BG))
-                        .fill(ACCENT)
-                        .min_size(Vec2::new(86.0, 30.0));
-                    let why = start_disabled_reason(
-                        st.connected,
-                        &self.s.playback,
-                        self.tcc == tap::TccStatus::Granted,
-                    );
-                    if ui
-                        .add_enabled(why.is_none(), b)
-                        .on_hover_text("Send the current settings to camilladsp and start processing")
-                        .on_disabled_hover_text(why.unwrap_or_default())
-                        .clicked()
-                    {
-                        self.start();
-                    }
-                }
+                let size = Vec2::new(86.0, 30.0);
+                let start = egui::Button::new(big("Start", BG)).fill(ACCENT);
+                let stop = egui::Button::new(big("Stop", INK));
+                self.start_stop(ui, st, start.min_size(size), stop.min_size(size));
                 if ui
                     .add(eq_button(self.s.bypass, Vec2::new(104.0, 30.0)))
                     .on_hover_text(EQ_TIP)
@@ -1331,24 +1280,13 @@ impl Shared {
                 }
             });
         });
-        if !st.error.is_empty() {
+        if let Some(e) = engine_error(st, self.running) {
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(ERR, &st.error);
-                self.help_button(ui);
-            });
-        } else if engine::is_error_stop(&st.stop_reason) && st.state != "Running" {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(ERR, format!("stopped: {}", st.stop_reason));
+                ui.colored_label(ERR, e);
                 self.help_button(ui);
             });
         }
         self.tcc_banner(ui);
-        if self.foreign_attached && !self.running {
-            ui.colored_label(
-                WARN,
-                "Attached to an already running camilladsp — read-only until Start replaces its config.",
-            );
-        }
         if let Some(w) = self.io_warning() {
             ui.colored_label(WARN, w).on_hover_text(
                 "CoreAudio pulls more frames per callback than CamillaDSP's max 6x chunksize ringbuffer.",
@@ -1356,6 +1294,41 @@ impl Shared {
         }
         if let Some(hint) = self.virtual_output_hint() {
             ui.colored_label(WARN, hint);
+        }
+    }
+
+    /// Shows `stop` while processing, else `start`, greyed out with the reason while it can't run.
+    fn start_stop(
+        &mut self,
+        ui: &mut egui::Ui,
+        st: &Status,
+        start: egui::Button,
+        stop: egui::Button,
+    ) {
+        if self.running {
+            if ui
+                .add(stop)
+                .on_hover_text(
+                    "Stop processing; the tap goes away and macOS plays straight to the output",
+                )
+                .clicked()
+            {
+                self.stop();
+            }
+            return;
+        }
+        let why = start_disabled_reason(
+            st.connected,
+            &self.s.playback,
+            self.tcc == tap::TccStatus::Granted,
+        );
+        if ui
+            .add_enabled(why.is_none(), start)
+            .on_hover_text("Send the current settings to camilladsp and start processing")
+            .on_disabled_hover_text(why.unwrap_or_default())
+            .clicked()
+        {
+            self.start();
         }
     }
 
@@ -1371,8 +1344,6 @@ impl Shared {
 
     /// Right-hand channel strip: in/out meters, preamp, clip counter, mute. Returns true if the preamp changed.
     fn io_strip(&mut self, ui: &mut egui::Ui, st: &Status) -> bool {
-        let read_only =
-            "Read-only while attached to an existing camilladsp. Click Start to take control.";
         let h = (ui.available_height() - 158.0).max(120.0);
         meters(
             ui,
@@ -1389,20 +1360,14 @@ impl Shared {
                 self.preamp(ui)
             })
             .inner;
-        // someone else's engine: show its mute, don't change it until Start
         let b = mute_button(self.s.mute, Vec2::new(ui.available_width(), 32.0));
         let muted = ui
-            .vertical_centered_justified(|ui| {
-                ui.add_enabled(!self.foreign_attached, b)
-                    .on_hover_text(MUTE_TIP)
-                    .on_disabled_hover_text(read_only)
-                    .clicked()
-            })
+            .vertical_centered_justified(|ui| ui.add(b).on_hover_text(MUTE_TIP).clicked())
             .inner;
         if muted {
             self.toggle_mute();
         }
-        self.clip_counter(ui, st, read_only);
+        self.clip_counter(ui, st);
         changed
     }
 
@@ -1456,11 +1421,10 @@ impl Shared {
     }
 
     /// Red clipped-sample count, shown once there is one; a click resets it.
-    fn clip_counter(&mut self, ui: &mut egui::Ui, st: &Status, read_only: &str) {
+    fn clip_counter(&mut self, ui: &mut egui::Ui, st: &Status) {
         if st.clipped > 0
             && ui
-                .add_enabled(
-                    !self.foreign_attached,
+                .add(
                     egui::Button::new(
                         RichText::new(format!("{} clipped samples", st.clipped))
                             .small()
@@ -1469,7 +1433,6 @@ impl Shared {
                     .frame(false),
                 )
                 .on_hover_text("Lower the preamp if this keeps rising. Click to reset.")
-                .on_disabled_hover_text(read_only)
                 .clicked()
         {
             self.send(Cmd::ResetClipped);
@@ -1564,9 +1527,9 @@ impl Shared {
             self.save_soon();
         }
         changed |= ui
-                    .checkbox(&mut self.s.autostart, "Start processing when the app opens")
-                    .on_hover_text("Start processing at launch once Audio Capture is granted, unless attached to an existing engine.")
-                    .changed();
+            .checkbox(&mut self.s.autostart, "Start processing when the app opens")
+            .on_hover_text("Start processing at launch once Audio Capture is granted.")
+            .changed();
         changed |= ui
             .checkbox(&mut self.s.start_hidden, "Start hidden in menu bar")
             .on_hover_text("Open in the menu bar without showing this window.")
@@ -1636,6 +1599,14 @@ impl Shared {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.menu_button("More", |ui| changed |= self.more_menu(ui));
+                if ui
+                    .add(egui::Button::selectable(self.s.analyzer, "Analyzer"))
+                    .on_hover_text(ANALYZER_TIP)
+                    .clicked()
+                {
+                    self.s.analyzer = !self.s.analyzer;
+                    self.save_soon();
+                }
             });
         });
         changed
@@ -1862,6 +1833,38 @@ impl Shared {
                 selected.is_some_and(|i| self.s.bands[i].on),
             );
             let (curves, s) = (&mut self.curves, &self.s);
+            if s.analyzer && self.analyzer.moving() {
+                let c = curves.get(s);
+                // its own scale, like the meters: full scale at the top, -RANGE_DB at the bottom
+                let at = |x: f32, db: f64| {
+                    let down = (-db as f32 / spectrum::RANGE_DB).clamp(-1.0, 2.0);
+                    pos2(r.left() + x * r.width(), r.top() + down * r.height())
+                };
+                let live = || c.full_x.iter().zip(self.analyzer.db()).zip(&c.full);
+                let pre: Vec<Pos2> = live().map(|((&x, &db), _)| at(x, db as f64)).collect();
+                let under = ui.painter_at(r);
+                under.add(Shape::mesh(wash(
+                    &pre,
+                    r.bottom(),
+                    INK_DIM.gamma_multiply(0.14),
+                )));
+                under.add(Shape::line(
+                    pre,
+                    Stroke::new(1.0, INK_DIM.gamma_multiply(0.35)),
+                ));
+                if !s.mute {
+                    let post = live()
+                        .map(|((&x, &db), p)| {
+                            let eq = if s.bypass { 0.0 } else { p[1] };
+                            at(x, db as f64 + eq + c.pre)
+                        })
+                        .collect();
+                    under.add(Shape::line(
+                        post,
+                        Stroke::new(1.0, INK.gamma_multiply(0.55)),
+                    ));
+                }
+            }
             // clipped to the graph: curves past ±15 dB leave it instead of running along its edge
             ui.painter_at(r).add(Shape::Mesh(
                 self.plot
@@ -2173,6 +2176,27 @@ fn readout_due(shown: &[(f32, f32); 2], live: &[(f32, f32); 2], since: Duration)
     since >= READOUT_EVERY || silent(shown) != silent(live)
 }
 
+/// The zone colour at `db` dBFS.
+fn zone(db: f32) -> Color32 {
+    ZONES.iter().find(|z| db < z.1).map_or(ERR, |z| z.2)
+}
+
+/// Fills each zone where it overlaps [from, to] dBFS; `span` is the meter's rect for a dB range.
+fn fill_zones(
+    p: &egui::Painter,
+    span: impl Fn(f32, f32) -> Rect,
+    from: f32,
+    to: f32,
+    strength: f32,
+) {
+    for (lo, hi, color) in ZONES {
+        let (a, b) = (from.max(lo), to.min(hi));
+        if a < b {
+            p.rect_filled(span(a, b), 0.0, color.gamma_multiply(strength));
+        }
+    }
+}
+
 const IN_TIP: &str = "Pre-EQ capture level from the process tap. Solid bar: RMS. Bright segment: Peak. Tick: 2 s \
                       Peak Hold. P/R: Peak and RMS (dBFS). Stuck at -inf? Grant Audio Capture permission.";
 const OUT_TIP: &str = "Post-EQ playback level sent to the DAC. Solid bar: RMS. Bright segment: Peak. Tick: 2 s \
@@ -2205,7 +2229,6 @@ fn meters(
             INK_DIM,
         );
     }
-    let zone = |db: f32| ZONES.iter().find(|z| db < z.1).map_or(ERR, |z| z.2);
     for (k, (label, (peaks, rms, hold))) in ["IN", "OUT"].into_iter().zip(sides).enumerate() {
         let (max_peak, max_rms) = readouts[k];
         let x0 = rect.left() + scale_w + k as f32 * (pair_w + pair_gap);
@@ -2215,10 +2238,8 @@ fn meters(
             egui::pos2(x0, rect.top()),
             egui::pos2(x0 + pair_w, rect.bottom()),
         );
-        // the strip is disabled while foreign-attached, but the meters stay meaningful
         ui.interact(pair, ui.scope_id().with(("meter", k)), Sense::hover())
-            .on_hover_text(tip)
-            .on_disabled_hover_text(tip);
+            .on_hover_text(tip);
         p.text(
             egui::pos2(mid, rect.top()),
             Align2::CENTER_TOP,
@@ -2235,17 +2256,8 @@ fn meters(
                 egui::Rect::from_min_max(egui::pos2(x, y_of(hi)), egui::pos2(x + bar_w, y_of(lo)))
             };
             p.rect_filled(span(-60.0, 0.0), 1.0, RAISED);
-            // each zone is filled where it overlaps [from, to]
-            let fill = |from: f32, to: f32, strength: f32| {
-                for (lo, hi, color) in ZONES {
-                    let (a, b) = (from.max(lo), to.min(hi));
-                    if a < b {
-                        p.rect_filled(span(a, b), 0.0, color.gamma_multiply(strength));
-                    }
-                }
-            };
-            fill(-60.0, level, 0.55);
-            fill(level.max(-60.0), peak, 1.0);
+            fill_zones(&p, span, -60.0, level, 0.55);
+            fill_zones(&p, span, level.max(-60.0), peak, 1.0);
             let held = hold.get(ch);
             if held > -60.0 {
                 p.hline(x..=x + bar_w, y_of(held), Stroke::new(2.0, zone(held)));
@@ -2288,6 +2300,28 @@ fn device_combo(
 /// Measured capture rate differing from the configured rate by more than 1% means the devices disagree.
 fn rate_mismatch(measured: u32, configured: u32) -> bool {
     measured.abs_diff(configured) > configured / 100
+}
+
+/// Lamp colour and text for the engine's state; `running` is false until Start and after Stop.
+fn engine_state(st: &Status, running: bool) -> (Color32, &str) {
+    match (st.connected, st.state.as_str()) {
+        (false, _) => (OFF, "Starting…"),
+        (true, "Running") => (OK, "Running"),
+        (true, _) if !running => (OFF, "Stopped"),
+        (true, "Starting") => (WARN, "Starting…"),
+        (true, s) => (WARN, s),
+    }
+}
+
+/// The engine's error, else the error it stopped with; camilladsp keeps that one after Stop.
+fn engine_error(st: &Status, running: bool) -> Option<String> {
+    if !st.error.is_empty() {
+        Some(st.error.clone())
+    } else if running && engine::is_error_stop(&st.stop_reason) && st.state != "Running" {
+        Some(format!("stopped: {}", st.stop_reason))
+    } else {
+        None
+    }
 }
 
 /// Why START is disabled, or None when it can run.
@@ -2338,7 +2372,7 @@ fn hide_shortcut(events: &[egui::Event]) -> bool {
 
 impl Shared {
     fn frame(&mut self, ui: &mut egui::Ui) {
-        let (st, _) = self.tick();
+        let st = self.tick();
         let mut changed = false;
 
         let ctx = ui.ctx().clone();
@@ -2356,7 +2390,7 @@ impl Shared {
             if b {
                 self.toggle_bypass();
             }
-            if m && !self.foreign_attached {
+            if m {
                 self.toggle_mute();
             }
         }
@@ -2382,11 +2416,17 @@ impl Shared {
         if readout_due(&self.readout, &live, self.readout_at.elapsed()) {
             (self.readout, self.readout_at) = (live, Instant::now());
         }
+        let scope = self.s.analyzer && self.mode == ViewMode::Full;
+        if scope && let Some(e) = &self.engine {
+            let points = &self.curves.get(&self.s).full;
+            self.analyzer.update(&e.spectrum, points, dt);
+        }
         // smooth meters while something is on them; silence and a stopped engine repaint at 10 Hz
-        let moving = self
-            .bars
-            .iter()
-            .any(|(peaks, _)| peaks.iter().any(|&p| p > -60.0));
+        let moving = scope && self.analyzer.moving()
+            || self
+                .bars
+                .iter()
+                .any(|(peaks, _)| peaks.iter().any(|&p| p > -60.0));
         let animate =
             moving && self.window_visible && self.running && st.connected && st.state == "Running";
 
@@ -2466,6 +2506,9 @@ impl Shared {
                         ""
                     };
                     ui.label(format!("{} filters found{more}", bands.len()));
+                    if let Some(w) = eq::apo_warning(text) {
+                        ui.colored_label(WARN, w);
+                    }
                     if ui
                         .add_enabled(!bands.is_empty(), egui::Button::new("Replace EQ"))
                         .clicked()
@@ -2512,7 +2555,7 @@ impl Shared {
                     .button("Open log folder")
                     .on_hover_text("Show camilladsp.log and settings.json in Finder")
                     .clicked()
-                    && let Err(e) = std::process::Command::new("open").arg(data_dir()).status()
+                    && let Err(e) = Command::new("open").arg(data_dir()).status()
                 {
                     self.note = format!("open failed: {e}");
                 }
@@ -2570,16 +2613,8 @@ impl Shared {
     }
 
     fn popover_rows(&mut self, ui: &mut egui::Ui, st: &Status, ctx: &egui::Context) {
-        let read_only =
-            "Read-only while attached to an existing camilladsp. Click Start to take control.";
         ui.horizontal_wrapped(|ui| {
-            let (lamp, state) = match (st.connected, st.state.as_str()) {
-                (false, _) => (OFF, "Starting…"),
-                (true, "Running") => (OK, "Running"),
-                (true, _) if !self.running => (OFF, "Stopped"),
-                (true, "Starting") => (WARN, "Starting…"),
-                (true, s) => (WARN, s),
-            };
+            let (lamp, state) = engine_state(st, self.running);
             let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
             ui.painter().circle_filled(r.center(), 4.0, lamp);
             ui.label(RichText::new(state).font(strong(14.5)).color(INK));
@@ -2612,62 +2647,11 @@ impl Shared {
                 ui.label(job);
             }
         });
-        ui.columns(3, |c| {
-            for (ui, (name, value)) in c.iter_mut().zip(self.usage.stats()) {
-                Frame::new()
-                    .fill(RAISED)
-                    .corner_radius(8)
-                    .inner_margin(Margin::symmetric(8, 6))
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.set_width(ui.available_width());
-                        ui.label(cap(name));
-                        ui.label(RichText::new(value).font(mono(14.0)).color(INK));
-                    })
-                    .response
-                    .on_hover_text(USAGE_TIP);
-            }
-        });
-
-        // a foreign engine keeps its own output, so the pick would do nothing until Start
-        let picker = ui.add_enabled_ui(!self.foreign_attached, |ui| {
-            ui.horizontal(|ui| {
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                ui.label("Output");
-                let outs: Vec<String> = st
-                    .playback_devices
-                    .iter()
-                    .filter(|d| !is_virtual(d))
-                    .cloned()
-                    .collect();
-                let w = ui.available_width();
-                device_combo(
-                    ui,
-                    "pop_pb",
-                    &mut self.s.playback,
-                    &outs,
-                    w,
-                    "Real output that plays the EQ'd audio (speakers, headphones or DAC)",
-                )
-            })
-            .inner
-        });
-        picker.response.on_disabled_hover_text(read_only);
-        if picker.inner {
-            self.pick_output();
-        }
         self.tcc_banner(ui);
         if let Some(hint) = self.virtual_output_hint() {
             ui.label(RichText::new(hint).small().color(WARN));
         }
-        let error = if !st.error.is_empty() {
-            Some(st.error.clone())
-        } else if engine::is_error_stop(&st.stop_reason) && st.state != "Running" {
-            Some(format!("stopped: {}", st.stop_reason))
-        } else {
-            None
-        };
-        if let Some(e) = error {
+        if let Some(e) = engine_error(st, self.running) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(e).small().color(ERR));
                 if ui
@@ -2679,13 +2663,6 @@ impl Shared {
                 }
             });
         }
-        if self.foreign_attached && !self.running {
-            ui.label(
-                RichText::new("Attached to a running camilladsp — read-only until Start.")
-                    .small()
-                    .color(WARN),
-            );
-        }
         if let Some(w) = self.io_warning() {
             ui.label(RichText::new(w).small().color(WARN));
         }
@@ -2693,31 +2670,27 @@ impl Shared {
             ui.label(RichText::new(&self.note).small().weak());
         }
 
-        Frame::new()
-            .fill(WELL)
-            .corner_radius(8)
-            .inner_margin(Margin::same(6))
-            .show(ui, |ui| {
-                mini_curve(ui, &self.s, &mut self.curves, &mut self.mini_plot)
-            });
-
-        hmeter(
-            ui,
-            "IN",
-            &self.bars[0].0,
-            &self.bars[0].1,
-            &self.hold[0],
-            self.readout[0].0,
-        );
-        hmeter(
-            ui,
-            "OUT",
-            &self.bars[1].0,
-            &self.bars[1].1,
-            &self.hold[1],
-            self.readout[1].0,
-        );
-        self.clip_counter(ui, st, read_only);
+        let (mut bypass, mut mute) = (false, false);
+        ui.columns(2, |c| {
+            let size = Vec2::new(c[0].available_width(), 34.0);
+            bypass = c[0]
+                .vertical_centered_justified(|ui| ui.add(eq_button(self.s.bypass, size)))
+                .inner
+                .on_hover_text(EQ_TIP)
+                .clicked();
+            let m = mute_button(self.s.mute, size);
+            mute = c[1]
+                .vertical_centered_justified(|ui| ui.add(m))
+                .inner
+                .on_hover_text(MUTE_TIP)
+                .clicked();
+        });
+        if bypass {
+            self.toggle_bypass();
+        }
+        if mute {
+            self.toggle_mute();
+        }
 
         let names: Vec<String> = self.s.presets.keys().cloned().collect();
         if names.is_empty() {
@@ -2757,27 +2730,79 @@ impl Shared {
             }
         }
 
-        let (mut bypass, mut mute) = (false, false);
-        ui.columns(2, |c| {
-            let size = Vec2::new(c[0].available_width(), 34.0);
-            bypass = c[0]
-                .vertical_centered_justified(|ui| ui.add(eq_button(self.s.bypass, size)))
-                .inner
-                .on_hover_text(EQ_TIP)
-                .clicked();
-            let m = mute_button(self.s.mute, size);
-            mute = c[1]
-                .vertical_centered_justified(|ui| ui.add_enabled(!self.foreign_attached, m))
-                .inner
-                .on_hover_text(MUTE_TIP)
-                .on_disabled_hover_text(read_only)
-                .clicked();
+        Frame::new()
+            .fill(WELL)
+            .corner_radius(8)
+            .inner_margin(Margin::same(6))
+            .show(ui, |ui| {
+                mini_curve(ui, &self.s, &mut self.curves, &mut self.mini_plot)
+            });
+
+        hmeter(
+            ui,
+            "IN",
+            &self.bars[0].0,
+            &self.bars[0].1,
+            &self.hold[0],
+            self.readout[0].0,
+        );
+        hmeter(
+            ui,
+            "OUT",
+            &self.bars[1].0,
+            &self.bars[1].1,
+            &self.hold[1],
+            self.readout[1].0,
+        );
+        self.clip_counter(ui, st);
+
+        let tip = format!("{USAGE_TIP}\n{}", self.usage.app_line());
+        ui.columns(3, |c| {
+            for (ui, (name, value, fill)) in c.iter_mut().zip(self.usage.gauges()) {
+                Frame::new()
+                    .fill(RAISED)
+                    .corner_radius(8)
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.set_width(ui.available_width());
+                        ui.label(cap(name));
+                        ui.label(RichText::new(value).font(mono(12.5)).color(INK));
+                        let (bar, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 3.0),
+                            Sense::hover(),
+                        );
+                        let lit = Rect::from_min_size(bar.min, Vec2::new(bar.width() * fill, 3.0));
+                        ui.painter().rect_filled(bar, 1.0, WELL);
+                        ui.painter()
+                            .rect_filled(lit, 1.0, if fill >= 0.9 { ERR } else { INK });
+                    })
+                    .response
+                    .on_hover_text(&tip);
+            }
         });
-        if bypass {
-            self.toggle_bypass();
-        }
-        if mute && !self.foreign_attached {
-            self.toggle_mute();
+
+        let picked = ui.horizontal(|ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            ui.label("Output");
+            let outs: Vec<String> = st
+                .playback_devices
+                .iter()
+                .filter(|d| !is_virtual(d))
+                .cloned()
+                .collect();
+            let w = ui.available_width();
+            device_combo(
+                ui,
+                "pop_pb",
+                &mut self.s.playback,
+                &outs,
+                w,
+                "Real output that plays the EQ'd audio (speakers, headphones or DAC)",
+            )
+        });
+        if picked.inner {
+            self.pick_output();
         }
     }
 
@@ -2785,34 +2810,8 @@ impl Shared {
     fn popover_footer(&mut self, ui: &mut egui::Ui, st: &Status, ctx: &egui::Context) {
         ui.separator();
         ui.horizontal(|ui| {
-            if self.running {
-                if ui
-                    .button("Stop")
-                    .on_hover_text(
-                        "Stop processing; the tap goes away and macOS plays straight to the output",
-                    )
-                    .clicked()
-                {
-                    self.stop();
-                }
-            } else {
-                let why = start_disabled_reason(
-                    st.connected,
-                    &self.s.playback,
-                    self.tcc == tap::TccStatus::Granted,
-                );
-                if ui
-                    .add_enabled(
-                        why.is_none(),
-                        egui::Button::new(RichText::new("Start").color(BG)).fill(ACCENT),
-                    )
-                    .on_hover_text("Send the current settings to camilladsp and start processing")
-                    .on_disabled_hover_text(why.unwrap_or_default())
-                    .clicked()
-                {
-                    self.start();
-                }
-            }
+            let start = egui::Button::new(RichText::new("Start").color(BG)).fill(ACCENT);
+            self.start_stop(ui, st, start, egui::Button::new("Stop"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .button("Quit")
@@ -2902,20 +2901,11 @@ fn hmeter(
         INK_DIM,
     );
     p.rect_filled(bar, 1.0, RAISED);
-    let fill = |from: f32, to: f32, strength: f32| {
-        for (lo, hi, color) in ZONES {
-            let (a, b) = (from.max(lo), to.min(hi));
-            if a < b {
-                let span = egui::Rect::from_x_y_ranges(x_of(a)..=x_of(b), bar.y_range());
-                p.rect_filled(span, 0.0, color.gamma_multiply(strength));
-            }
-        }
-    };
-    fill(-60.0, level, 0.55);
-    fill(level.max(-60.0), peak, 1.0);
+    let span = |lo: f32, hi: f32| egui::Rect::from_x_y_ranges(x_of(lo)..=x_of(hi), bar.y_range());
+    fill_zones(&p, span, -60.0, level, 0.55);
+    fill_zones(&p, span, level.max(-60.0), peak, 1.0);
     if held > -60.0 {
-        let zone = ZONES.iter().find(|z| held < z.1).map_or(ERR, |z| z.2);
-        p.vline(x_of(held), bar.y_range(), Stroke::new(2.0, zone));
+        p.vline(x_of(held), bar.y_range(), Stroke::new(2.0, zone(held)));
     }
     p.text(
         egui::pos2(rect.right(), rect.center().y),
@@ -2957,12 +2947,15 @@ impl eframe::App for App {
     /// Keys stay in `ui`: a logic-only pass leaves them for the next ui pass, so handling them here would repeat.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let mut sh = self.sh.lock().unwrap();
-        let (close, focused) = ctx.input(|i| {
+        let (close, focused, visible) = ctx.input(|i| {
             (
                 i.viewport().close_requested(),
                 i.viewport().focused.unwrap_or(true),
+                i.viewport().visible().unwrap_or(true),
             )
         });
+        // the poll rate follows in this pass's `ui`, or on the menu bar timer when eframe skips it
+        sh.covered = !visible;
         let to_tray = close && sh.has_tray && !sh.allow_quit;
         if to_tray {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -3003,7 +2996,36 @@ impl eframe::App for App {
     }
 }
 
+/// The lock that makes this the only running copy; without it, says why and exits.
+fn lock_or_exit() -> File {
+    let (title, text) = match engine::lock_instance(&data_dir()) {
+        Ok(lock) => return lock,
+        Err(TryLockError::WouldBlock) => (
+            "CamillaTap is already running",
+            "Quit it from the menu bar first, then open this one again.".to_string(),
+        ),
+        Err(TryLockError::Error(e)) => (
+            "CamillaTap can't start",
+            format!("Couldn't lock tap.lock in {}: {e}", data_dir().display()),
+        ),
+    };
+    eprintln!("{title}. {text}");
+    // passed as arguments, so quotes in an error can't break the script
+    let _ = Command::new("osascript")
+        .args(["-e", "on run argv"])
+        .args([
+            "-e",
+            "display alert (item 1 of argv) message (item 2 of argv)",
+        ])
+        .args(["-e", "end run", title, &text])
+        .stdout(Stdio::null())
+        .status();
+    std::process::exit(1);
+}
+
 fn main() -> eframe::Result {
+    // before anything reads settings.json or touches the engine and tap; held until the process ends
+    let _lock = lock_or_exit();
     let mut shared = Shared::new();
     let hidden = std::env::args().any(|a| a == "--background") || shared.s.start_hidden;
     shared.window_visible = !hidden;
@@ -3045,13 +3067,9 @@ fn main() -> eframe::Result {
                     // Close wasn't processed (e.g. no frame ran); everything is already saved and stopped
                     std::process::exit(0);
                 }
-                // adopt a foreign engine before any queued click can act on it
-                let (st, adopted) = sh.tick();
+                let st = sh.tick();
                 while let Ok(ev) = tray_icon::menu::MenuEvent::receiver().try_recv() {
-                    // clicks queued before the adoption were meant for our engine (a stale Stop would now Start)
-                    if !adopted || ev.id.as_ref() == tray::QUIT {
-                        sh.menu_event(ev.id.as_ref(), &ctx);
-                    }
+                    sh.menu_event(ev.id.as_ref(), &ctx);
                 }
                 if sh.allow_quit {
                     return;
@@ -3066,7 +3084,6 @@ fn main() -> eframe::Result {
                         &sh.s,
                         &sh.usage,
                         sh.running,
-                        sh.foreign_attached,
                         sh.tcc == tap::TccStatus::Granted,
                     );
                 }
@@ -3110,6 +3127,26 @@ mod tests {
             pressed,
             repeat,
             modifiers,
+        }
+    }
+
+    #[test]
+    fn engine_state_follows_start_and_stop() {
+        for (connected, state, running, want) in [
+            (false, "Running", true, (OFF, "Starting…")),
+            (true, "Running", true, (OK, "Running")),
+            // still fading out after Stop
+            (true, "Running", false, (OK, "Running")),
+            (true, "Inactive", false, (OFF, "Stopped")),
+            (true, "Starting", true, (WARN, "Starting…")),
+            (true, "Inactive", true, (WARN, "Inactive")),
+        ] {
+            let st = Status {
+                connected,
+                state: state.into(),
+                ..Status::default()
+            };
+            assert_eq!(engine_state(&st, running), want, "{connected} {state}");
         }
     }
 

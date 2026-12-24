@@ -1,11 +1,13 @@
 //! Core Audio process taps (macOS 14.2+) through raw FFI: the Audio Capture TCC preflight and request,
 //! CATapDescription, RAII guards for a tap and the aggregate device that exposes it, and process lookups.
 
+use crate::audio::AudioBuffer;
+use crate::spectrum::Ring;
 use std::ffi::{CStr, c_char, c_void};
 use std::mem::{MaybeUninit, size_of};
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 pub type ObjectId = u32;
 type CFTypeRef = *const c_void;
@@ -167,7 +169,7 @@ unsafe extern "C" {}
 unsafe extern "C" {
     fn objc_getClass(name: *const c_char) -> Id;
     fn sel_registerName(name: *const c_char) -> Sel;
-    fn objc_msgSend();
+    pub(crate) fn objc_msgSend();
     fn objc_autoreleasePoolPush() -> *mut c_void;
     fn objc_autoreleasePoolPop(pool: *mut c_void);
 }
@@ -178,10 +180,10 @@ unsafe extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 }
 
-type MsgId = unsafe extern "C" fn(Id, Sel) -> Id;
+pub(crate) type MsgId = unsafe extern "C" fn(Id, Sel) -> Id;
 type MsgIdId = unsafe extern "C" fn(Id, Sel, Id) -> Id;
-type MsgSetId = unsafe extern "C" fn(Id, Sel, Id);
-type MsgSetBool = unsafe extern "C" fn(Id, Sel, bool);
+pub(crate) type MsgSetId = unsafe extern "C" fn(Id, Sel, Id);
+pub(crate) type MsgSetBool = unsafe extern "C" fn(Id, Sel, bool);
 type MsgSetInt = unsafe extern "C" fn(Id, Sel, isize);
 type MsgNumber = unsafe extern "C" fn(Id, Sel, u32) -> Id;
 type MsgArray = unsafe extern "C" fn(Id, Sel, *const Id, usize) -> Id;
@@ -190,16 +192,17 @@ type MsgVoid = unsafe extern "C" fn(Id, Sel);
 /// objc_msgSend cast to the exact C signature of the method it dispatches to.
 macro_rules! msg {
     ($ty:ty) => {
-        std::mem::transmute::<unsafe extern "C" fn(), $ty>(objc_msgSend)
+        std::mem::transmute::<unsafe extern "C" fn(), $ty>($crate::tap::objc_msgSend)
     };
 }
+pub(crate) use msg;
 
-fn sel(name: &CStr) -> Sel {
+pub(crate) fn sel(name: &CStr) -> Sel {
     // SAFETY: registers or looks up a selector from a NUL-terminated name
     unsafe { sel_registerName(name.as_ptr()) }
 }
 
-fn class(name: &CStr) -> Id {
+pub(crate) fn class(name: &CStr) -> Id {
     // SAFETY: looks up a class by NUL-terminated name; null when it isn't loaded
     unsafe { objc_getClass(name.as_ptr()) }
 }
@@ -372,7 +375,7 @@ pub fn request_audio_capture_permission() -> TccStatus {
             },
         )?;
         // a later local, so the IOProc stops before the aggregate and tap go away
-        let mut io = IoProcGuard::create(dev.aggregate.id)?;
+        let mut io = IoProcGuard::create(dev.aggregate.id, noop_proc, null_mut())?;
         io.start()
     })();
     tcc_preflight()
@@ -780,18 +783,64 @@ unsafe extern "C" fn noop_proc(
     0
 }
 
-/// An IOProc running `noop_proc` on a device; drop stops it, then destroys it.
+/// Mixes one IO cycle of the tap down to mono and pushes it into the Ring behind `client`.
+unsafe extern "C" fn spectrum_proc(
+    _device: ObjectId,
+    _now: *const c_void,
+    input: *const c_void,
+    _input_time: *const c_void,
+    _output: *mut c_void,
+    _output_time: *const c_void,
+    client: *mut c_void,
+) -> i32 {
+    if input.is_null() {
+        return 0;
+    }
+    // SAFETY: `client` is the Ring its SpectrumIo keeps alive until the IOProc has stopped; `input` is this
+    // cycle's AudioBufferList, a u32 count and then that many AudioBuffers at offset 8
+    unsafe {
+        let ring = &*client.cast::<Ring>();
+        let count = *input.cast::<u32>() as usize;
+        let buffers = std::slice::from_raw_parts(input.byte_add(8).cast::<AudioBuffer>(), count);
+        // shortcut: assumes Float32 samples (what process taps deliver), check 'sfmt' if a tap ever reports otherwise
+        let frames = |b: &AudioBuffer| b.size as usize / 4 / (b.channels as usize).max(1);
+        let live = || {
+            buffers
+                .iter()
+                .filter(|b| b.channels > 0 && !b.data.is_null())
+        };
+        let channels: u32 = live().map(|b| b.channels).sum();
+        for frame in 0..live().map(frames).min().unwrap_or(0) {
+            let mut sum = 0.0;
+            for b in live() {
+                let ch = b.channels as usize;
+                let samples = b.data.cast::<f32>().add(frame * ch);
+                for c in 0..ch {
+                    sum += *samples.add(c);
+                }
+            }
+            ring.push(sum / channels as f32);
+        }
+    }
+    0
+}
+
+/// An IOProc on a device; drop stops it, then destroys it.
 struct IoProcGuard {
     device: ObjectId,
     id: *mut c_void,
     started: bool,
 }
 
+// SAFETY: the id is an opaque CoreAudio token, good on any thread
+unsafe impl Send for IoProcGuard {}
+
 impl IoProcGuard {
-    fn create(device: ObjectId) -> Result<Self, String> {
+    /// `client` must outlive the guard when `proc_` reads it.
+    fn create(device: ObjectId, proc_: IoProc, client: *mut c_void) -> Result<Self, String> {
         let mut id = null_mut();
-        // SAFETY: the proc ignores its client data, so null is fine
-        let status = unsafe { AudioDeviceCreateIOProcID(device, noop_proc, null_mut(), &mut id) };
+        // SAFETY: a device id, a proc of the IOProc signature and the client pointer it expects
+        let status = unsafe { AudioDeviceCreateIOProcID(device, proc_, client, &mut id) };
         check(status, "AudioDeviceCreateIOProcID")?;
         Ok(Self {
             device,
@@ -820,6 +869,25 @@ impl Drop for IoProcGuard {
             }
             AudioDeviceDestroyIOProcID(self.device, self.id);
         }
+    }
+}
+
+/// The analyzer's own reader on the tap aggregate, feeding a Ring. Fields drop in order: the IOProc stops
+/// before the Ring it writes to can go.
+pub struct SpectrumIo {
+    _io: IoProcGuard,
+    _ring: Arc<Ring>,
+}
+
+impl SpectrumIo {
+    pub fn start(device: ObjectId, ring: Arc<Ring>) -> Result<Self, String> {
+        ring.set_rate(nominal_rate(device).unwrap_or(0.0) as u32);
+        let mut io = IoProcGuard::create(device, spectrum_proc, Arc::as_ptr(&ring) as *mut c_void)?;
+        io.start()?;
+        Ok(Self {
+            _io: io,
+            _ring: ring,
+        })
     }
 }
 

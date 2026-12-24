@@ -2,8 +2,9 @@
 
 use crate::engine::Status;
 use crate::eq::Settings;
+use crate::tap::{MsgId, MsgSetBool, MsgSetId, class, msg, sel};
 use crate::usage::Usage;
-use crate::{ACCENT, ERR, INK_DIM, db_text, start_disabled_reason};
+use crate::{ACCENT, ERR, INK_DIM, db_text, engine_error, engine_state, start_disabled_reason};
 use std::ffi::{c_char, c_void};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,14 +39,11 @@ pub fn icon_state(
 }
 
 pub fn status_line(st: &Status, running: bool) -> String {
-    if !st.error.is_empty() {
-        return format!("Error: {}", st.error);
+    if let Some(e) = engine_error(st, running) {
+        return format!("Error: {e}");
     }
-    if !st.connected {
-        return "Starting…".into();
-    }
-    if st.state == "Running" {
-        let mut line = "Running".to_string();
+    let mut line = engine_state(st, running).1.to_string();
+    if st.connected && st.state == "Running" {
         if let Some(rate) = st.capture_rate {
             line += &format!(" · {rate} Hz");
         }
@@ -55,16 +53,8 @@ pub fn status_line(st: &Status, running: bool) -> String {
         if st.underruns > 0 {
             line += &format!(" · {} underruns", st.underruns);
         }
-        return line;
     }
-    if crate::engine::is_error_stop(&st.stop_reason) {
-        return format!("Error: {}", st.stop_reason);
-    }
-    match (running, st.state.as_str()) {
-        (false, _) => "Stopped".into(),
-        (true, "Starting") => "Starting…".into(),
-        (true, state) => state.into(),
-    }
+    line
 }
 
 pub fn dbfs_line(st: &Status) -> String {
@@ -76,8 +66,23 @@ pub fn dbfs_line(st: &Status) -> String {
     )
 }
 
-/// 20x20 RGBA: three EQ bars, plus a red badge dot for warnings. Larger icons widen the status item behind the notch.
-fn icon_rgba(state: IconState) -> Vec<u8> {
+const ICON_W: usize = 38;
+const ICON_H: usize = 20;
+
+/// Gauge fills as lit rows of the 16 px meters; any load lights at least one.
+fn bar_levels(fills: [f32; 3]) -> [u8; 3] {
+    fills.map(|fill| {
+        if fill > 0.0 {
+            (fill * 16.0).round().max(1.0) as u8
+        } else {
+            0
+        }
+    })
+}
+
+/// 38x20 RGBA: the EQ glyph (three bars, plus a red badge dot for warnings), then CPU, RAM and DSP meters.
+/// Kept narrow so the status item doesn't end up behind the notch.
+fn icon_rgba(state: IconState, levels: [u8; 3]) -> Vec<u8> {
     const N: usize = 20;
     let bar = if state == IconState::EqOn {
         ACCENT
@@ -86,7 +91,7 @@ fn icon_rgba(state: IconState) -> Vec<u8> {
     };
     // (x range, top row); all bars end at row 18
     let bars = [(2..6, 8), (8..12, 3), (14..18, 11)];
-    let mut px = vec![0u8; N * N * 4];
+    let mut px = vec![0u8; ICON_W * ICON_H * 4];
     for y in 0..N {
         for x in 0..N {
             let mut c = bars
@@ -104,15 +109,35 @@ fn icon_rgba(state: IconState) -> Vec<u8> {
                 }
             }
             if let Some(c) = c {
-                px[(y * N + x) * 4..][..4].copy_from_slice(&c.to_srgba_unmultiplied());
+                px[(y * ICON_W + x) * 4..][..4].copy_from_slice(&c.to_srgba_unmultiplied());
+            }
+        }
+    }
+    // mid grey reads on a dark and on a light menu bar alike
+    for (i, (level, fill)) in levels
+        .into_iter()
+        .zip([INK_DIM, INK_DIM, ACCENT])
+        .enumerate()
+    {
+        let fill = if level >= 15 { ERR } else { fill };
+        let x0 = 22 + i * 6;
+        for y in 2..18 {
+            let c = if y >= 18 - usize::from(level) {
+                fill
+            } else {
+                INK_DIM.gamma_multiply(0.3)
+            };
+            for x in x0..x0 + 4 {
+                px[(y * ICON_W + x) * 4..][..4].copy_from_slice(&c.to_srgba_unmultiplied());
             }
         }
     }
     px
 }
 
-fn icon(state: IconState) -> Icon {
-    Icon::from_rgba(icon_rgba(state), 20, 20).expect("20x20 RGBA")
+fn icon(state: IconState, levels: [u8; 3]) -> Icon {
+    let rgba = icon_rgba(state, levels);
+    Icon::from_rgba(rgba, ICON_W as u32, ICON_H as u32).expect("38x20 RGBA")
 }
 
 /// Sets text/checked/enabled only when they differ, so an idle menu costs no AppKit calls.
@@ -131,6 +156,7 @@ fn set_check(item: &CheckMenuItem, checked: bool) {
 struct Items {
     status: MenuItem,
     usage: MenuItem,
+    app: MenuItem,
     dbfs: MenuItem,
     presets: Vec<(String, CheckMenuItem)>,
     eq: CheckMenuItem,
@@ -140,8 +166,8 @@ struct Items {
 
 pub struct Tray {
     icon: TrayIcon,
-    shown: IconState,
-    title: String,
+    shown: (IconState, [u8; 3]),
+    tooltip: String,
     /// Preset names: the menu is rebuilt when they change.
     layout: Vec<String>,
     items: Items,
@@ -149,13 +175,13 @@ pub struct Tray {
 
 impl Tray {
     pub fn new() -> Result<Tray, String> {
-        let shown = IconState::Warning;
+        let shown = (IconState::Warning, [0; 3]);
         // the handler runs while AppKit still dispatches the press, so Control is read from that very event
         TrayIconEvent::set_event_handler(Some(|ev| {
             CLICKS.lock().unwrap().record(ev, control_held)
         }));
         let icon = TrayIconBuilder::new()
-            .with_icon(icon(shown))
+            .with_icon(icon(shown.0, shown.1))
             .with_tooltip("CamillaTap")
             // left click opens the popover window; right click keeps the native menu
             .with_menu_on_left_click(false)
@@ -165,14 +191,13 @@ impl Tray {
         if let Some(item) = icon.ns_status_item() {
             let item = &*item as *const _ as *mut c_void;
             redirect_ax_press(item);
-            use_small_font(item);
         }
         let (menu, items) = build_menu(&[]);
         icon.set_menu(Some(Box::new(menu)));
         Ok(Tray {
             icon,
             shown,
-            title: String::new(),
+            tooltip: String::new(),
             layout: Vec::new(),
             items,
         })
@@ -184,7 +209,6 @@ impl Tray {
         s: &Settings,
         usage: &Usage,
         running: bool,
-        foreign: bool,
         tcc_ok: bool,
     ) {
         let names: Vec<String> = s.presets.keys().cloned().collect();
@@ -201,27 +225,26 @@ impl Tray {
             !st.error.is_empty(),
             tcc_ok,
         );
-        if state != self.shown {
-            let _ = self.icon.set_icon(Some(icon(state)));
-            self.shown = state;
+        let shown = (state, bar_levels(usage.gauges().map(|g| g.2)));
+        if shown != self.shown {
+            let _ = self.icon.set_icon(Some(icon(shown.0, shown.1)));
+            self.shown = shown;
         }
-        let title = usage.title();
-        if title != self.title {
-            self.icon.set_title(Some(&title));
-            self.title = title;
+        let tooltip = usage.line();
+        if tooltip != self.tooltip {
+            let _ = self.icon.set_tooltip(Some(&tooltip));
+            self.tooltip = tooltip;
         }
         let i = &self.items;
         set_text(&i.status, &status_line(st, running));
         set_text(&i.usage, &usage.line());
+        set_text(&i.app, &usage.app_line());
         set_text(&i.dbfs, &dbfs_line(st));
         for (name, item) in &i.presets {
             set_check(item, *name == s.preset);
         }
         set_check(&i.eq, !s.bypass);
         set_check(&i.mute, s.mute);
-        if i.mute.is_enabled() == foreign {
-            i.mute.set_enabled(!foreign);
-        }
         set_text(
             &i.start,
             if running {
@@ -290,6 +313,7 @@ fn build_menu(presets: &[String]) -> (Menu, Items) {
     let items = Items {
         status: MenuItem::new("Starting…", false, None),
         usage: MenuItem::new(Usage::default().line(), false, None),
+        app: MenuItem::new(Usage::default().app_line(), false, None),
         dbfs: MenuItem::new(dbfs_line(&Status::default()), false, None),
         presets: presets
             .iter()
@@ -306,6 +330,7 @@ fn build_menu(presets: &[String]) -> (Menu, Items) {
     let sep = PredefinedMenuItem::separator;
     let _ = menu.append(&items.status);
     let _ = menu.append(&items.usage);
+    let _ = menu.append(&items.app);
     let _ = menu.append(&items.dbfs);
     let _ = menu.append(&sep());
     if !items.presets.is_empty() {
@@ -483,9 +508,6 @@ fn screen_info(id: u32) -> Option<Screen> {
 
 #[link(name = "objc")]
 unsafe extern "C" {
-    fn objc_getClass(name: *const c_char) -> *mut c_void;
-    fn sel_registerName(name: *const c_char) -> *mut c_void;
-    fn objc_msgSend();
     fn objc_allocateClassPair(
         superclass: *mut c_void,
         name: *const c_char,
@@ -500,8 +522,6 @@ unsafe extern "C" {
     ) -> bool;
 }
 
-type Send0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
-
 /// Set by the status button's accessibility press, taken by `Tray::take_left_click`.
 static AX_PRESSED: AtomicBool = AtomicBool::new(false);
 
@@ -514,117 +534,51 @@ extern "C" fn ax_press(_this: *mut c_void, _cmd: *mut c_void, _sender: *mut c_vo
 fn ax_press_target() -> *mut c_void {
     // SAFETY: objc_msgSend is called through the exact signatures of alloc and init; `press:` matches "v@:@"
     unsafe {
-        let send0: Send0 = std::mem::transmute::<unsafe extern "C" fn(), Send0>(objc_msgSend);
-        let name = c"CamillaEasyTrayPress";
-        let cls = objc_allocateClassPair(objc_getClass(c"NSObject".as_ptr()), name.as_ptr(), 0);
+        let name = c"CamillaTapTrayPress";
+        let cls = objc_allocateClassPair(class(c"NSObject"), name.as_ptr(), 0);
         // null when an earlier call already registered the class
         if !cls.is_null() {
-            class_addMethod(
-                cls,
-                sel_registerName(c"press:".as_ptr()),
-                ax_press,
-                c"v@:@".as_ptr(),
-            );
+            class_addMethod(cls, sel(c"press:"), ax_press, c"v@:@".as_ptr());
             objc_registerClassPair(cls);
         }
-        let obj = send0(
-            objc_getClass(name.as_ptr()),
-            sel_registerName(c"alloc".as_ptr()),
-        );
-        send0(obj, sel_registerName(c"init".as_ptr()))
+        let obj = msg!(MsgId)(class(name), sel(c"alloc"));
+        msg!(MsgId)(obj, sel(c"init"))
     }
 }
 
 /// Points the NSStatusItem `item`'s button action at `ax_press`; mouse clicks land on tray-icon's subview instead.
 fn redirect_ax_press(item: *mut c_void) {
-    type SendPtr = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
     // SAFETY: objc_msgSend is called through the exact signatures of button, setTarget: and setAction:
     unsafe {
-        let send0: Send0 = std::mem::transmute::<unsafe extern "C" fn(), Send0>(objc_msgSend);
-        let send_ptr: SendPtr =
-            std::mem::transmute::<unsafe extern "C" fn(), SendPtr>(objc_msgSend);
-        let button = send0(item, sel_registerName(c"button".as_ptr()));
+        let button = msg!(MsgId)(item, sel(c"button"));
         if button.is_null() {
             return;
         }
-        send_ptr(
-            button,
-            sel_registerName(c"setTarget:".as_ptr()),
-            ax_press_target(),
-        );
-        send_ptr(
-            button,
-            sel_registerName(c"setAction:".as_ptr()),
-            sel_registerName(c"press:".as_ptr()),
-        );
-    }
-}
-
-/// Gives the NSStatusItem `item`'s button a font small enough for three rows, with equal-width digits.
-fn use_small_font(item: *mut c_void) {
-    type SendFont = unsafe extern "C" fn(*mut c_void, *mut c_void, f64, f64) -> *mut c_void;
-    type SendPtr = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
-    // NSFontWeightMedium
-    const MEDIUM: f64 = 0.23;
-    // SAFETY: objc_msgSend is called through the exact signatures of button,
-    // monospacedDigitSystemFontOfSize:weight: and setFont:
-    unsafe {
-        let send0: Send0 = std::mem::transmute::<unsafe extern "C" fn(), Send0>(objc_msgSend);
-        let send_font: SendFont =
-            std::mem::transmute::<unsafe extern "C" fn(), SendFont>(objc_msgSend);
-        let send_ptr: SendPtr =
-            std::mem::transmute::<unsafe extern "C" fn(), SendPtr>(objc_msgSend);
-        let button = send0(item, sel_registerName(c"button".as_ptr()));
-        if button.is_null() {
-            return;
-        }
-        let font = send_font(
-            objc_getClass(c"NSFont".as_ptr()),
-            sel_registerName(c"monospacedDigitSystemFontOfSize:weight:".as_ptr()),
-            8.0,
-            MEDIUM,
-        );
-        send_ptr(button, sel_registerName(c"setFont:".as_ptr()), font);
+        msg!(MsgSetId)(button, sel(c"setTarget:"), ax_press_target());
+        msg!(MsgSetId)(button, sel(c"setAction:"), sel(c"press:"));
     }
 }
 
 /// Brings the app to the front; an LSUIElement app isn't activated by showing its window.
 pub fn activate_app() {
-    type SendBool = unsafe extern "C" fn(*mut c_void, *mut c_void, bool);
     // SAFETY: objc_msgSend must be called through the exact signature of the method it dispatches to
     unsafe {
-        let send0: Send0 = std::mem::transmute::<unsafe extern "C" fn(), Send0>(objc_msgSend);
-        let send_bool: SendBool =
-            std::mem::transmute::<unsafe extern "C" fn(), SendBool>(objc_msgSend);
-        let app = send0(
-            objc_getClass(c"NSApplication".as_ptr()),
-            sel_registerName(c"sharedApplication".as_ptr()),
-        );
-        send_bool(
-            app,
-            sel_registerName(c"activateIgnoringOtherApps:".as_ptr()),
-            true,
-        );
+        let app = msg!(MsgId)(class(c"NSApplication"), sel(c"sharedApplication"));
+        msg!(MsgSetBool)(app, sel(c"activateIgnoringOtherApps:"), true);
     }
 }
 
 /// Whether the event AppKit is dispatching right now has Control held.
 fn control_held() -> bool {
-    type SendU64 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u64;
+    type MsgU64 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u64;
     // NSEventModifierFlagControl
     const CONTROL: u64 = 1 << 18;
     // SAFETY: objc_msgSend is called through the exact signatures of sharedApplication, currentEvent and
     // modifierFlags (NSUInteger)
     unsafe {
-        let send0: Send0 = std::mem::transmute::<unsafe extern "C" fn(), Send0>(objc_msgSend);
-        let send_u64: SendU64 =
-            std::mem::transmute::<unsafe extern "C" fn(), SendU64>(objc_msgSend);
-        let app = send0(
-            objc_getClass(c"NSApplication".as_ptr()),
-            sel_registerName(c"sharedApplication".as_ptr()),
-        );
-        let ev = send0(app, sel_registerName(c"currentEvent".as_ptr()));
-        !ev.is_null() && send_u64(ev, sel_registerName(c"modifierFlags".as_ptr())) & CONTROL != 0
+        let app = msg!(MsgId)(class(c"NSApplication"), sel(c"sharedApplication"));
+        let ev = msg!(MsgId)(app, sel(c"currentEvent"));
+        !ev.is_null() && msg!(MsgU64)(ev, sel(c"modifierFlags")) & CONTROL != 0
     }
 }
 
@@ -760,19 +714,10 @@ mod tests {
 
     #[test]
     fn ax_press_target_records_a_press() {
-        type SendPtr = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
         let target = ax_press_target();
         assert!(!target.is_null());
         // SAFETY: `press:` takes one object argument
-        unsafe {
-            let send: SendPtr =
-                std::mem::transmute::<unsafe extern "C" fn(), SendPtr>(objc_msgSend);
-            send(
-                target,
-                sel_registerName(c"press:".as_ptr()),
-                std::ptr::null_mut(),
-            );
-        }
+        unsafe { msg!(MsgSetId)(target, sel(c"press:"), std::ptr::null_mut()) };
         assert!(AX_PRESSED.swap(false, Ordering::Relaxed));
     }
 
@@ -797,7 +742,10 @@ mod tests {
         assert_eq!(status_line(&st, true), "Starting…");
         st.stop_reason = "CaptureError".into();
         st.state = "Inactive".into();
-        assert_eq!(status_line(&st, true), "Error: CaptureError");
+        assert_eq!(status_line(&st, true), "Error: stopped: CaptureError");
+        assert_eq!(status_line(&st, false), "Stopped");
+        st.state = "Running".into();
+        assert_eq!(engine_error(&st, true), None);
         st.error = "camilladsp not found".into();
         assert_eq!(status_line(&st, true), "Error: camilladsp not found");
         assert_eq!(status_line(&Status::default(), false), "Starting…");
@@ -820,17 +768,39 @@ mod tests {
     }
 
     #[test]
-    fn icons_are_20px_rgba_with_a_red_badge_only_when_warning() {
+    fn icons_are_38x20_rgba_with_a_red_badge_only_when_warning() {
         let red = |px: &[u8]| {
             px.chunks(4)
                 .any(|p| p[..3] == ERR.to_srgba_unmultiplied()[..3] && p[3] == 255)
         };
         for state in [IconState::EqOn, IconState::Bypassed, IconState::Warning] {
-            let px = icon_rgba(state);
-            assert_eq!(px.len(), 20 * 20 * 4);
+            let px = icon_rgba(state, [0; 3]);
+            assert_eq!(px.len(), 38 * 20 * 4);
             assert!(px.chunks(4).any(|p| p[3] == 255), "{state:?} is blank");
             assert_eq!(red(&px), state == IconState::Warning);
         }
+    }
+
+    #[test]
+    fn meters_fill_from_the_bottom_and_turn_red_when_nearly_full() {
+        let px = icon_rgba(IconState::EqOn, [0, 16, 15]);
+        let at = |x: usize, y: usize| px[(y * ICON_W + x) * 4..][..4].to_vec();
+        let track = INK_DIM.gamma_multiply(0.3).to_srgba_unmultiplied().to_vec();
+        let red = ERR.to_srgba_unmultiplied().to_vec();
+        for y in 0..ICON_H {
+            let inside = (2..18).contains(&y);
+            let or_clear = |c: &[u8]| if inside { c.to_vec() } else { vec![0; 4] };
+            assert_eq!(at(22, y), or_clear(&track), "empty, row {y}");
+            assert_eq!(at(28, y), or_clear(&red), "full, row {y}");
+        }
+        assert_eq!(at(34, 2), track);
+        assert_eq!(at(37, 3), red);
+        assert_eq!(at(26, 10), [0; 4]);
+        let low = icon_rgba(IconState::EqOn, [14, 0, 14]);
+        let px_of = |x: usize| low[(17 * ICON_W + x) * 4..][..4].to_vec();
+        assert_eq!(px_of(22), INK_DIM.to_srgba_unmultiplied());
+        assert_eq!(px_of(34), ACCENT.to_srgba_unmultiplied());
+        assert_eq!(bar_levels([0.0, 0.001, 1.0]), [0, 1, 16]);
     }
 
     #[test]
