@@ -2470,6 +2470,9 @@ impl Shared {
                         ""
                     };
                     ui.label(format!("{} filters found{more}", bands.len()));
+                    if let Some(w) = eq::apo_warning(text) {
+                        ui.colored_label(WARN, w);
+                    }
                     if ui
                         .add_enabled(!bands.is_empty(), egui::Button::new("Replace EQ"))
                         .clicked()
