@@ -759,6 +759,7 @@ impl Applier {
             drop_tap(&self.tap, &self.status);
             return Err(e);
         }
+        thread::sleep(tap::default_output_settle());
         // a new tap mostly comes with a new engine, whose fader isn't at the last config's preamp
         let prev = self
             .last_config
@@ -863,6 +864,9 @@ fn sync_spectrum(
     }
 }
 
+/// How long camilladsp may report Running without any IO before it counts as hung.
+const IO_STALL: Duration = Duration::from_secs(3);
+
 const FAST_POLL_MS: u64 = 33;
 const SILENT_POLL_MS: u64 = 250;
 const IDLE_POLL_MS: u64 = 1000;
@@ -915,6 +919,8 @@ fn run(
     // when the engine was spawned or its websocket broke
     let mut silent_since = Instant::now();
     let mut last_restart = Instant::now() - Duration::from_secs(10);
+    // when a running camilladsp last really did IO
+    let mut io_alive = Instant::now();
     // when audio was last above -60 dBFS, so a silent open window drops to 4 Hz polling
     let mut last_audible = Instant::now();
     // whether the previous poll saw audio above -60 dBFS, so any silence->audio transition wakes the UI at once
@@ -948,6 +954,7 @@ fn run(
             pass = 0;
             running = false;
             prev_audible = false;
+            io_alive = Instant::now();
             {
                 let mut st = status.lock().unwrap();
                 st.connected = false;
@@ -1252,6 +1259,19 @@ fn run(
         })();
         let want = analyze.load(Ordering::Relaxed) && running && !failed && polled.is_ok();
         sync_spectrum(&a.tap, &spectrum, want, full);
+        if full {
+            let cdsp = a.tap.lock().unwrap().as_ref().map(|t| t.cdsp);
+            if !running || cdsp.is_none_or(tap::process_runs_io) {
+                io_alive = Instant::now();
+            } else if io_alive.elapsed() >= IO_STALL {
+                io_alive = Instant::now();
+                // its websocket still answers; the dead one makes the loop start a new engine with the last config
+                eprintln!("camilladsp reports Running without any IO, restarting it");
+                if let Some(c) = a.child.lock().unwrap().as_mut() {
+                    let _ = c.kill();
+                }
+            }
+        }
         // not right after an apply: the stop reason may still be the previous run's
         if !failed
             && let Ok(Some((state, reason))) = &polled
@@ -2066,6 +2086,13 @@ mod tests {
             );
         };
         runs_on_new_tap(None);
+        // a hung engine: Running, but the process we watch does no IO
+        let (old, pid) = (tap_uid(), e.child_pid());
+        e.tap.lock().unwrap().as_mut().unwrap().cdsp =
+            tap::process_object(std::process::id() as i32).expect("our process object");
+        thread::sleep(IO_STALL);
+        runs_on_new_tap(old);
+        assert_ne!(e.child_pid(), pid);
         // what the listener does when coreaudiod restarts
         let old = tap_uid();
         tap::COREAUDIO_RESTARTED.store(true, Ordering::SeqCst);

@@ -7,7 +7,8 @@ use std::ffi::{CStr, c_char, c_void};
 use std::mem::{MaybeUninit, size_of};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub type ObjectId = u32;
 type CFTypeRef = *const c_void;
@@ -54,6 +55,8 @@ const UID_TO_DEVICE: u32 = fourcc(b"uidd");
 const PID_TO_PROCESS: u32 = fourcc(b"id2p");
 const PROCESS_LIST: u32 = fourcc(b"prs#");
 const PROCESS_BUNDLE_ID: u32 = fourcc(b"pbid");
+const PROCESS_RUNNING_INPUT: u32 = fourcc(b"piri");
+const PROCESS_RUNNING_OUTPUT: u32 = fourcc(b"piro");
 const NOMINAL_RATE: u32 = fourcc(b"nsrt");
 const TAP_LIST: u32 = fourcc(b"tps#");
 const SERVICE_RESTARTED: u32 = fourcc(b"srst");
@@ -504,6 +507,13 @@ pub fn process_object(pid: i32) -> Option<ObjectId> {
         .filter(|&id| id != 0)
 }
 
+/// Whether `process` is really doing both input and output IO; true when that can't be read.
+pub fn process_runs_io(process: ObjectId) -> bool {
+    [PROCESS_RUNNING_INPUT, PROCESS_RUNNING_OUTPUT]
+        .iter()
+        .all(|&s| get::<u32>(process, s, SCOPE_GLOBAL).unwrap_or(1) != 0)
+}
+
 /// `bundle` is one of `targets` or a helper inside one (e.g. "com.hnc.Discord.helper"), which Electron apps play
 /// their audio from.
 pub fn matches_bundle_id(bundle: &str, targets: &[&str]) -> bool {
@@ -530,6 +540,24 @@ pub static COREAUDIO_RESTARTED: AtomicBool = AtomicBool::new(false);
 pub static PROCESSES_CHANGED: AtomicBool = AtomicBool::new(true);
 /// macOS default output device ('dOut') changed since the UI last read it.
 pub static DEFAULT_OUTPUT_CHANGED: AtomicBool = AtomicBool::new(true);
+/// When the default output last changed, see `default_output_settle`.
+static DEFAULT_OUTPUT_CHANGED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+const DEFAULT_OUTPUT_SETTLE: Duration = Duration::from_millis(500);
+
+pub fn mark_default_output_changed() {
+    *DEFAULT_OUTPUT_CHANGED_AT.lock().unwrap() = Some(Instant::now());
+}
+
+/// How long to still leave camilladsp's devices alone: its AudioUnit moves to a new default output by itself, and
+/// closing it meanwhile deadlocks inside CoreAudio.
+pub fn default_output_settle() -> Duration {
+    DEFAULT_OUTPUT_CHANGED_AT
+        .lock()
+        .unwrap()
+        .map_or(Duration::ZERO, |t| {
+            DEFAULT_OUTPUT_SETTLE.saturating_sub(t.elapsed())
+        })
+}
 
 unsafe extern "C" fn on_service_restarted(
     _id: ObjectId,
@@ -559,6 +587,7 @@ unsafe extern "C" fn on_default_output_changed(
     _addresses: *const PropertyAddress,
     _client: *mut c_void,
 ) -> i32 {
+    mark_default_output_changed();
     DEFAULT_OUTPUT_CHANGED.store(true, Ordering::Release);
     0
 }

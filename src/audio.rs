@@ -100,6 +100,8 @@ pub fn default_output_rate() -> Option<u32> {
 pub fn set_default_output_by_name(target: &str) -> Result<(), String> {
     let id =
         find_output(target)?.ok_or_else(|| format!("No macOS output device named {target}"))?;
+    // ahead of the listener, which can run after the caller has already sent the new config
+    crate::tap::mark_default_output_changed();
     set(
         SYSTEM_OBJECT,
         DEFAULT_OUTPUT,
