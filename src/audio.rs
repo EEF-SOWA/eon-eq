@@ -8,10 +8,10 @@ use std::ffi::c_void;
 
 /// AudioBuffer; an AudioBufferList is a u32 count followed by these (8-byte aligned).
 #[repr(C)]
-struct AudioBuffer {
-    channels: u32,
-    _size: u32,
-    _data: *mut c_void,
+pub(crate) struct AudioBuffer {
+    pub(crate) channels: u32,
+    pub(crate) size: u32,
+    pub(crate) data: *mut c_void,
 }
 
 const DEVICES: u32 = fourcc(b"dev#");

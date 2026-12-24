@@ -1,3 +1,4 @@
+use crate::spectrum::Ring;
 use crate::tap::{self, AggregateSpec, ObjectId, TapDescription, TapDevice, TccStatus};
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -66,6 +67,8 @@ struct SavedConfig {
 
 /// Our live tap and the lock that keeps other CamillaTaps off it. Fields drop in order: the tap goes before the lock.
 struct OwnedTap {
+    /// The analyzer's reader, first so it stops before the tap it reads goes away.
+    spectrum: Option<tap::SpectrumIo>,
     dev: TapDevice,
     lock: File,
 }
@@ -136,6 +139,9 @@ pub struct Engine {
     stop: Arc<AtomicBool>,
     /// Levels at ~60 Hz while the window shows a running engine; everything at ~10 Hz otherwise.
     fast_poll: Arc<AtomicBool>,
+    /// The tapped audio for the spectrum analyzer, filled while `analyze` is set and the engine runs.
+    pub spectrum: Arc<Ring>,
+    analyze: Arc<AtomicBool>,
 }
 
 impl Engine {
@@ -658,7 +664,11 @@ fn apply_tapped(
         if stop.load(Ordering::SeqCst) {
             return Err("quitting".into());
         }
-        *slot = Some(OwnedTap { dev, lock });
+        *slot = Some(OwnedTap {
+            spectrum: None,
+            dev,
+            lock,
+        });
         status.lock().unwrap().tap_active = true;
     }
     // the slot lock is released here: Engine::drop needs it while we wait
@@ -739,6 +749,10 @@ impl Engine {
         self.fast_poll.store(fast, Ordering::Relaxed);
     }
 
+    pub fn set_analyze(&self, on: bool) {
+        self.analyze.store(on, Ordering::Relaxed);
+    }
+
     pub fn start(port: u16, log: PathBuf, mute: bool, exclude_call_apps: bool) -> Engine {
         kill_orphan(&log.with_extension("pid"));
         let (tx, rx) = channel();
@@ -747,6 +761,8 @@ impl Engine {
         let tap = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let fast_poll = Arc::new(AtomicBool::new(false));
+        let spectrum = Arc::new(Ring::new());
+        let analyze = Arc::new(AtomicBool::new(false));
         let (s, c, t, k, f) = (
             status.clone(),
             child.clone(),
@@ -754,7 +770,8 @@ impl Engine {
             stop.clone(),
             fast_poll.clone(),
         );
-        thread::spawn(move || run(port, rx, s, c, t, k, f, log, mute, exclude_call_apps));
+        let scope = (spectrum.clone(), analyze.clone());
+        thread::spawn(move || run(port, rx, s, c, t, k, f, scope, log, mute, exclude_call_apps));
         tx.send(Cmd::RefreshDevices).ok();
         Engine {
             tx,
@@ -763,6 +780,19 @@ impl Engine {
             tap,
             stop,
             fast_poll,
+            spectrum,
+            analyze,
+        }
+    }
+}
+
+/// Starts or stops the analyzer's reader on our tap; a failed start only means no spectrum.
+fn sync_spectrum(tap_slot: &Mutex<Option<OwnedTap>>, ring: &Arc<Ring>, want: bool) {
+    if let Some(t) = tap_slot.lock().unwrap().as_mut() {
+        if !want {
+            t.spectrum = None;
+        } else if t.spectrum.is_none() {
+            t.spectrum = tap::SpectrumIo::start(t.dev.aggregate.id, ring.clone()).ok();
         }
     }
 }
@@ -786,6 +816,7 @@ fn run(
     tap: Arc<Mutex<Option<OwnedTap>>>,
     stop: Arc<AtomicBool>,
     fast_poll: Arc<AtomicBool>,
+    (spectrum, analyze): (Arc<Ring>, Arc<AtomicBool>),
     log: PathBuf,
     mut mute: bool,
     mut exclude_call_apps: bool,
@@ -1143,6 +1174,9 @@ fn run(
             st.underruns = underruns;
             Ok(Some((st.state.clone(), st.stop_reason.clone())))
         })();
+        // the tap mutes the system while anyone reads it, so we only read along with a running camilladsp
+        let want = analyze.load(Ordering::Relaxed) && running && !failed && polled.is_ok();
+        sync_spectrum(&tap, &spectrum, want);
         if !failed
             && let Ok(Some((state, reason))) = &polled
             && poll_action(state, reason, tap_taken) == PollAction::FormatChange
@@ -1671,6 +1705,7 @@ mod tests {
         let log = lock_test_log("forget");
         // id 0 is kAudioObjectUnknown: no real device
         let stale = OwnedTap {
+            spectrum: None,
             lock: lock_tap(&log).unwrap(),
             dev: TapDevice {
                 aggregate: tap::AggregateGuard { id: 0 },

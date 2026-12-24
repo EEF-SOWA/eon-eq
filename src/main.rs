@@ -2,6 +2,7 @@ mod audio;
 mod engine;
 mod eq;
 mod help;
+mod spectrum;
 mod tap;
 mod tray;
 mod usage;
@@ -170,8 +171,10 @@ fn big(text: &str, color: Color32) -> RichText {
     RichText::new(text).font(strong(14.5)).color(color)
 }
 
-const USAGE_TIP: &str = "CPU (100% = one core) and memory of CamillaTap plus its camilladsp, and the load of \
-                         the real-time DSP thread.";
+const USAGE_TIP: &str = "CPU and memory in use on the whole Mac, and the load of camilladsp's real-time DSP \
+                         thread.";
+const ANALYZER_TIP: &str = "Live spectrum behind the curve: the filled area is the sound before the EQ, the line \
+                            after it. Tilted 4.5 dB/octave so music reads flat.";
 const EQ_TIP: &str = "A/B compare (B key). Bypass keeps the preamp so loudness stays matched.";
 const MUTE_TIP: &str = "Toggle mute (M key, 400 ms fade)";
 
@@ -727,6 +730,7 @@ struct Shared {
     /// The menu bar icon exists; without it closing the window quits, since a hidden window couldn't come back.
     has_tray: bool,
     usage: usage::Usage,
+    analyzer: spectrum::Analyzer,
     mode: ViewMode,
     /// Tracked here because eframe doesn't report whether a hidden window is shown again.
     window_visible: bool,
@@ -792,6 +796,7 @@ impl Shared {
             allow_quit: false,
             has_tray: false,
             usage: usage::Usage::default(),
+            analyzer: spectrum::Analyzer::new(),
             mode: ViewMode::Full,
             window_visible: true,
             popover_opened_at: None,
@@ -879,7 +884,9 @@ impl Shared {
     /// and in state Running), the same condition that animates the meters. Start goes fast via the next tick.
     fn sync_poll_rate(&self, engine_running: bool) {
         if let Some(e) = &self.engine {
-            e.set_fast_poll(self.window_visible && self.running && engine_running);
+            let shown = self.window_visible && self.running && engine_running;
+            e.set_fast_poll(shown);
+            e.set_analyze(shown && self.s.analyzer && self.mode == ViewMode::Full);
         }
     }
 
@@ -1636,6 +1643,14 @@ impl Shared {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.menu_button("More", |ui| changed |= self.more_menu(ui));
+                if ui
+                    .add(egui::Button::selectable(self.s.analyzer, "Analyzer"))
+                    .on_hover_text(ANALYZER_TIP)
+                    .clicked()
+                {
+                    self.s.analyzer = !self.s.analyzer;
+                    self.save_soon();
+                }
             });
         });
         changed
@@ -1862,6 +1877,38 @@ impl Shared {
                 selected.is_some_and(|i| self.s.bands[i].on),
             );
             let (curves, s) = (&mut self.curves, &self.s);
+            if s.analyzer && self.analyzer.moving() {
+                let c = curves.get(s);
+                // its own scale, like the meters: full scale at the top, -RANGE_DB at the bottom
+                let at = |x: f32, db: f64| {
+                    let down = (-db as f32 / spectrum::RANGE_DB).clamp(-1.0, 2.0);
+                    pos2(r.left() + x * r.width(), r.top() + down * r.height())
+                };
+                let live = || c.full_x.iter().zip(self.analyzer.db()).zip(&c.full);
+                let pre: Vec<Pos2> = live().map(|((&x, &db), _)| at(x, db as f64)).collect();
+                let under = ui.painter_at(r);
+                under.add(Shape::mesh(wash(
+                    &pre,
+                    r.bottom(),
+                    INK_DIM.gamma_multiply(0.14),
+                )));
+                under.add(Shape::line(
+                    pre,
+                    Stroke::new(1.0, INK_DIM.gamma_multiply(0.35)),
+                ));
+                if !s.mute {
+                    let post = live()
+                        .map(|((&x, &db), p)| {
+                            let eq = if s.bypass { 0.0 } else { p[1] };
+                            at(x, db as f64 + eq + c.pre)
+                        })
+                        .collect();
+                    under.add(Shape::line(
+                        post,
+                        Stroke::new(1.0, INK.gamma_multiply(0.55)),
+                    ));
+                }
+            }
             // clipped to the graph: curves past ±15 dB leave it instead of running along its edge
             ui.painter_at(r).add(Shape::Mesh(
                 self.plot
@@ -2382,11 +2429,17 @@ impl Shared {
         if readout_due(&self.readout, &live, self.readout_at.elapsed()) {
             (self.readout, self.readout_at) = (live, Instant::now());
         }
+        let scope = self.s.analyzer && self.mode == ViewMode::Full;
+        if scope && let Some(e) = &self.engine {
+            let points = &self.curves.get(&self.s).full;
+            self.analyzer.update(&e.spectrum, points, dt);
+        }
         // smooth meters while something is on them; silence and a stopped engine repaint at 10 Hz
-        let moving = self
-            .bars
-            .iter()
-            .any(|(peaks, _)| peaks.iter().any(|&p| p > -60.0));
+        let moving = scope && self.analyzer.moving()
+            || self
+                .bars
+                .iter()
+                .any(|(peaks, _)| peaks.iter().any(|&p| p > -60.0));
         let animate =
             moving && self.window_visible && self.running && st.connected && st.state == "Running";
 
@@ -2612,50 +2665,6 @@ impl Shared {
                 ui.label(job);
             }
         });
-        ui.columns(3, |c| {
-            for (ui, (name, value)) in c.iter_mut().zip(self.usage.stats()) {
-                Frame::new()
-                    .fill(RAISED)
-                    .corner_radius(8)
-                    .inner_margin(Margin::symmetric(8, 6))
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.set_width(ui.available_width());
-                        ui.label(cap(name));
-                        ui.label(RichText::new(value).font(mono(14.0)).color(INK));
-                    })
-                    .response
-                    .on_hover_text(USAGE_TIP);
-            }
-        });
-
-        // a foreign engine keeps its own output, so the pick would do nothing until Start
-        let picker = ui.add_enabled_ui(!self.foreign_attached, |ui| {
-            ui.horizontal(|ui| {
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                ui.label("Output");
-                let outs: Vec<String> = st
-                    .playback_devices
-                    .iter()
-                    .filter(|d| !is_virtual(d))
-                    .cloned()
-                    .collect();
-                let w = ui.available_width();
-                device_combo(
-                    ui,
-                    "pop_pb",
-                    &mut self.s.playback,
-                    &outs,
-                    w,
-                    "Real output that plays the EQ'd audio (speakers, headphones or DAC)",
-                )
-            })
-            .inner
-        });
-        picker.response.on_disabled_hover_text(read_only);
-        if picker.inner {
-            self.pick_output();
-        }
         self.tcc_banner(ui);
         if let Some(hint) = self.virtual_output_hint() {
             ui.label(RichText::new(hint).small().color(WARN));
@@ -2693,31 +2702,28 @@ impl Shared {
             ui.label(RichText::new(&self.note).small().weak());
         }
 
-        Frame::new()
-            .fill(WELL)
-            .corner_radius(8)
-            .inner_margin(Margin::same(6))
-            .show(ui, |ui| {
-                mini_curve(ui, &self.s, &mut self.curves, &mut self.mini_plot)
-            });
-
-        hmeter(
-            ui,
-            "IN",
-            &self.bars[0].0,
-            &self.bars[0].1,
-            &self.hold[0],
-            self.readout[0].0,
-        );
-        hmeter(
-            ui,
-            "OUT",
-            &self.bars[1].0,
-            &self.bars[1].1,
-            &self.hold[1],
-            self.readout[1].0,
-        );
-        self.clip_counter(ui, st, read_only);
+        let (mut bypass, mut mute) = (false, false);
+        ui.columns(2, |c| {
+            let size = Vec2::new(c[0].available_width(), 34.0);
+            bypass = c[0]
+                .vertical_centered_justified(|ui| ui.add(eq_button(self.s.bypass, size)))
+                .inner
+                .on_hover_text(EQ_TIP)
+                .clicked();
+            let m = mute_button(self.s.mute, size);
+            mute = c[1]
+                .vertical_centered_justified(|ui| ui.add_enabled(!self.foreign_attached, m))
+                .inner
+                .on_hover_text(MUTE_TIP)
+                .on_disabled_hover_text(read_only)
+                .clicked();
+        });
+        if bypass {
+            self.toggle_bypass();
+        }
+        if mute && !self.foreign_attached {
+            self.toggle_mute();
+        }
 
         let names: Vec<String> = self.s.presets.keys().cloned().collect();
         if names.is_empty() {
@@ -2757,27 +2763,84 @@ impl Shared {
             }
         }
 
-        let (mut bypass, mut mute) = (false, false);
-        ui.columns(2, |c| {
-            let size = Vec2::new(c[0].available_width(), 34.0);
-            bypass = c[0]
-                .vertical_centered_justified(|ui| ui.add(eq_button(self.s.bypass, size)))
-                .inner
-                .on_hover_text(EQ_TIP)
-                .clicked();
-            let m = mute_button(self.s.mute, size);
-            mute = c[1]
-                .vertical_centered_justified(|ui| ui.add_enabled(!self.foreign_attached, m))
-                .inner
-                .on_hover_text(MUTE_TIP)
-                .on_disabled_hover_text(read_only)
-                .clicked();
+        Frame::new()
+            .fill(WELL)
+            .corner_radius(8)
+            .inner_margin(Margin::same(6))
+            .show(ui, |ui| {
+                mini_curve(ui, &self.s, &mut self.curves, &mut self.mini_plot)
+            });
+
+        hmeter(
+            ui,
+            "IN",
+            &self.bars[0].0,
+            &self.bars[0].1,
+            &self.hold[0],
+            self.readout[0].0,
+        );
+        hmeter(
+            ui,
+            "OUT",
+            &self.bars[1].0,
+            &self.bars[1].1,
+            &self.hold[1],
+            self.readout[1].0,
+        );
+        self.clip_counter(ui, st, read_only);
+
+        let tip = format!("{USAGE_TIP}\n{}", self.usage.app_line());
+        ui.columns(3, |c| {
+            for (ui, (name, value, fill)) in c.iter_mut().zip(self.usage.gauges()) {
+                Frame::new()
+                    .fill(RAISED)
+                    .corner_radius(8)
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.set_width(ui.available_width());
+                        ui.label(cap(name));
+                        ui.label(RichText::new(value).font(mono(12.5)).color(INK));
+                        let (bar, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 3.0),
+                            Sense::hover(),
+                        );
+                        let lit = Rect::from_min_size(bar.min, Vec2::new(bar.width() * fill, 3.0));
+                        ui.painter().rect_filled(bar, 1.0, WELL);
+                        ui.painter()
+                            .rect_filled(lit, 1.0, if fill >= 0.9 { ERR } else { INK });
+                    })
+                    .response
+                    .on_hover_text(&tip);
+            }
         });
-        if bypass {
-            self.toggle_bypass();
-        }
-        if mute && !self.foreign_attached {
-            self.toggle_mute();
+
+        // a foreign engine keeps its own output, so the pick would do nothing until Start
+        let picker = ui.add_enabled_ui(!self.foreign_attached, |ui| {
+            ui.horizontal(|ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                ui.label("Output");
+                let outs: Vec<String> = st
+                    .playback_devices
+                    .iter()
+                    .filter(|d| !is_virtual(d))
+                    .cloned()
+                    .collect();
+                let w = ui.available_width();
+                device_combo(
+                    ui,
+                    "pop_pb",
+                    &mut self.s.playback,
+                    &outs,
+                    w,
+                    "Real output that plays the EQ'd audio (speakers, headphones or DAC)",
+                )
+            })
+            .inner
+        });
+        picker.response.on_disabled_hover_text(read_only);
+        if picker.inner {
+            self.pick_output();
         }
     }
 

@@ -152,6 +152,8 @@ pub struct Settings {
     pub follow_default_output: bool,
     /// FaceTime, Zoom and other call apps bypass the tap (and the EQ).
     pub exclude_call_apps: bool,
+    /// Draw the live spectrum behind the response curve.
+    pub analyzer: bool,
     pub presets: BTreeMap<String, Preset>,
     pub preset: String,
 }
@@ -191,6 +193,7 @@ impl Default for Settings {
             start_hidden: false,
             follow_default_output: true,
             exclude_call_apps: true,
+            analyzer: true,
             presets: BTreeMap::new(),
             preset: String::new(),
         }

@@ -76,8 +76,23 @@ pub fn dbfs_line(st: &Status) -> String {
     )
 }
 
-/// 20x20 RGBA: three EQ bars, plus a red badge dot for warnings. Larger icons widen the status item behind the notch.
-fn icon_rgba(state: IconState) -> Vec<u8> {
+const ICON_W: usize = 38;
+const ICON_H: usize = 20;
+
+/// Gauge fills as lit rows of the 16 px meters; any load lights at least one.
+fn bar_levels(fills: [f32; 3]) -> [u8; 3] {
+    fills.map(|fill| {
+        if fill > 0.0 {
+            (fill * 16.0).round().max(1.0) as u8
+        } else {
+            0
+        }
+    })
+}
+
+/// 38x20 RGBA: the EQ glyph (three bars, plus a red badge dot for warnings), then CPU, RAM and DSP meters.
+/// Kept narrow so the status item doesn't end up behind the notch.
+fn icon_rgba(state: IconState, levels: [u8; 3]) -> Vec<u8> {
     const N: usize = 20;
     let bar = if state == IconState::EqOn {
         ACCENT
@@ -86,7 +101,7 @@ fn icon_rgba(state: IconState) -> Vec<u8> {
     };
     // (x range, top row); all bars end at row 18
     let bars = [(2..6, 8), (8..12, 3), (14..18, 11)];
-    let mut px = vec![0u8; N * N * 4];
+    let mut px = vec![0u8; ICON_W * ICON_H * 4];
     for y in 0..N {
         for x in 0..N {
             let mut c = bars
@@ -104,15 +119,35 @@ fn icon_rgba(state: IconState) -> Vec<u8> {
                 }
             }
             if let Some(c) = c {
-                px[(y * N + x) * 4..][..4].copy_from_slice(&c.to_srgba_unmultiplied());
+                px[(y * ICON_W + x) * 4..][..4].copy_from_slice(&c.to_srgba_unmultiplied());
+            }
+        }
+    }
+    // mid grey reads on a dark and on a light menu bar alike
+    for (i, (level, fill)) in levels
+        .into_iter()
+        .zip([INK_DIM, INK_DIM, ACCENT])
+        .enumerate()
+    {
+        let fill = if level >= 15 { ERR } else { fill };
+        let x0 = 22 + i * 6;
+        for y in 2..18 {
+            let c = if y >= 18 - usize::from(level) {
+                fill
+            } else {
+                INK_DIM.gamma_multiply(0.3)
+            };
+            for x in x0..x0 + 4 {
+                px[(y * ICON_W + x) * 4..][..4].copy_from_slice(&c.to_srgba_unmultiplied());
             }
         }
     }
     px
 }
 
-fn icon(state: IconState) -> Icon {
-    Icon::from_rgba(icon_rgba(state), 20, 20).expect("20x20 RGBA")
+fn icon(state: IconState, levels: [u8; 3]) -> Icon {
+    let rgba = icon_rgba(state, levels);
+    Icon::from_rgba(rgba, ICON_W as u32, ICON_H as u32).expect("38x20 RGBA")
 }
 
 /// Sets text/checked/enabled only when they differ, so an idle menu costs no AppKit calls.
@@ -131,6 +166,7 @@ fn set_check(item: &CheckMenuItem, checked: bool) {
 struct Items {
     status: MenuItem,
     usage: MenuItem,
+    app: MenuItem,
     dbfs: MenuItem,
     presets: Vec<(String, CheckMenuItem)>,
     eq: CheckMenuItem,
@@ -140,8 +176,8 @@ struct Items {
 
 pub struct Tray {
     icon: TrayIcon,
-    shown: IconState,
-    title: String,
+    shown: (IconState, [u8; 3]),
+    tooltip: String,
     /// Preset names: the menu is rebuilt when they change.
     layout: Vec<String>,
     items: Items,
@@ -149,13 +185,13 @@ pub struct Tray {
 
 impl Tray {
     pub fn new() -> Result<Tray, String> {
-        let shown = IconState::Warning;
+        let shown = (IconState::Warning, [0; 3]);
         // the handler runs while AppKit still dispatches the press, so Control is read from that very event
         TrayIconEvent::set_event_handler(Some(|ev| {
             CLICKS.lock().unwrap().record(ev, control_held)
         }));
         let icon = TrayIconBuilder::new()
-            .with_icon(icon(shown))
+            .with_icon(icon(shown.0, shown.1))
             .with_tooltip("CamillaTap")
             // left click opens the popover window; right click keeps the native menu
             .with_menu_on_left_click(false)
@@ -165,14 +201,13 @@ impl Tray {
         if let Some(item) = icon.ns_status_item() {
             let item = &*item as *const _ as *mut c_void;
             redirect_ax_press(item);
-            use_small_font(item);
         }
         let (menu, items) = build_menu(&[]);
         icon.set_menu(Some(Box::new(menu)));
         Ok(Tray {
             icon,
             shown,
-            title: String::new(),
+            tooltip: String::new(),
             layout: Vec::new(),
             items,
         })
@@ -201,18 +236,20 @@ impl Tray {
             !st.error.is_empty(),
             tcc_ok,
         );
-        if state != self.shown {
-            let _ = self.icon.set_icon(Some(icon(state)));
-            self.shown = state;
+        let shown = (state, bar_levels(usage.gauges().map(|g| g.2)));
+        if shown != self.shown {
+            let _ = self.icon.set_icon(Some(icon(shown.0, shown.1)));
+            self.shown = shown;
         }
-        let title = usage.title();
-        if title != self.title {
-            self.icon.set_title(Some(&title));
-            self.title = title;
+        let tooltip = usage.line();
+        if tooltip != self.tooltip {
+            let _ = self.icon.set_tooltip(Some(&tooltip));
+            self.tooltip = tooltip;
         }
         let i = &self.items;
         set_text(&i.status, &status_line(st, running));
         set_text(&i.usage, &usage.line());
+        set_text(&i.app, &usage.app_line());
         set_text(&i.dbfs, &dbfs_line(st));
         for (name, item) in &i.presets {
             set_check(item, *name == s.preset);
@@ -290,6 +327,7 @@ fn build_menu(presets: &[String]) -> (Menu, Items) {
     let items = Items {
         status: MenuItem::new("Starting…", false, None),
         usage: MenuItem::new(Usage::default().line(), false, None),
+        app: MenuItem::new(Usage::default().app_line(), false, None),
         dbfs: MenuItem::new(dbfs_line(&Status::default()), false, None),
         presets: presets
             .iter()
@@ -306,6 +344,7 @@ fn build_menu(presets: &[String]) -> (Menu, Items) {
     let sep = PredefinedMenuItem::separator;
     let _ = menu.append(&items.status);
     let _ = menu.append(&items.usage);
+    let _ = menu.append(&items.app);
     let _ = menu.append(&items.dbfs);
     let _ = menu.append(&sep());
     if !items.presets.is_empty() {
@@ -560,34 +599,6 @@ fn redirect_ax_press(item: *mut c_void) {
     }
 }
 
-/// Gives the NSStatusItem `item`'s button a font small enough for three rows, with equal-width digits.
-fn use_small_font(item: *mut c_void) {
-    type SendFont = unsafe extern "C" fn(*mut c_void, *mut c_void, f64, f64) -> *mut c_void;
-    type SendPtr = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
-    // NSFontWeightMedium
-    const MEDIUM: f64 = 0.23;
-    // SAFETY: objc_msgSend is called through the exact signatures of button,
-    // monospacedDigitSystemFontOfSize:weight: and setFont:
-    unsafe {
-        let send0: Send0 = std::mem::transmute::<unsafe extern "C" fn(), Send0>(objc_msgSend);
-        let send_font: SendFont =
-            std::mem::transmute::<unsafe extern "C" fn(), SendFont>(objc_msgSend);
-        let send_ptr: SendPtr =
-            std::mem::transmute::<unsafe extern "C" fn(), SendPtr>(objc_msgSend);
-        let button = send0(item, sel_registerName(c"button".as_ptr()));
-        if button.is_null() {
-            return;
-        }
-        let font = send_font(
-            objc_getClass(c"NSFont".as_ptr()),
-            sel_registerName(c"monospacedDigitSystemFontOfSize:weight:".as_ptr()),
-            8.0,
-            MEDIUM,
-        );
-        send_ptr(button, sel_registerName(c"setFont:".as_ptr()), font);
-    }
-}
-
 /// Brings the app to the front; an LSUIElement app isn't activated by showing its window.
 pub fn activate_app() {
     type SendBool = unsafe extern "C" fn(*mut c_void, *mut c_void, bool);
@@ -820,17 +831,39 @@ mod tests {
     }
 
     #[test]
-    fn icons_are_20px_rgba_with_a_red_badge_only_when_warning() {
+    fn icons_are_38x20_rgba_with_a_red_badge_only_when_warning() {
         let red = |px: &[u8]| {
             px.chunks(4)
                 .any(|p| p[..3] == ERR.to_srgba_unmultiplied()[..3] && p[3] == 255)
         };
         for state in [IconState::EqOn, IconState::Bypassed, IconState::Warning] {
-            let px = icon_rgba(state);
-            assert_eq!(px.len(), 20 * 20 * 4);
+            let px = icon_rgba(state, [0; 3]);
+            assert_eq!(px.len(), 38 * 20 * 4);
             assert!(px.chunks(4).any(|p| p[3] == 255), "{state:?} is blank");
             assert_eq!(red(&px), state == IconState::Warning);
         }
+    }
+
+    #[test]
+    fn meters_fill_from_the_bottom_and_turn_red_when_nearly_full() {
+        let px = icon_rgba(IconState::EqOn, [0, 16, 15]);
+        let at = |x: usize, y: usize| px[(y * ICON_W + x) * 4..][..4].to_vec();
+        let track = INK_DIM.gamma_multiply(0.3).to_srgba_unmultiplied().to_vec();
+        let red = ERR.to_srgba_unmultiplied().to_vec();
+        for y in 0..ICON_H {
+            let inside = (2..18).contains(&y);
+            let or_clear = |c: &[u8]| if inside { c.to_vec() } else { vec![0; 4] };
+            assert_eq!(at(22, y), or_clear(&track), "empty, row {y}");
+            assert_eq!(at(28, y), or_clear(&red), "full, row {y}");
+        }
+        assert_eq!(at(34, 2), track);
+        assert_eq!(at(37, 3), red);
+        assert_eq!(at(26, 10), [0; 4]);
+        let low = icon_rgba(IconState::EqOn, [14, 0, 14]);
+        let px_of = |x: usize| low[(17 * ICON_W + x) * 4..][..4].to_vec();
+        assert_eq!(px_of(22), INK_DIM.to_srgba_unmultiplied());
+        assert_eq!(px_of(34), ACCENT.to_srgba_unmultiplied());
+        assert_eq!(bar_levels([0.0, 0.001, 1.0]), [0, 1, 16]);
     }
 
     #[test]
