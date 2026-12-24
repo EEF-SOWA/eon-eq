@@ -524,6 +524,71 @@ fn apo_slope(t: &[&str]) -> Option<f64> {
     n.parse().ok().filter(|v: &f64| v.is_finite() && *v > 0.0)
 }
 
+/// Where ON or OFF stands in the words of a `Filter` line; None for any other line.
+fn apo_state(t: &[&str]) -> Option<usize> {
+    let pos = t.iter().position(|w| *w == "ON" || *w == "OFF")?;
+    t[0].starts_with("Filter").then_some(pos)
+}
+
+/// The band of a `Filter` line with its ON or OFF at `pos`; None if the type or frequency can't be used.
+fn apo_filter(t: &[&str], pos: usize) -> Option<Band> {
+    let code = t.get(pos + 1).copied().unwrap_or("");
+    let kind = match code {
+        "PK" | "PEQ" | "Modal" => Kind::Peaking,
+        "LS" | "LSC" | "LSQ" => Kind::Lowshelf,
+        "HS" | "HSC" | "HSQ" => Kind::Highshelf,
+        "LP" | "LPQ" => Kind::Lowpass,
+        "HP" | "HPQ" => Kind::Highpass,
+        _ => return None,
+    };
+    let val = |key: &str| {
+        t.iter()
+            .position(|w| *w == key)
+            .and_then(|i| t.get(i + 1))
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+    };
+    let mut freq = val("Fc")?;
+    let gain = val("Gain").unwrap_or(0.0);
+    let q = if matches!(kind, Kind::Lowshelf | Kind::Highshelf) {
+        // the gain the band will run at, so slope and corner fit it
+        let g = gain.clamp(GAIN_MIN, GAIN_MAX);
+        let corner = matches!(code, "LS" | "HS");
+        let q = apo_slope(&t[pos + 2..])
+            .map(|db| shelf_q(g, db / 12.0))
+            .or_else(|| val("Q"))
+            .filter(|q| q.is_finite() && *q > 0.0);
+        // LS/HS give the corner frequency, except in their bare form
+        if let (true, Some(q)) = (corner, q) {
+            let ratio = shelf_corner_ratio(g, q.clamp(Q_MIN, Q_MAX));
+            if kind == Kind::Lowshelf {
+                freq *= ratio;
+            } else {
+                freq /= ratio;
+            }
+        }
+        // the ratio can overflow a huge Fc; inf would be saved as null
+        if !freq.is_finite() {
+            return None;
+        }
+        // Equalizer APO's default slope; it ignores "BW Oct" on shelves
+        q.unwrap_or_else(|| shelf_q(g, 0.9))
+    } else {
+        // "BW Oct N" → Q = sqrt(2^N) / (2^N - 1)
+        val("Q")
+            .or_else(|| val("Oct").map(|n| 2f64.powf(n).sqrt() / (2f64.powf(n) - 1.0)))
+            .filter(|q| q.is_finite())
+            .unwrap_or(0.707)
+    };
+    Some(Band {
+        on: t[pos] == "ON",
+        kind,
+        freq,
+        gain,
+        q,
+    })
+}
+
 /// Parses Equalizer APO lines.
 /// Returns the bands and the preamp line if present.
 pub fn parse_apo(text: &str) -> (Vec<Band>, Option<f64>) {
@@ -538,69 +603,52 @@ pub fn parse_apo(text: &str) -> (Vec<Band>, Option<f64>) {
                 .filter(|v: &f64| v.is_finite());
             continue;
         }
-        let Some(pos) = t.iter().position(|w| *w == "ON" || *w == "OFF") else {
-            continue;
-        };
-        if !t[0].starts_with("Filter") {
-            continue;
+        if let Some(band) = apo_state(&t).and_then(|pos| apo_filter(&t, pos)) {
+            bands.push(band);
         }
-        let code = t.get(pos + 1).copied().unwrap_or("");
-        let kind = match code {
-            "PK" | "PEQ" | "Modal" => Kind::Peaking,
-            "LS" | "LSC" | "LSQ" => Kind::Lowshelf,
-            "HS" | "HSC" | "HSQ" => Kind::Highshelf,
-            "LP" | "LPQ" => Kind::Lowpass,
-            "HP" | "HPQ" => Kind::Highpass,
-            _ => continue,
-        };
-        let val = |key: &str| {
-            t.iter()
-                .position(|w| *w == key)
-                .and_then(|i| t.get(i + 1))
-                .and_then(|v| v.parse::<f64>().ok())
-                .filter(|v| v.is_finite())
-        };
-        let Some(mut freq) = val("Fc") else { continue };
-        let gain = val("Gain").unwrap_or(0.0);
-        let q = if matches!(kind, Kind::Lowshelf | Kind::Highshelf) {
-            // the gain the band will run at, so slope and corner fit it
-            let g = gain.clamp(GAIN_MIN, GAIN_MAX);
-            let corner = matches!(code, "LS" | "HS");
-            let q = apo_slope(&t[pos + 2..])
-                .map(|db| shelf_q(g, db / 12.0))
-                .or_else(|| val("Q"))
-                .filter(|q| q.is_finite() && *q > 0.0);
-            // LS/HS give the corner frequency, except in their bare form
-            if let (true, Some(q)) = (corner, q) {
-                let ratio = shelf_corner_ratio(g, q.clamp(Q_MIN, Q_MAX));
-                if kind == Kind::Lowshelf {
-                    freq *= ratio;
-                } else {
-                    freq /= ratio;
-                }
-            }
-            // the ratio can overflow a huge Fc; inf would be saved as null
-            if !freq.is_finite() {
-                continue;
-            }
-            // Equalizer APO's default slope; it ignores "BW Oct" on shelves
-            q.unwrap_or_else(|| shelf_q(g, 0.9))
-        } else {
-            // "BW Oct N" → Q = sqrt(2^N) / (2^N - 1)
-            val("Q")
-                .or_else(|| val("Oct").map(|n| 2f64.powf(n).sqrt() / (2f64.powf(n) - 1.0)))
-                .filter(|q| q.is_finite())
-                .unwrap_or(0.707)
-        };
-        bands.push(Band {
-            on: t[pos] == "ON",
-            kind,
-            freq,
-            gain,
-            q,
-        });
     }
     (bands, preamp)
+}
+
+/// What `parse_apo` loses from `text`, as a sentence for the import window; None if the sound is unaffected.
+pub fn apo_warning(text: &str) -> Option<String> {
+    let mut skipped = 0;
+    let mut per_channel = false;
+    for line in text.lines() {
+        let t: Vec<&str> = line.split_whitespace().collect();
+        if let Some(pos) = apo_state(&t) {
+            // REW exports its empty slots as "ON None"
+            let empty = t.get(pos + 1) == Some(&"None");
+            if t[pos] == "ON" && !empty && apo_filter(&t, pos).is_none() {
+                skipped += 1;
+            }
+        } else if let Some((command, args)) = line.split_once(':') {
+            match command.trim().to_ascii_lowercase().as_str() {
+                "graphiceq" | "convolution" | "delay" | "copy" | "include"
+                | "loudnesscorrection" | "vstplugin" => skipped += 1,
+                "channel" => {
+                    let args = args.to_ascii_lowercase();
+                    let has = |name: &str| args.split_whitespace().any(|c| c == name);
+                    // left and right together are every channel this app has
+                    per_channel |=
+                        !(has("all") || (has("l") || has("1")) && (has("r") || has("2")));
+                }
+                _ => {}
+            }
+        }
+    }
+    let lines = match skipped {
+        1 => "1 unsupported line was skipped".to_string(),
+        n => format!("{n} unsupported lines were skipped"),
+    };
+    match (skipped > 0, per_channel) {
+        (false, false) => None,
+        (true, false) => Some(format!("{lines}.")),
+        (false, true) => Some("Per-channel filters will apply to both channels.".to_string()),
+        (true, true) => Some(format!(
+            "{lines}, and per-channel filters will apply to both channels."
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -913,6 +961,58 @@ mod tests {
         let (bands, preamp) = parse_apo(&text);
         assert_eq!(bands, s.bands);
         assert_eq!(preamp, Some(effective_preamp(&s)));
+    }
+
+    #[test]
+    fn apo_warning_names_what_the_import_loses() {
+        let warns = |text: &str, want: &str| {
+            assert_eq!(apo_warning(text).as_deref(), Some(want), "{text}");
+        };
+        let (l, r) = (
+            "Channel: L\nFilter 1: ON PK Fc 100 Hz Gain -3 dB Q 1\n",
+            "Channel: R\nFilter 2: ON PK Fc 100 Hz Gain -5 dB Q 1\n",
+        );
+        let both = "Per-channel filters will apply to both channels.";
+        warns(&format!("{l}{r}"), both);
+        warns(&format!("{l}Channel: all\n"), both);
+        let one = "1 unsupported line was skipped.";
+        for line in [
+            "Filter 1: ON NO Fc 50 Hz",
+            "Filter 1: ON PK Fc x Hz Gain 1 dB Q 1",
+            "Filter 1: ON LS 6dB Fc 1e308 Hz Gain 12 dB",
+            "GraphicEQ: 25 0; 40 -1.5",
+            "  Include:other.txt",
+        ] {
+            warns(line, one);
+        }
+        warns(
+            "Filter 1: ON AP Fc 50 Hz Q 1\nDelay: 5 ms",
+            "2 unsupported lines were skipped.",
+        );
+        warns(
+            &format!("{l}{r}Filter 3: ON BP Fc 50 Hz"),
+            "1 unsupported line was skipped, and per-channel filters will apply to both channels.",
+        );
+    }
+
+    #[test]
+    fn apo_warning_is_quiet_when_nothing_is_lost() {
+        for text in [
+            "",
+            "Filter 1: OFF NO Fc 50 Hz",
+            "Filter 1: ON  None",
+            "# GraphicEQ: 25 0\n\nFilter Settings file\nNotes: bright\nDevice: all\nChannel: all",
+            "Channel: L R\nFilter 1: ON PK Fc 100 Hz Gain -3 dB Q 1",
+            "Preamp: -6.4 dB\nFilter 1: ON LSC Fc 105 Hz Gain 5.5 dB Q 0.70\n\
+             Filter 2: ON PK Fc 2100 Hz Gain -3.1 dB Q 1.41\nFilter 3: ON HSC Fc 10000 Hz Gain 2 dB Q 0.70",
+        ] {
+            assert_eq!(apo_warning(text), None, "{text}");
+        }
+        let mut s = Settings::default();
+        for (b, kind) in s.bands.iter_mut().zip(Kind::ALL) {
+            (b.on, b.kind) = (true, kind);
+        }
+        assert_eq!(apo_warning(&to_apo(&s)), None);
     }
 
     #[test]
