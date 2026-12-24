@@ -1183,6 +1183,12 @@ impl IoProcGuard {
         self.started = true;
         Ok(())
     }
+
+    pub fn restart(&mut self) -> Result<(), String> {
+        // SAFETY: our device and IOProc id
+        unsafe { AudioDeviceStop(self.device, self.id) };
+        self.start()
+    }
 }
 
 impl Drop for IoProcGuard {

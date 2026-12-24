@@ -16,7 +16,8 @@ Baseline measured on `5b44756` (`dist/CamillaTap.app` rebuilt & signed):
 **구현함 (2026-12-24).** 아래 계획과 다른 점: C++ libASPL과 `camilladsp` 대신 Rust 드라이버(`driver/`)와 내장 엔진(`src/driver.rs`, `src/native.rs`)을 쓴다. heartbeat 대신 드라이버가 앱 프로세스의 종료를 감시한다. BOOM, 버퍼 128에서 앱 전체 12.1 ms(탭은 53.7 ms).
 
 남은 확인:
-- [ ] 드라이버 0.1.2 설치(`driver/install.sh`) 뒤 `kill -9`와 재실행을 반복해 coreaudiod 로그에 `Buffer was already registered`가 안 남는지. 0.1.1은 앱이 두 번째 시도로 피해 간다
+- [x] 드라이버 0.1.2: 장치를 돌려받고 0.5초 뒤에 치운다(동시에 치우면 coreaudiod가 멈춘 적이 있음). `kill -9` 뒤 재실행 20회, 종료 6회, 출력 전환, 레이트 변경, 저지연 끄고 켜기 3회 모두 소리 나고 `already registered` 0건
+- [ ] 며칠 써 보고 문제없으면 `camilladsp` 엔진 제거(`src/engine.rs`의 제어 코드, `src/engine_check.rs`, `tungstenite`, 설정 파일 생성)
 - [ ] 1시간 재생, 잠자기 복귀, 블루투스, BOOM 케이블 뽑기, 영상 싱크, 통화 에코
 - [ ] 저지연 모드에서 통화 앱 제외가 안 된다. 통화 중에만 탭으로 바꿀지 결정
 

@@ -21,5 +21,9 @@ fi
 if [ "${1:-}" != "-u" ]; then
   sudo mv "$NEW" "$DEST" || { [ ! -d "$OLD" ] || sudo mv "$OLD" "$DEST"; exit 1; }
 fi
+OLD_PID=$(pgrep -x coreaudiod || true)
 sudo killall coreaudiod
+sleep 2
+# one that hangs ignores the polite way; macOS starts a new one by itself
+[ "$(pgrep -x coreaudiod || true)" != "$OLD_PID" ] || sudo killall -9 coreaudiod
 echo "done"

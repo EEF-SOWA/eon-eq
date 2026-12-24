@@ -21,11 +21,11 @@ const BUNDLE_ID: &str = "dev.local.camillatap.driver";
 /// What its devices run at.
 pub const RATES: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
 /// The driver's own property: the latency in frames to report, or empty to remove the devices.
-const ACTIVE: u32 = fourcc(b"eqon");
+// 0.1.1 called it 'eqon': that driver could hang the audio server, so it must not be found
+const ACTIVE: u32 = fourcc(b"lend");
 const VOLUME: u32 = fourcc(b"vmvc");
 const MUTE: u32 = fourcc(b"mute");
 const APPEAR: Duration = Duration::from_secs(2);
-const DISAPPEAR: Duration = Duration::from_millis(500);
 /// How long after we set the real volume its notifications are only echoes of that.
 const ECHO: Duration = Duration::from_millis(300);
 /// Closer volumes are the same: a device rounds what it's set to.
@@ -34,20 +34,22 @@ const SAME_VOLUME: f32 = 0.004;
 /// The virtual output and the real one it stands for, 0 while there is no `Route`.
 static VIRTUAL: AtomicU32 = AtomicU32::new(0);
 static REAL: AtomicU32 = AtomicU32::new(0);
+/// This process has had the devices, so any that are there now are its own.
+static HELD: AtomicBool = AtomicBool::new(false);
+/// `permitted` has the devices for a moment, so that macOS asks for the permission.
+static ASKING: AtomicBool = AtomicBool::new(false);
 /// When the virtual output's volume last went to the real one.
 static VOLUME_SENT: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// The driver's plug-in object, None when it isn't installed.
+/// The driver's plug-in object, None when it isn't installed or too old.
 pub fn installed() -> Option<ObjectId> {
-    tap::plugin_by_bundle_id(BUNDLE_ID)
+    tap::plugin_by_bundle_id(BUNDLE_ID).filter(|&id| tap::get_string(id, ACTIVE).is_some())
 }
 
 /// Whether the loopback can be read. macOS asks for the Microphone permission the first time, on another thread;
 /// without it the loopback is silent.
 pub fn permitted() -> bool {
     static ASKED: AtomicBool = AtomicBool::new(false);
-    // its devices are the app's only ones, so the engine waits until they are gone
-    static ASKING: AtomicBool = AtomicBool::new(false);
     let status = tap::microphone_preflight();
     if status == TccStatus::Unknown && !ASKED.swap(true, Ordering::Relaxed) {
         ASKING.store(true, Ordering::Release);
@@ -58,6 +60,7 @@ pub fn permitted() -> bool {
             {
                 let _ = io.start();
             }
+            wait_while(there);
             ASKING.store(false, Ordering::Release);
         });
     }
@@ -74,6 +77,25 @@ pub fn real_output(id: ObjectId) -> ObjectId {
     }
 }
 
+/// Waits until the devices are gone, which the driver does half a second after they were given up. Creating a tap or
+/// an aggregate device meanwhile could hang the audio server.
+pub fn wait_until_gone() {
+    wait_while(|| ASKING.load(Ordering::Acquire) || there());
+}
+
+fn there() -> bool {
+    [OUTPUT_UID, LOOPBACK_UID]
+        .iter()
+        .any(|uid| tap::device_by_uid(uid).is_some())
+}
+
+fn wait_while(busy: impl Fn() -> bool) {
+    let t = Instant::now();
+    while busy() && t.elapsed() < APPEAR {
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The driver's two devices, there until this is dropped or the app is gone.
 pub struct Devices {
     plugin: ObjectId,
@@ -84,7 +106,12 @@ pub struct Devices {
 impl Devices {
     pub fn on() -> Result<Devices, String> {
         let plugin = installed().ok_or("CamillaTap.driver isn't installed")?;
+        if !HELD.load(Ordering::Acquire) {
+            // those of an app that just died: their buffers may be gone, and the next ones are new
+            wait_while(there);
+        }
         tap::set_text(plugin, ACTIVE, "0")?;
+        HELD.store(true, Ordering::Release);
         // from here on dropping it switches them off again
         let mut devices = Devices {
             plugin,
@@ -134,15 +161,6 @@ impl Devices {
 impl Drop for Devices {
     fn drop(&mut self) {
         let _ = tap::set_text(self.plugin, ACTIVE, "");
-        // or the next `on` finds these on their way out
-        let t = Instant::now();
-        while [OUTPUT_UID, LOOPBACK_UID]
-            .iter()
-            .any(|uid| tap::device_by_uid(uid).is_some())
-            && t.elapsed() < DISAPPEAR
-        {
-            thread::sleep(Duration::from_millis(5));
-        }
     }
 }
 

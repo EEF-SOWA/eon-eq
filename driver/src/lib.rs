@@ -6,8 +6,9 @@ mod ring;
 
 use ring::Ring;
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 type Id = u32;
 type CfRef = *const c_void;
@@ -30,8 +31,8 @@ const OUT_UID: &str = "dev.local.camillatap.out";
 const IN_UID: &str = "dev.local.camillatap.loopback";
 
 /// On the plug-in object, a CFString: the latency in frames the output device should report, or empty to remove the
-/// devices.
-const ACTIVE: u32 = cc(b"eqon");
+/// devices. It was 'eqon' in 0.1.1, which could hang the audio server.
+const ACTIVE: u32 = cc(b"lend");
 
 const SCOPE_GLOBAL: u32 = cc(b"glob");
 const SCOPE_INPUT: u32 = cc(b"inpt");
@@ -234,26 +235,71 @@ fn owner_changed() {
     });
 }
 
+/// How long the devices stay after they were given up. The app's aggregate device goes at the same moment, and the
+/// audio server hangs for good when it takes down both at once. Taking them again in this time keeps them.
+const LINGER: Duration = Duration::from_millis(500);
+
+/// Counts the times the devices were taken or given up; held while `owner` changes.
+static LEASE: Mutex<u64> = Mutex::new(0);
+/// Process whose exit a thread waits for.
+static WATCHED: AtomicI32 = AtomicI32::new(0);
+
 fn disown(pid: i32) {
-    let was = STATE
-        .owner
-        .compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire);
-    if was.is_ok() {
-        log(
-            c"CamillaTap driver: devices gone, owner was %d (%d)",
-            pid,
-            0,
-        );
-        owner_changed();
+    let mut lease = LEASE.lock().unwrap();
+    if STATE.owner.load(Ordering::Acquire) != pid {
+        return;
     }
+    *lease += 1;
+    let mine = *lease;
+    std::thread::spawn(move || {
+        std::thread::sleep(LINGER);
+        let lease = LEASE.lock().unwrap();
+        if *lease == mine {
+            STATE.owner.store(0, Ordering::Release);
+            log(
+                c"CamillaTap driver: devices gone, owner was %d (%d)",
+                pid,
+                0,
+            );
+            owner_changed();
+        }
+    });
+}
+
+/// Starts over with devices nobody has seen yet; only while none exist.
+fn new_generation() {
+    for clock in &STATE.clocks {
+        // the last owner may have died half way through a rate change
+        clock.set_rate(STATE.target.load(Ordering::Relaxed));
+    }
+    for running in &STATE.running {
+        running.store(0, Ordering::Relaxed);
+    }
+    GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
 /// Publishes the devices for as long as process `pid` lives. A process that can't be watched gets none, because its
 /// death would leave the Mac playing into silence.
 fn own(pid: i32) -> i32 {
-    if STATE.owner.load(Ordering::Acquire) == pid {
-        return OK;
+    let mut lease = LEASE.lock().unwrap();
+    if WATCHED.load(Ordering::Acquire) != pid && !watch(pid) {
+        return ILLEGAL;
     }
+    *lease += 1;
+    let was = STATE.owner.load(Ordering::Acquire);
+    if was == 0 {
+        new_generation();
+    }
+    STATE.owner.store(pid, Ordering::Release);
+    if was == 0 {
+        log(c"CamillaTap driver: devices on for process %d (%d)", pid, 0);
+        owner_changed();
+    }
+    OK
+}
+
+/// Gives the devices up when process `pid` exits; false when that can't be known.
+fn watch(pid: i32) -> bool {
     // SAFETY: a new queue, one event in, no events out
     let queue = unsafe { kqueue() };
     let exit = Event {
@@ -273,33 +319,22 @@ fn own(pid: i32) -> i32 {
         );
         // SAFETY: ours or -1, which close refuses
         unsafe { close(queue) };
-        return ILLEGAL;
+        return false;
     }
-    if STATE.owner.load(Ordering::Acquire) == 0 {
-        // the last owner may have died half way through a rate change; nobody uses them now
-        for clock in &STATE.clocks {
-            clock.set_rate(STATE.target.load(Ordering::Relaxed));
-        }
-        for running in &STATE.running {
-            running.store(0, Ordering::Relaxed);
-        }
-        GENERATION.fetch_add(1, Ordering::AcqRel);
-    }
-    STATE.owner.store(pid, Ordering::Release);
-    log(c"CamillaTap driver: devices on for process %d (%d)", pid, 0);
-    owner_changed();
+    WATCHED.store(pid, Ordering::Release);
     std::thread::spawn(move || {
         let mut event = exit;
         // SAFETY: waits for the one event registered above, on a queue only this thread uses now
         unsafe {
             while kevent(queue, std::ptr::null(), 0, &mut event, 1, std::ptr::null()) != 1 {
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(100));
             }
             close(queue);
         }
+        let _ = WATCHED.compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire);
         disown(pid);
     });
-    OK
+    true
 }
 
 /// Asks the host to stop each device and call `perform_change` with `action`.
@@ -431,7 +466,7 @@ fn plugin_value(selector: u32, qualifier: CfRef) -> Option<Value> {
         }
         b"rsrc" => Some(Value::Text("")),
         b"cust" => u32s(&[ACTIVE, cc(b"cfst"), 0]),
-        b"eqon" => Some(Value::Text(if devices.is_empty() { "" } else { "on" })),
+        b"lend" => Some(Value::Text(if devices.is_empty() { "" } else { "on" })),
         _ => None,
     }
 }
@@ -536,7 +571,7 @@ fn value(object: Id, address: &Address, qualifier: CfRef) -> Result<Value, i32> 
 fn settable(object: Id, selector: u32) -> bool {
     matches!(
         (object, &selector.to_be_bytes()),
-        (PLUGIN, b"eqon")
+        (PLUGIN, b"lend")
             | (OUT_DEVICE | IN_DEVICE, b"nsrt")
             | (OUT_STREAM | IN_STREAM, b"sfmt" | b"pft ")
             | (VOLUME, b"lcsv" | b"lcdv")
@@ -785,12 +820,7 @@ unsafe extern "C" fn abort_change(_: DriverRef, _: Id, _: u64, _: *mut c_void) -
 }
 
 unsafe extern "C" fn start_io(_: DriverRef, device: Id, _: u32) -> i32 {
-    let device = kind(device);
-    if device == 0 {
-        // the last calls for a device that is gone
-        return OK;
-    }
-    let Some(i) = index(device) else {
+    let Some(i) = index(kind(device)) else {
         return BAD_OBJECT;
     };
     STATE.running[i].fetch_add(1, Ordering::Relaxed);
@@ -821,10 +851,8 @@ unsafe extern "C" fn zero_time_stamp(
     host: *mut u64,
     seed: *mut u64,
 ) -> i32 {
-    let device = kind(device);
-    let Some(i) = index(device) else {
-        return BAD_OBJECT;
-    };
+    // a device that is gone keeps its time until the host has stopped its IO
+    let i = index(kind(device)).unwrap_or(0);
     let clock = &STATE.clocks[i];
     let start = STATE.start.load(Ordering::Relaxed);
     let period = ticks_per_second() / f64::from(clock.rate()) * f64::from(PERIOD);

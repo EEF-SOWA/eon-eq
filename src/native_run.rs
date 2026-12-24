@@ -6,7 +6,7 @@ use crate::engine::{
     CALL_APP_SCAN, Cmd, FAST_POLL_MS, NativeConfig, SILENT_AFTER, SILENT_POLL_MS, Status,
     TCC_REQUIRED, WakeUi, call_apps, drop_stale_applies, filter_playback_devices, poll_sleep,
 };
-use crate::native::{Health, Meters, NativeIo};
+use crate::native::{ASLEEP, Health, Meters, NativeIo};
 use crate::spectrum::Ring;
 use crate::tap::{self, ObjectId, TccStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -163,8 +163,12 @@ impl Runner {
                     self.sh.spectrum.clone(),
                 )
             };
-            // after a crash macOS can hold on to the last devices, which closing the first try clears up
-            let io = start().or_else(|_| start());
+            let mut io = start();
+            if io.as_ref().is_err_and(|e| e != ASLEEP) && !self.sh.stop.load(Ordering::SeqCst) {
+                // macOS can hold on to the buffers of the last devices; the next ones are new
+                driver::wait_until_gone();
+                io = start();
+            }
             match io {
                 Ok(io) => {
                     self.went_live(io, rate, Vec::new());
@@ -172,9 +176,14 @@ impl Runner {
                 }
                 Err(e) => {
                     eprintln!("low latency path: {e}");
-                    // an output that is gone or at another rate isn't the driver's fault
-                    if crate::audio::device_sample_rate(&c.output) != Some(rate) {
+                    // an output that is asleep, gone or at another rate isn't the driver's fault
+                    if e == ASLEEP || crate::audio::device_sample_rate(&c.output) != Some(rate) {
                         self.sh.status.lock().unwrap().low_latency = "";
+                        if e == ASLEEP {
+                            // the try itself took longer than the first wait
+                            self.last_try = Instant::now();
+                            self.retry = next_retry(self.retry, Duration::ZERO);
+                        }
                         return Err(e);
                     }
                     self.driver_failed();
@@ -188,6 +197,7 @@ impl Runner {
         if tap::tcc_preflight() != TccStatus::Granted {
             return Err(TCC_REQUIRED.into());
         }
+        driver::wait_until_gone();
         let apps = call_apps(self.exclude_call_apps);
         let io = NativeIo::start(
             &c.output,
@@ -424,6 +434,8 @@ pub fn run(rx: Receiver<Cmd>, sh: Shared, mute: bool, exclude_call_apps: bool) {
         }
         if r.sh.stop.load(Ordering::SeqCst) {
             r.close();
+            // the next engine starts with a tap
+            driver::wait_until_gone();
             return;
         }
         match r.recover() {

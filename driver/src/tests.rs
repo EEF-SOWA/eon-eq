@@ -18,6 +18,23 @@ fn at(selector: &[u8; 4], scope: u32) -> Address {
     }
 }
 
+fn wait_until_gone() {
+    let t = std::time::Instant::now();
+    // not `list`, whose two calls could see them go in between
+    while STATE.owner.load(Ordering::Acquire) != 0 {
+        assert!(
+            t.elapsed().as_secs() < 5,
+            "the devices outlived their owner"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn switch_off() {
+    set_active(me(), "");
+    wait_until_gone();
+}
+
 /// `object` is a kind or an id from a list.
 fn get(object: Id, selector: &[u8; 4], scope: u32) -> Vec<u8> {
     let object = if object < 8 { id(object) } else { object };
@@ -49,7 +66,7 @@ fn list(object: Id, selector: &[u8; 4], scope: u32) -> Vec<u32> {
 
 fn set_active(pid: i32, text: &str) {
     let s = cf_string(text);
-    let a = at(b"eqon", SCOPE_GLOBAL);
+    let a = at(b"lend", SCOPE_GLOBAL);
     unsafe {
         let data = (&raw const s).cast();
         assert_eq!(
@@ -93,18 +110,11 @@ fn devices_live_and_die_with_their_owner() {
     assert_eq!(list(OUT_DEVICE, b"ltnc", SCOPE_OUTPUT), [2000]);
     // someone else's "off"
     set_active(me(), "");
+    std::thread::sleep(LINGER + LINGER / 2);
     assert_eq!(list(PLUGIN, b"dev#", SCOPE_GLOBAL).len(), 2);
     owner.kill().unwrap();
     owner.wait().unwrap();
-    let t = std::time::Instant::now();
-    // not `list`, whose two calls could see it go in between
-    while STATE.owner.load(Ordering::Acquire) != 0 {
-        assert!(
-            t.elapsed().as_secs() < 5,
-            "the devices outlived their owner"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    wait_until_gone();
 }
 
 #[test]
@@ -182,7 +192,7 @@ fn each_device_changes_rate_in_its_own_turn() {
     assert_eq!(loop_back(7000.0), 0.0);
     set_active(me(), "0");
     assert_eq!((rates(), loop_back(7000.0)), ([44_100.0; 2], 0.5));
-    set_active(me(), "");
+    switch_off();
     assert_eq!(request_rate(48_000.0), OK);
     perform(OUT_DEVICE, 48_000);
     perform(IN_DEVICE, 48_000);
@@ -216,20 +226,38 @@ fn devices_never_come_back_under_the_same_ids() {
     let _turn = turn();
     set_active(me(), "0");
     let old = list(PLUGIN, b"dev#", SCOPE_GLOBAL);
-    set_active(me(), "");
+    switch_off();
     set_active(me(), "0");
     let new = list(PLUGIN, b"dev#", SCOPE_GLOBAL);
     assert!(new.iter().all(|d| !old.contains(d)), "{old:?} {new:?}");
     unsafe {
         start_io(null_mut(), new[0], 1);
-        // a last call for the old one
-        stop_io(null_mut(), old[0], 1);
+        // last calls for the old one
+        assert_eq!(start_io(null_mut(), old[0], 1), BAD_OBJECT);
+        assert_eq!(stop_io(null_mut(), old[0], 1), OK);
+        let (mut sample, mut host, mut seed) = (-1.0, 0, 0);
+        let t = zero_time_stamp(null_mut(), old[1], 1, &mut sample, &mut host, &mut seed);
+        assert!(t == OK && sample >= 0.0 && host > 0);
         assert_eq!(list(new[0], b"goin", SCOPE_GLOBAL), [1]);
         stop_io(null_mut(), new[0], 1);
         assert_eq!(list(new[0], b"goin", SCOPE_GLOBAL), [0]);
     }
-    set_active(me(), "");
+    switch_off();
     assert_eq!([kind(0), kind(9), kind(16)], [0; 3]);
+}
+
+/// Found live: taking the devices down together with the app's aggregate hung the audio server.
+#[test]
+fn devices_linger_and_are_kept_when_taken_again() {
+    let _turn = turn();
+    set_active(me(), "0");
+    let old = list(PLUGIN, b"dev#", SCOPE_GLOBAL);
+    set_active(me(), "");
+    assert_eq!(list(PLUGIN, b"dev#", SCOPE_GLOBAL), old);
+    set_active(me(), "0");
+    std::thread::sleep(LINGER + LINGER / 2);
+    assert_eq!(list(PLUGIN, b"dev#", SCOPE_GLOBAL), old);
+    switch_off();
 }
 
 /// The host may drop a request, and then the app asks for the same rate again.
@@ -307,7 +335,7 @@ fn every_object_answers_what_the_host_asks() {
             0
         );
     }
-    set_active(me(), "");
+    switch_off();
 }
 
 #[test]

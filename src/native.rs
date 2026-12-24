@@ -33,6 +33,9 @@ const FLAG_IS_FLOAT: u32 = 1;
 const SETTLE: Duration = Duration::from_millis(500);
 const SETTLE_POLL: Duration = Duration::from_millis(10);
 const STALL: Duration = Duration::from_secs(2);
+/// Errors of `start_low_latency`: the output never asked for sound, and the driver didn't deliver any.
+pub const ASLEEP: &str = "The output device didn't start";
+const NO_SOUND: &str = "No sound came through CamillaTap.driver";
 /// Fixed-point scale of the sums of squares, so meters can take them with one atomic swap.
 const SUM_SCALE: f64 = (1u64 << 32) as f64;
 
@@ -641,13 +644,35 @@ impl NativeIo {
             // a silent loopback would silence the Mac once apps play into it
             let mut probe = IoProcGuard::create(devices.output, probe_proc, std::ptr::null_mut())?;
             probe.start()?;
-            // an output that was asleep takes its time to start
-            let t = Instant::now();
-            while shared.frames.load(Ordering::Relaxed) == 0 && t.elapsed() < STALL {
-                thread::sleep(SETTLE_POLL);
+            // macOS may have picked the driver by itself, as the last output in use
+            let give_back = || {
+                if tap::default_output() == Some(devices.output) {
+                    let _ = tap::set_default_output(output);
+                }
+            };
+            let runs = || shared.frames.load(Ordering::Relaxed) != 0;
+            if !settles(runs) {
+                give_back();
+                // a USB output that was stopped a moment ago can come up without running
+                if let Err(e) = io.restart() {
+                    // as below
+                    std::mem::forget(callback);
+                    return Err(e);
+                }
+                // and one that was asleep takes its time
+                let t = Instant::now();
+                while !runs() && t.elapsed() < STALL {
+                    thread::sleep(SETTLE_POLL);
+                }
             }
-            if !settles(|| shared.in_peak[0].load(Ordering::Relaxed) != 0) {
-                return Err("No sound came through CamillaTap.driver".into());
+            // a loopback at the rate macOS remembered for it is silent too
+            let heard =
+                || devices.set_rate(rate).is_ok() && shared.in_peak[0].load(Ordering::Relaxed) != 0;
+            if !settles(heard) {
+                // CoreAudio may fail to stop a callback that isn't running right, as in `abandon`
+                std::mem::forget(callback);
+                give_back();
+                return Err(if runs() { NO_SOUND } else { ASLEEP }.into());
             }
             drop(probe);
             // only now that it plays, so nothing is lost
