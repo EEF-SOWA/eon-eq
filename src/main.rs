@@ -684,7 +684,7 @@ struct Shared {
     dirty_eq: Option<Instant>,
     /// Changes waiting to be written to settings.json.
     dirty_save: Option<Instant>,
-    /// The last save failed; the frame loop waits for the next edit (or exit) instead of retrying every frame.
+    /// The last save failed; it's retried with the next edit or on exit, not every frame.
     save_failed: bool,
     /// settings.json couldn't be read or moved aside; saving would destroy it.
     save_blocked: bool,
@@ -802,24 +802,21 @@ impl Shared {
         }
     }
 
-    /// Saves now. False on a write error, which leaves the change pending for a later retry.
-    fn persist(&mut self) -> bool {
+    /// Saves now. A write error stays in `note` until a later save works.
+    fn persist(&mut self) {
+        self.dirty_save = None;
         if self.save_blocked {
-            self.dirty_save = None;
             self.note =
                 "Not saving: settings.json couldn't be read and would be overwritten".into();
-            return true;
+            return;
         }
-        match eq::save_settings(&settings_path(), &self.s) {
-            Ok(()) => {
-                self.dirty_save = None;
-                true
-            }
-            Err(e) => {
-                self.note = e;
-                self.dirty_save.get_or_insert(Instant::now());
-                false
-            }
+        let saved = eq::save_settings(&settings_path(), &self.s);
+        let failed_before = std::mem::replace(&mut self.save_failed, saved.is_err());
+        match saved {
+            // any other note, e.g. about a broken settings.json, stays
+            Ok(()) if failed_before => self.note.clear(),
+            Ok(()) => {}
+            Err(e) => self.note = e,
         }
     }
 
@@ -890,7 +887,6 @@ impl Shared {
 
     /// Saves within 100 ms without touching the engine config.
     fn save_soon(&mut self) {
-        self.save_failed = false;
         self.dirty_save.get_or_insert(Instant::now());
     }
 
@@ -900,7 +896,7 @@ impl Shared {
         if self.running {
             self.apply();
         }
-        self.save_failed = !self.persist();
+        self.persist();
     }
 
     /// Sends due EQ edits to the engine and writes due saves.
@@ -912,8 +908,8 @@ impl Shared {
                 self.apply();
             }
         }
-        if !self.save_failed && due(self.dirty_save) {
-            self.save_failed = !self.persist();
+        if due(self.dirty_save) {
+            self.persist();
         }
     }
 
@@ -1202,7 +1198,7 @@ impl Shared {
 
     /// Saves, stops our engine and removes the tap. Safe to call again: later calls do nothing.
     fn quit(&mut self) {
-        if self.dirty_save.is_some() {
+        if self.dirty_save.is_some() || self.save_failed {
             self.persist();
         }
         // Drop fades out through the mute ramp, kills the camilladsp we spawned and destroys the tap
