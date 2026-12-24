@@ -5,13 +5,13 @@ pub const SECTIONS: &[(&str, &[&str])] = &[
     (
         "Need sound right now",
         &[
-            "Click Stop (or Quit CamillaTap). The process tap is removed at once and macOS plays straight to your output again.",
+            "Click Stop (or Quit CamillaTap). CamillaTap lets go of system audio at once and macOS plays straight to your output again.",
         ],
     ),
     (
         "Audio Capture permission",
         &[
-            "CamillaTap hears system audio through a Core Audio Process Tap (macOS 14.2+); no BlackHole or loopback driver is needed.",
+            "CamillaTap hears system audio through a Core Audio Process Tap (macOS 14.2+), or through its own driver with Low latency on.",
             "Start stays disabled until the permission is granted. Click 'Grant Audio Capture...' and allow it in the prompt.",
             "Denied earlier: turn on CamillaTap in System Settings > Privacy & Security > Screen & System Audio Recording > System Audio Recording Only, then click Recheck.",
         ],
@@ -20,7 +20,7 @@ pub const SECTIONS: &[(&str, &[&str])] = &[
         "No sound / Mac is silent",
         &[
             "Check Mute in the menu bar (M key).",
-            "Pick your speakers or DAC as Output. CamillaTap also makes it the macOS default output.",
+            "Pick your speakers or DAC as Output. macOS then plays there too.",
             "An amber hint about a virtual output (e.g. BlackHole 2ch) means macOS plays into a device nobody hears: pick a real output.",
             "Red error 'Couldn't exclude camilladsp from process tap': processing stopped so it can't feed back into itself. Click Stop, then Start.",
         ],
@@ -29,7 +29,17 @@ pub const SECTIONS: &[(&str, &[&str])] = &[
         "Calls (FaceTime, Zoom, Discord, Teams, Slack, WhatsApp, Telegram, KakaoTalk)",
         &[
             "With 'Exclude call apps' on (Settings), call audio skips the EQ and plays directly, so echo cancellation keeps working.",
+            "Not with Low latency on: call apps then go through the EQ and can't be excluded.",
             "A call app opened while the EQ runs is picked up within about 2 s. Everything else that app plays skips the EQ too.",
+        ],
+    ),
+    (
+        "Low latency",
+        &[
+            "With Built-in engine and Low latency on (Settings) and CamillaTap.driver installed, the driver is read directly, without the tap.",
+            "It needs the Microphone permission (System Settings > Privacy & Security > Microphone). Without the driver, the tap is used.",
+            "While the EQ runs, macOS shows CamillaTap as the output; its volume and mute follow your real output.",
+            "An app set to a particular output (often a DAW) skips the EQ. To turn it off, untick Low latency.",
         ],
     ),
     (
@@ -72,9 +82,9 @@ pub const SECTIONS: &[(&str, &[&str])] = &[
     (
         "Volume and quitting",
         &[
-            "The engine stays at 0 dB; set loudness with the DAC knob or the macOS volume of your output.",
+            "The engine stays at 0 dB; set loudness with the DAC knob or the macOS volume.",
             "Closing the window (X, Cmd+W, Cmd+Q) only hides it to the menu bar.",
-            "To really exit use 'Quit CamillaTap' in the menu bar. It removes the tap, so system audio plays directly again.",
+            "To really exit use 'Quit CamillaTap' in the menu bar. System audio then plays directly to your output again.",
         ],
     ),
 ];

@@ -132,7 +132,7 @@ impl Runner {
                 "The driver failed; trying again later. Using the tap.",
             )
         } else {
-            (true, "Playing through CamillaTap.driver")
+            (true, driver::PLAYING)
         };
         self.sh.status.lock().unwrap().low_latency = note;
         ready

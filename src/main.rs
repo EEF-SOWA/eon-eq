@@ -1602,13 +1602,20 @@ impl Shared {
                 "Output and sample rate track the macOS default output (checked every 2 s).",
             )
             .changed();
+        let through_driver = st.low_latency == driver::PLAYING;
         if ui
-            .checkbox(
-                &mut self.s.exclude_call_apps,
-                "Exclude call apps (FaceTime, Zoom, KakaoTalk...)",
+            .add_enabled(
+                !through_driver,
+                egui::Checkbox::new(
+                    &mut self.s.exclude_call_apps,
+                    "Exclude call apps (FaceTime, Zoom, KakaoTalk...)",
+                ),
             )
             .on_hover_text(
                 "Call audio skips the EQ and plays directly, so echo cancellation keeps working.",
+            )
+            .on_disabled_hover_text(
+                "Low latency sends call apps through the EQ. Turn Low latency off to exclude them again.",
             )
             .changed()
         {

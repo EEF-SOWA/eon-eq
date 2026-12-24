@@ -13,6 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const OUTPUT_NAME: &str = "CamillaTap";
+/// `Status::low_latency` while the engine plays through the driver.
+pub const PLAYING: &str = "Playing through CamillaTap.driver";
 pub const LOOPBACK_UID: &str = "dev.local.camillatap.loopback";
 const OUTPUT_UID: &str = "dev.local.camillatap.out";
 const BUNDLE_ID: &str = "dev.local.camillatap.driver";
