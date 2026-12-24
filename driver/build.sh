@@ -4,6 +4,7 @@ set -eu
 cd "$(dirname "$0")"
 SIGN_ID="${CODESIGN_IDENTITY:-Camilla Easy Local}"
 OUT=../dist/CamillaTap.driver
+cargo test --quiet
 cargo build --release
 mkdir -p "$OUT/Contents/MacOS"
 cp target/release/libcamillatap_driver.dylib "$OUT/Contents/MacOS/CamillaTap"

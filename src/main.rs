@@ -1594,7 +1594,7 @@ impl Shared {
                         ui.end_row();
                     }
                 });
-        changed |= ui
+        let follow = ui
             .checkbox(
                 &mut self.s.follow_default_output,
                 "Follow macOS default output",
@@ -1603,6 +1603,11 @@ impl Shared {
                 "Output and sample rate track the macOS default output (checked every 2 s).",
             )
             .changed();
+        if follow {
+            // take the rate it has now, too
+            self.last_default_rate = None;
+            changed = true;
+        }
         let through_driver = st.low_latency == driver::PLAYING;
         if ui
             .add_enabled(
@@ -1863,7 +1868,12 @@ impl Shared {
                 let p = pos2(x_of_freq(r, b.freq), y_of_db(r, db));
                 r.expand(0.5).contains(p).then_some(p)
             };
-            let ptr = resp.interact_pointer_pos().or(resp.hover_pos());
+            // egui reports a drag only after a few pixels, when the pointer may have left the dot
+            let ptr = if resp.drag_started() {
+                ui.input(|i| i.pointer.press_origin())
+            } else {
+                resp.interact_pointer_pos().or(resp.hover_pos())
+            };
             let nearest = ptr.and_then(|sp| {
                 self.s
                     .bands
@@ -2221,7 +2231,12 @@ fn knob(
         let name = ui.label(cap(label)).id;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             changed |= ui
-                .add(number(egui::DragValue::new(value).range(range.clone())))
+                .add(number(
+                    // showing a value must not change it: a lower sample rate shrinks the range for a while
+                    egui::DragValue::new(value)
+                        .range(range.clone())
+                        .clamp_existing_to_range(false),
+                ))
                 .labelled_by(name)
                 .on_hover_text(tip)
                 .changed();
@@ -2233,6 +2248,7 @@ fn knob(
         | ui.add(
             egui::Slider::new(value, range)
                 .logarithmic(log)
+                .clamping(egui::SliderClamping::Edits)
                 .show_value(false),
         )
         .labelled_by(name.inner)
@@ -2661,7 +2677,7 @@ impl Shared {
                             .desired_width(f32::INFINITY),
                     );
                     let (mut bands, preamp) = eq::parse_apo(text);
-                    let more = if bands.len() > eq::N_BANDS {
+                    let more = if bands.iter().filter(|b| b.on).count() > eq::N_BANDS {
                         " — only the first 8 are used"
                     } else {
                         ""

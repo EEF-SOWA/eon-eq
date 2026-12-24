@@ -34,6 +34,9 @@ const SAME_VOLUME: f32 = 0.004;
 /// The virtual output and the real one it stands for, 0 while there is no `Route`.
 static VIRTUAL: AtomicU32 = AtomicU32::new(0);
 static REAL: AtomicU32 = AtomicU32::new(0);
+/// The real output has no volume or no mute control, set with `REAL`.
+static NO_VOLUME: AtomicBool = AtomicBool::new(false);
+static NO_MUTE: AtomicBool = AtomicBool::new(false);
 /// This process has had the devices, so any that are there now are its own.
 static HELD: AtomicBool = AtomicBool::new(false);
 /// `permitted` has the devices for a moment, so that macOS asks for the permission.
@@ -189,6 +192,16 @@ fn copy_volume(from: ObjectId, to: ObjectId, before: impl FnOnce()) {
     }
 }
 
+/// The real output plays at full when it has no control, so the virtual one must not show anything else.
+fn hold_full(virt: ObjectId) {
+    if NO_VOLUME.load(Ordering::Acquire) && volume(virt).is_some_and(|v| v < 1.0) {
+        let _ = tap::set_in(virt, VOLUME, SCOPE_OUTPUT, &1f32, "set the volume");
+    }
+    if NO_MUTE.load(Ordering::Acquire) && mute(virt) == Some(1) {
+        let _ = tap::set_in(virt, MUTE, SCOPE_OUTPUT, &0u32, "set mute");
+    }
+}
+
 unsafe extern "C" fn on_volume(
     id: ObjectId,
     _count: u32,
@@ -203,6 +216,7 @@ unsafe extern "C" fn on_volume(
         copy_volume(virt, real, || {
             *VOLUME_SENT.lock().unwrap() = Some(Instant::now());
         });
+        hold_full(virt);
     } else if real != 0 && id == real && VOLUME_SENT.lock().unwrap().is_none() {
         copy_volume(real, virt, || ());
     }
@@ -224,7 +238,10 @@ pub struct Route {
 impl Route {
     pub fn new(devices: &Devices, real: ObjectId, rate: u32) -> Result<Route, String> {
         let virt = devices.output;
+        NO_VOLUME.store(volume(real).is_none(), Ordering::Release);
+        NO_MUTE.store(mute(real).is_none(), Ordering::Release);
         copy_volume(real, virt, || ());
+        hold_full(virt);
         VIRTUAL.store(virt, Ordering::Release);
         REAL.store(real, Ordering::Release);
         // macOS may have picked `virt` before that, which the UI read as an output nobody hears

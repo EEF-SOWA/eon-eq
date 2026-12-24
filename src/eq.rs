@@ -113,8 +113,16 @@ pub fn default_bands() -> Vec<Band> {
         .collect()
 }
 
-/// Forces any band list (old settings, presets, imports) into the 8 slots; unused slots stay default and off.
+/// Forces any band list (old settings, presets, imports) into the 8 slots and the ranges the engine plays; bands that
+/// are off go first, unused slots stay default and off.
 pub fn fit_bands(bands: &mut Vec<Band>) {
+    if bands.len() > N_BANDS {
+        bands.retain(|b| b.on);
+    }
+    for b in bands.iter_mut() {
+        b.gain = b.gain.clamp(GAIN_MIN, GAIN_MAX);
+        b.q = b.q.clamp(Q_MIN, Q_MAX);
+    }
     bands.truncate(N_BANDS);
     bands.extend_from_slice(&default_bands()[bands.len()..]);
 }
@@ -661,14 +669,28 @@ pub fn apo_warning(text: &str) -> Option<String> {
         1 => "1 unsupported line was skipped".to_string(),
         n => format!("{n} unsupported lines were skipped"),
     };
-    match (skipped > 0, per_channel) {
+    let lost = match (skipped > 0, per_channel) {
         (false, false) => None,
         (true, false) => Some(format!("{lines}.")),
         (false, true) => Some("Per-channel filters will apply to both channels.".to_string()),
         (true, true) => Some(format!(
             "{lines}, and per-channel filters will apply to both channels."
         )),
-    }
+    };
+    let (bands, preamp) = parse_apo(text);
+    let limited = preamp.is_some_and(|p| !(PREAMP_MIN..=0.0).contains(&p))
+        || bands.iter().filter(|b| b.on).any(|b| {
+            b.kind.has_gain() && !(GAIN_MIN..=GAIN_MAX).contains(&b.gain)
+                || !(Q_MIN..=Q_MAX).contains(&b.q)
+        });
+    let limits = limited.then(|| {
+        format!(
+            "Values are limited to preamp {PREAMP_MIN} to 0 dB, gain {GAIN_MIN} to +{GAIN_MAX} dB, \
+             Q {Q_MIN} to {Q_MAX}."
+        )
+    });
+    let all: Vec<String> = lost.into_iter().chain(limits).collect();
+    (!all.is_empty()).then(|| all.join(" "))
 }
 
 #[cfg(test)]
@@ -718,7 +740,23 @@ mod tests {
         assert_eq!(short[1..], d[1..]);
         let mut long = vec![mine.clone(); 11];
         fit_bands(&mut long);
-        assert_eq!(long, vec![mine; N_BANDS]);
+        assert_eq!(long, vec![mine.clone(); N_BANDS]);
+        // bands that are off don't take the place of ones that are on
+        let on = Band {
+            on: true,
+            ..mine.clone()
+        };
+        let off = Band { on: false, ..mine };
+        let mut mixed = [vec![off; 3], vec![on.clone(); N_BANDS]].concat();
+        fit_bands(&mut mixed);
+        assert_eq!(mixed, vec![on.clone(); N_BANDS]);
+        let mut wild = vec![Band {
+            gain: 20.0,
+            q: 50.0,
+            ..on
+        }];
+        fit_bands(&mut wild);
+        assert_eq!((wild[0].gain, wild[0].q), (GAIN_MAX, Q_MAX));
     }
 
     #[test]
@@ -1015,6 +1053,19 @@ mod tests {
         warns(
             &format!("{l}{r}Filter 3: ON BP Fc 50 Hz"),
             "1 unsupported line was skipped, and per-channel filters will apply to both channels.",
+        );
+        let limits = "Values are limited to preamp -30 to 0 dB, gain -24 to +12 dB, Q 0.1 to 20.";
+        for line in [
+            "Preamp: -36 dB",
+            "Preamp: 3 dB",
+            "Filter 1: ON PK Fc 100 Hz Gain 15 dB Q 1",
+            "Filter 1: ON HPQ Fc 100 Hz Q 40",
+        ] {
+            warns(line, limits);
+        }
+        warns(
+            "Preamp: -36 dB\nFilter 1: ON AP Fc 50 Hz Q 1",
+            &format!("{one} {limits}"),
         );
     }
 

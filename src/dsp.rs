@@ -486,6 +486,22 @@ mod tests {
     }
 
     #[test]
+    fn limiter_lets_go_at_its_release_time() {
+        for rate in [44100.0, 48000.0, 192000.0] {
+            let mut limiter = Limiter::new(rate);
+            let mut gain = |level: f64| limiter.gain(level);
+            gain(2.0 * LIMIT);
+            // the peak leaves the window, which also evens the gain out
+            let window = frames_in(LOOKAHEAD_MS, rate) + 1;
+            let held = (0..window).map(|_| gain(0.0)).last().unwrap();
+            assert!((held - 0.5).abs() < 0.01, "{held} at {rate}");
+            let later = (0..frames_in(150.0, rate)).map(|_| gain(0.0)).last();
+            let want = 1.0 - (1.0 - held) * (-1.0f64).exp();
+            assert!((later.unwrap() - want).abs() < 0.001, "{later:?} at {rate}");
+        }
+    }
+
+    #[test]
     fn limiter_queues_never_grow() {
         let mut limiter = Limiter::new(RATE);
         let sizes = |l: &Limiter| (l.delay.capacity(), l.peaks.capacity(), l.ramp.capacity());
