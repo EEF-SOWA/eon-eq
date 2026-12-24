@@ -3,12 +3,11 @@
 Baseline measured on `5b44756` (`dist/CamillaTap.app` rebuilt & signed):
 - `camillatap` (window visible): 1.0–1.6% CPU, 51–54 MB footprint (peak 55 MB), ~183–254 CSW/s, 0–2.5 IDLEW/s
 - `camillatap` (`--background` / hidden): 0.3% CPU, 28 MB footprint, ~18–25 CSW/s, ~0.5 IDLEW/s
-- `camilladsp`: 1.0–1.8% CPU, 13–14 MB footprint, `camilladsp.log` 0 bytes
 
 ## Follow-up for next session
 - [ ] **Check long-run malloc growth**: visible footprint drifted from 51 MB to 53 MB between 0:17 and 2:19 uptime (mostly `MALLOC_*`). Run a 30–60 min `footprint` / `leaks` check to confirm whether it plateaus (warm-up) or leaks.
 - [ ] **Reduce visible-window GPU memory (~23 MB)**: `IOSurface` (~15 MB) + `IOAccelerator` (~8 MB) account for most of the visible footprint (`28 MB` hidden vs `51–54 MB` visible). Investigate releasing or shrinking wgpu/Metal drawables when hidden, or tuning `egui-wgpu` surface/texture allocations.
-- [ ] **Benchmark under active music playback**: measure `camillatap` + `camilladsp` CPU while real audio is playing with the Full EQ window + Spectrum Analyzer animating at 30 fps.
+- [ ] **Benchmark under active music playback**: measure `camillatap` CPU while real audio is playing with the Full EQ window + Spectrum Analyzer animating at 30 fps.
 - [ ] **Manual UX checks**: verify audio quality by ear, popover mode behavior, and the tray menu's Quit item (plus re-clicking the active preset checkmark).
 
 ## 가상 출력 드라이버
@@ -17,7 +16,7 @@ Baseline measured on `5b44756` (`dist/CamillaTap.app` rebuilt & signed):
 
 남은 확인:
 - [x] 드라이버 0.1.2: 장치를 돌려받고 0.5초 뒤에 치운다(동시에 치우면 coreaudiod가 멈춘 적이 있음). `kill -9` 뒤 재실행 20회, 종료 6회, 출력 전환, 레이트 변경, 저지연 끄고 켜기 3회 모두 소리 나고 `already registered` 0건
-- [ ] 며칠 써 보고 문제없으면 `camilladsp` 엔진 제거(`src/engine.rs`의 제어 코드, `src/engine_check.rs`, `tungstenite`, 설정 파일 생성)
+- [x] 며칠 써 보고 문제없으면 `camilladsp` 엔진 제거(`src/engine.rs`의 제어 코드, `src/engine_check.rs`, `tungstenite`, 설정 파일 생성)
 - [ ] 1시간 재생, 잠자기 복귀, 블루투스, BOOM 케이블 뽑기, 영상 싱크, 통화 에코
 - [ ] 저지연 모드에서 통화 앱 제외가 안 된다. 통화 중에만 탭으로 바꿀지 결정
 

@@ -17,7 +17,7 @@ if [ "${1:-}" != "-u" ]; then
   codesign --verify --strict "$NEW"
 fi
 # moved away rather than written over, which would break the loaded copy's signature
-[ ! -d "$DEST" ] || sudo mv "$DEST" "$OLD"
+[ ! -d "$DEST" ] || { mkdir -p ../dist && sudo mv "$DEST" "$OLD"; }
 if [ "${1:-}" != "-u" ]; then
   sudo mv "$NEW" "$DEST" || { [ ! -d "$OLD" ] || sudo mv "$OLD" "$DEST"; exit 1; }
 fi

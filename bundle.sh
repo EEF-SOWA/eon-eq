@@ -26,14 +26,15 @@ if [ "$SIGN_ID" = - ]; then
 fi
 
 cargo build --release
-# files are overwritten in place; nothing is deleted
+# nothing is deleted; the binary is renamed into place, as macOS can kill a running app whose file is written over
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/release/camillatap "$APP/Contents/MacOS/camillatap"
+cp target/release/camillatap "$APP/Contents/MacOS/camillatap.new"
+mv -f "$APP/Contents/MacOS/camillatap.new" "$APP/Contents/MacOS/camillatap"
 # regenerate with assets/make-icon.sh
 cp assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
-# NSAudioCaptureUsageDescription: the process tap; NSMicrophoneUsageDescription: the spawned camilladsp opens the
-# tap's aggregate input device under this app's TCC identity
+# NSAudioCaptureUsageDescription: the process tap; NSMicrophoneUsageDescription: reading the loopback input of
+# CamillaTap.driver
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
