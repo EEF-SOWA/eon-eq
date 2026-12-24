@@ -19,6 +19,7 @@ System audio → process tap (`CamillaTap Input`) → camilladsp (AsyncSinc resa
 ## How it works
 - Start creates a public global tap that mutes tapped audio at the source while it's read, plus a tap-only aggregate device `CamillaTap Input` (UID `dev.local.camillatap.tap`) that camilladsp captures from.
 - The tap is created with camilladsp's own process already excluded, so it never hears itself. If that fails, processing doesn't start and shows an error.
+- **Built-in engine (experimental)** in Settings runs the EQ inside the app instead of in camilladsp, about 9 ms faster. It only processes what plays to the chosen output. On outputs with four channels (e.g. Apogee BOOM) camilladsp mode plays 6 dB too quiet, because macOS halves the level when it mixes the tap to stereo; the built-in engine doesn't.
 - **Stop** and **Quit** destroy the tap at once, so audio plays straight to the output again.
 - Call apps (FaceTime, Zoom, Discord, Teams, Slack, WhatsApp, Telegram, KakaoTalk and their helper processes) are excluded by default, so calls and anything else those apps play skip the EQ. One opened while the EQ runs is picked up within about 2 s.
 - **Undo** and **Redo** (Cmd+Z, Shift+Cmd+Z) cover EQ and preamp edits and preset loads, up to 100 steps until you quit. **More › Copy as EqAPO** puts the EQ on the clipboard as Equalizer APO text, which **Import** reads back.

@@ -103,7 +103,7 @@ fn tap_index(own: &[Stream], inputs: &[Stream]) -> Result<usize, String> {
     let look = |s: &Stream| (s.format.channels, s.terminal);
     match inputs.split_last() {
         Some((tap, rest))
-            if tap.format.channels == 2
+            if tap.format.channels >= 2
                 && tap.format.is_f32()
                 && rest.iter().map(look).eq(own.iter().map(look)) =>
         {
@@ -296,12 +296,12 @@ fn frames_of(b: &AudioBuffer) -> usize {
     b.size as usize / 4 / (b.channels as usize).max(1)
 }
 
-/// Copies the interleaved stereo `tap` from frame `at` on; silence past its end.
-fn read_tap(tap: &[f32], at: usize, out: &mut [[f32; 2]]) {
-    let tap = tap.as_chunks::<2>().0.get(at..).unwrap_or(&[]);
-    let n = tap.len().min(out.len());
-    out[..n].copy_from_slice(&tap[..n]);
-    out[n..].fill([0.0; 2]);
+/// Copies the first two of the interleaved `tap`'s `channels` from frame `at` on; silence past its end.
+fn read_tap(tap: &[f32], channels: usize, at: usize, out: &mut [[f32; 2]]) {
+    let mut frames = tap.chunks_exact(channels.max(2)).skip(at);
+    for dst in out {
+        *dst = frames.next().map_or([0.0; 2], |f| [f[0], f[1]]);
+    }
 }
 
 /// Writes `frames` to the first two channels from frame `at` on, whether they share a buffer or not.
@@ -346,10 +346,10 @@ impl Callback {
             self.dsp.set(&p);
         }
         let analyze = self.shared.analyze.load(Ordering::Relaxed);
-        let tap: &[f32] = match input.get(self.tap_index) {
+        let (tap, channels): (&[f32], _) = match input.get(self.tap_index) {
             // SAFETY: see above
-            Some(b) if b.channels == 2 => unsafe { samples(b) },
-            _ => &[],
+            Some(b) if b.channels >= 2 => (unsafe { samples(b) }, b.channels as usize),
+            _ => (&[], 2),
         };
         for b in output {
             // SAFETY: see above
@@ -360,7 +360,7 @@ impl Callback {
         while at < total {
             let n = (total - at).min(self.scratch.len());
             let block = &mut self.scratch[..n];
-            read_tap(tap, at, block);
+            read_tap(tap, channels, at, block);
             if analyze {
                 self.ring
                     .push_block(n, |f| 0.5 * (block[f][0] + block[f][1]));
@@ -417,11 +417,22 @@ impl Drop for CallbackPtr {
     }
 }
 
-/// Private stereo tap of everything but `own` and `call_apps`, muted at the source while it's read.
-fn tap_description(own: ObjectId, call_apps: &[ObjectId]) -> Result<TapDescription, String> {
+/// Private tap of everything but `own` and `call_apps` that plays to `output`, muted at the source while it's read.
+fn tap_description(
+    output: ObjectId,
+    own: ObjectId,
+    call_apps: &[ObjectId],
+) -> Result<TapDescription, String> {
     let mut exclude = vec![own];
     exclude.extend(call_apps);
-    let desc = TapDescription::global_excluding_muted(&exclude)?;
+    let first = streams(output, SCOPE_OUTPUT).and_then(|s| s.first().copied());
+    let desc = if first.is_some_and(|s| s.format.channels >= 2) {
+        let uid = get_string(output, DEVICE_UID).ok_or("The output device has no UID")?;
+        TapDescription::device_excluding_muted(&exclude, &uid)?
+    } else {
+        // one stream per channel: only the mix has both sides
+        TapDescription::global_excluding_muted(&exclude)?
+    };
     desc.set_private(true);
     desc.set_name(AGGREGATE_NAME);
     Ok(desc)
@@ -458,7 +469,7 @@ impl NativeIo {
         // tapping what we play ourselves would feed back
         let own = tap::process_object(std::process::id() as i32)
             .ok_or("Couldn't leave CamillaTap itself out of the process tap")?;
-        let desc = tap_description(own, call_apps)?;
+        let desc = tap_description(device, own, call_apps)?;
         Self::open(&desc, own, device, rate, buffer, params, ring)
     }
 
@@ -554,7 +565,7 @@ impl NativeIo {
 
     /// Edits the live tap in place.
     pub fn set_call_apps(&self, call_apps: &[ObjectId]) -> Result<(), String> {
-        let desc = tap_description(self.own, call_apps)?;
+        let desc = tap_description(self.output, self.own, call_apps)?;
         desc.set_uuid(&self.dev.tap_uid)?;
         self.dev.tap.set_description(&desc)
     }
@@ -688,14 +699,18 @@ mod tests {
     fn native_reads_the_tap_in_pieces_and_pads_with_silence() {
         let tap = [1.0, -1.0, 2.0, -2.0, 3.0, -3.0];
         let mut out = [[9.0; 2]; 2];
-        read_tap(&tap, 0, &mut out);
+        read_tap(&tap, 2, 0, &mut out);
         assert_eq!(out, [[1.0, -1.0], [2.0, -2.0]]);
-        read_tap(&tap, 2, &mut out);
+        read_tap(&tap, 2, 2, &mut out);
         assert_eq!(out, [[3.0, -3.0], [0.0; 2]]);
-        read_tap(&tap, 4, &mut out);
+        read_tap(&tap, 2, 4, &mut out);
         assert_eq!(out, [[0.0; 2]; 2]);
-        read_tap(&[], 0, &mut out);
+        read_tap(&[], 2, 0, &mut out);
         assert_eq!(out, [[0.0; 2]; 2]);
+        // four channels, like the BOOM: the first two
+        read_tap(&[1.0, 2.0, 9.0, 9.0, 3.0, 4.0, 9.0, 9.0], 4, 1, &mut out);
+        assert_eq!(out[0], [3.0, 4.0]);
+        assert_eq!(out[1], [0.0; 2]);
     }
 
     #[test]

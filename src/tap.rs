@@ -198,6 +198,7 @@ pub(crate) type MsgId = unsafe extern "C" fn(Id, Sel) -> Id;
 type MsgIdId = unsafe extern "C" fn(Id, Sel, Id) -> Id;
 pub(crate) type MsgSetId = unsafe extern "C" fn(Id, Sel, Id);
 pub(crate) type MsgSetBool = unsafe extern "C" fn(Id, Sel, bool);
+type MsgInitDevice = unsafe extern "C" fn(Id, Sel, Id, Id, isize) -> Id;
 type MsgSetInt = unsafe extern "C" fn(Id, Sel, isize);
 type MsgNumber = unsafe extern "C" fn(Id, Sel, u32) -> Id;
 type MsgArray = unsafe extern "C" fn(Id, Sel, *const Id, usize) -> Id;
@@ -705,7 +706,8 @@ pub fn destroy_leftovers(uid: &str, tap_name: &str) {
 pub struct TapDescription(Id);
 
 impl TapDescription {
-    fn new(init: &CStr, processes: &[ObjectId]) -> Result<Self, String> {
+    /// `device` is the UID that an `init` ending in `andDeviceUID:withStream:` takes, always with its first stream.
+    fn new(init: &CStr, processes: &[ObjectId], device: Option<&str>) -> Result<Self, String> {
         let cls = class(c"CATapDescription");
         if cls.is_null() {
             return Err("CATapDescription is unavailable (needs macOS 14.2+)".into());
@@ -728,7 +730,11 @@ impl TapDescription {
                 },
                 numbers.len(),
             );
-            let desc = msg!(MsgIdId)(msg!(MsgId)(cls, sel(c"alloc")), sel(init), array);
+            let desc = msg!(MsgId)(cls, sel(c"alloc"));
+            let desc = match device.map(Cf::string) {
+                Some(uid) => msg!(MsgInitDevice)(desc, sel(init), array, uid.0.cast_mut(), 0),
+                None => msg!(MsgIdId)(desc, sel(init), array),
+            };
             objc_autoreleasePoolPop(pool);
             desc
         };
@@ -740,7 +746,7 @@ impl TapDescription {
 
     /// Stereo mix of every process except `processes`, with the given CATapMuteBehavior.
     fn global_excluding(processes: &[ObjectId], mute: isize) -> Result<Self, String> {
-        let desc = Self::new(c"initStereoGlobalTapButExcludeProcesses:", processes)?;
+        let desc = Self::new(c"initStereoGlobalTapButExcludeProcesses:", processes, None)?;
         // SAFETY: setMuteBehavior: takes an NSInteger
         unsafe { msg!(MsgSetInt)(desc.0, sel(c"setMuteBehavior:"), mute) };
         Ok(desc)
@@ -751,6 +757,16 @@ impl TapDescription {
         Self::global_excluding(processes, TAP_MUTED_WHEN_TAPPED)
     }
 
+    /// CATapMutedWhenTapped, but only what goes to the first stream of the output `device`, with that stream's
+    /// channels. The stereo mix halves the level of an output with four channels.
+    pub fn device_excluding_muted(processes: &[ObjectId], device: &str) -> Result<Self, String> {
+        let init = c"initExcludingProcesses:andDeviceUID:withStream:";
+        let desc = Self::new(init, processes, Some(device))?;
+        // SAFETY: setMuteBehavior: takes an NSInteger
+        unsafe { msg!(MsgSetInt)(desc.0, sel(c"setMuteBehavior:"), TAP_MUTED_WHEN_TAPPED) };
+        Ok(desc)
+    }
+
     /// CATapUnmuted: tapped processes keep playing as before.
     pub fn global_excluding_unmuted(processes: &[ObjectId]) -> Result<Self, String> {
         Self::global_excluding(processes, TAP_UNMUTED)
@@ -759,7 +775,7 @@ impl TapDescription {
     /// CATapUnmuted stereo mix of only `processes`, for measuring what one of them plays.
     #[cfg(test)]
     pub fn mix_of(processes: &[ObjectId]) -> Result<Self, String> {
-        let desc = Self::new(c"initStereoMixdownOfProcesses:", processes)?;
+        let desc = Self::new(c"initStereoMixdownOfProcesses:", processes, None)?;
         // SAFETY: setMuteBehavior: takes an NSInteger
         unsafe { msg!(MsgSetInt)(desc.0, sel(c"setMuteBehavior:"), TAP_UNMUTED) };
         Ok(desc)
