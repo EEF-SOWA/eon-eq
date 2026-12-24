@@ -1,7 +1,7 @@
 //! macOS default output device and device IO buffer limits and rates, read and switched through CoreAudio directly.
 
 use crate::tap::{
-    OBJECT_NAME, ObjectId, SCOPE_GLOBAL, SYSTEM_OBJECT, fourcc, get, get_bytes, get_ids, get_string,
+    OBJECT_NAME, ObjectId, SCOPE_GLOBAL, SYSTEM_OBJECT, fourcc, get_bytes, get_ids, get_string,
 };
 use std::ffi::c_void;
 
@@ -52,21 +52,6 @@ pub fn output_names() -> Vec<String> {
         .collect()
 }
 
-/// Smallest CoreAudio IO buffer in frames of the output device named exactly `name`; camilladsp asks for
-/// `chunksize` frames and gets at least this.
-// the current size ('fsiz') is per process, so reading it here says nothing about camilladsp's
-pub fn min_output_buffer_size(name: &str) -> Option<u32> {
-    // AudioValueRange: minimum, maximum
-    get::<[f64; 2]>(
-        find_output(name).ok()??,
-        BUFFER_FRAME_SIZE_RANGE,
-        SCOPE_OUTPUT,
-    )
-    .ok()
-    .map(|[min, _]| min as u32)
-    .filter(|&frames| frames > 0)
-}
-
 /// Name of the macOS default output device (System Settings › Sound › Output).
 #[cfg(test)]
 pub fn default_output_name() -> Option<String> {
@@ -79,16 +64,11 @@ pub fn default_output_info() -> (Option<ObjectId>, Option<String>, Option<u32>) 
     let Some(id) = crate::tap::default_output().map(crate::driver::real_output) else {
         return (None, None, None);
     };
-    (Some(id), get_string(id, OBJECT_NAME), rounded_rate(id))
+    (Some(id), get_string(id, OBJECT_NAME), rate_of(id))
 }
 
-/// Nominal sample rate of a known CoreAudio device id without re-querying `dOut`.
+/// Nominal rate ('nsrt') in whole Hz of a known device id, None when unreadable or not positive.
 pub fn rate_of(id: ObjectId) -> Option<u32> {
-    rounded_rate(id)
-}
-
-/// Nominal rate ('nsrt') in whole Hz, None when unreadable or not positive.
-fn rounded_rate(id: ObjectId) -> Option<u32> {
     crate::tap::nominal_rate(id)
         .filter(|&r| r > 0.0)
         .map(|r| r.round() as u32)
@@ -96,13 +76,13 @@ fn rounded_rate(id: ObjectId) -> Option<u32> {
 
 /// Nominal sample rate of the output device named exactly `name`.
 pub fn device_sample_rate(name: &str) -> Option<u32> {
-    rounded_rate(find_output(name).ok()??)
+    rate_of(find_output(name).ok()??)
 }
 
 /// Nominal sample rate of the macOS default output device.
 #[cfg(test)]
 pub fn default_output_rate() -> Option<u32> {
-    rounded_rate(crate::tap::default_output()?)
+    rate_of(crate::tap::default_output()?)
 }
 
 /// Makes the output device named exactly `target` the macOS default output.
@@ -121,15 +101,6 @@ mod tests {
     #[ignore]
     fn coreaudio_default_output_reads_device_name() {
         assert!(default_output_name().is_some());
-    }
-
-    /// Read-only; needs real CoreAudio hardware: `cargo test -- --ignored`.
-    #[test]
-    #[ignore]
-    fn coreaudio_reads_smallest_buffer_size() {
-        let name = default_output_name().expect("default output device");
-        let frames = min_output_buffer_size(&name).expect("buffer sizes of default output");
-        assert!(frames > 0, "{name}: {frames}");
     }
 
     /// Read-only; needs real CoreAudio hardware: `cargo test -- --ignored`.

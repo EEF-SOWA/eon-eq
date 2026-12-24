@@ -1,4 +1,4 @@
-//! The native engine's device side: one private aggregate holding the real output and a source, our muting process
+//! The engine's device side: one private aggregate holding the real output and a source, our muting process
 //! tap or the driver's loopback, and one IOProc that reads the source, runs `Dsp` and writes the output.
 
 use crate::audio::{AudioBuffer, BUFFER_FRAME_SIZE_RANGE, SCOPE_OUTPUT, find_output, rate_of};
@@ -7,9 +7,9 @@ use crate::dsp::{BlockStats, Dsp, Params};
 use crate::eq::N_BANDS;
 use crate::spectrum::Ring;
 use crate::tap::{
-    self, AggregateGuard, AggregateInput, AggregateSpec, IoProcGuard, OVERLOADS, ObjectId,
-    OverloadWatch, SCOPE_GLOBAL, SCOPE_INPUT, TapDescription, TapDevice, fourcc, get, get_ids,
-    get_string, set, set_nominal_rate,
+    self, AggregateGuard, AggregateInput, AggregateSpec, IoProcGuard, ListenerGuard, OVERLOADS,
+    ObjectId, PROCESSOR_OVERLOAD, SCOPE_GLOBAL, SCOPE_INPUT, TapDescription, TapDevice, fourcc,
+    get, get_ids, get_string, set, set_nominal_rate,
 };
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -527,7 +527,7 @@ enum Via<'a> {
 pub struct NativeIo {
     route: Option<Route>,
     _io: IoProcGuard,
-    _overloads: OverloadWatch,
+    _overloads: ListenerGuard,
     source: Source,
     _callback: CallbackPtr,
     shared: Arc<Shared>,
@@ -650,7 +650,8 @@ impl NativeIo {
             scratch: vec![[0.0; 2]; max.max(buffer).max(1) as usize],
         })));
         let overloads_before = OVERLOADS.load(Ordering::Relaxed);
-        let overloads = OverloadWatch::new(device)?;
+        let overloads =
+            ListenerGuard::new(device, PROCESSOR_OVERLOAD, SCOPE_GLOBAL, tap::on_overload)?;
         // the last local, so an error below stops it before anything it uses goes away
         let mut io = IoProcGuard::create(device, io_proc, callback.0.cast())?;
         // reading the output's own inputs would open the microphone

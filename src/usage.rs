@@ -1,4 +1,4 @@
-//! CPU and memory of the whole Mac, plus CamillaTap's own and its camilladsp's DSP load, for the menu bar.
+//! CPU and memory of the whole Mac, plus CamillaTap's own and its DSP load, for the menu bar.
 
 use std::ffi::{c_char, c_void};
 use std::sync::OnceLock;
@@ -12,11 +12,10 @@ pub struct Usage {
     cpu: f32,
     /// Physical footprint in bytes: Activity Monitor's Memory column.
     ram: u64,
-    /// camilladsp's processing load in percent, while it runs.
+    /// The engine's processing load in percent, while it runs.
     dsp: Option<f32>,
-    /// (pid, CPU ns since its start) at the last sample (at most self + engine).
-    seen: [(i32, u64); 2],
-    seen_len: usize,
+    /// (pid, CPU ns since its start) at the last sample.
+    seen: Option<(i32, u64)>,
     at: Option<Instant>,
     /// Percent of the whole Mac.
     sys_cpu: f32,
@@ -37,8 +36,7 @@ impl Default for Usage {
             cpu: 0.0,
             ram: 0,
             dsp: None,
-            seen: [(0, 0); 2],
-            seen_len: 0,
+            seen: None,
             at: None,
             sys_cpu: 0.0,
             mem_used: 0,
@@ -59,29 +57,21 @@ impl Default for Usage {
 
 impl Usage {
     /// Refreshes cached metrics when `EVERY` has elapsed; returns true if a new sample was taken.
-    pub fn sample(&mut self, engine: Option<i32>, dsp: Option<f32>) -> bool {
+    pub fn sample(&mut self, dsp: Option<f32>) -> bool {
         let elapsed = self.at.map(|t| t.elapsed());
         if elapsed.is_some_and(|e| e < EVERY) {
             return false;
         }
         self.at = Some(Instant::now());
         self.dsp = dsp;
-        self.ram = 0;
-        let mut now = [(0i32, 0u64); 2];
-        let mut len = 0;
-        for pid in [Some(std::process::id() as i32), engine]
-            .into_iter()
-            .flatten()
-        {
-            if let Some((ns, bytes)) = process_usage(pid) {
-                now[len] = (pid, ns);
-                len += 1;
-                self.ram += bytes;
-            }
-        }
-        self.cpu = elapsed.map_or(0.0, |e| cpu_percent(&self.seen[..self.seen_len], &now[..len], e));
+        let pid = std::process::id() as i32;
+        let used = process_usage(pid);
+        self.ram = used.map_or(0, |(_, bytes)| bytes);
+        let now = used.map(|(ns, _)| (pid, ns));
+        self.cpu = elapsed.map_or(0.0, |e| {
+            cpu_percent(self.seen.as_slice(), now.as_slice(), e)
+        });
         self.seen = now;
-        self.seen_len = len;
         let ticks = host_cpu_ticks();
         self.sys_cpu = self
             .ticks
@@ -140,7 +130,7 @@ impl Usage {
         &self.line
     }
 
-    /// What CamillaTap and its engine cost by themselves.
+    /// What CamillaTap costs by itself.
     pub fn app_line(&self) -> &str {
         &self.app_line
     }

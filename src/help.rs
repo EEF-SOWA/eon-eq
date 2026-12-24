@@ -22,7 +22,6 @@ pub const SECTIONS: &[(&str, &[&str])] = &[
             "Check Mute in the menu bar (M key).",
             "Pick your speakers or DAC as Output. macOS then plays there too.",
             "An amber hint about a virtual output (e.g. BlackHole 2ch) means macOS plays into a device nobody hears: pick a real output.",
-            "Red error 'Couldn't exclude camilladsp from process tap': processing stopped so it can't feed back into itself. Click Stop, then Start.",
         ],
     ),
     (
@@ -36,7 +35,7 @@ pub const SECTIONS: &[(&str, &[&str])] = &[
     (
         "Low latency",
         &[
-            "With Built-in engine and Low latency on (Settings) and CamillaTap.driver installed, the driver is read directly, without the tap.",
+            "With Low latency on (Settings) and CamillaTap.driver installed, the driver is read directly, without the tap.",
             "It needs the Microphone permission (System Settings > Privacy & Security > Microphone). Without the driver, the tap is used.",
             "While the EQ runs, macOS shows CamillaTap as the output; its volume and mute follow your real output.",
             "An app set to a particular output (often a DAW) skips the EQ. To turn it off, untick Low latency.",
@@ -46,21 +45,17 @@ pub const SECTIONS: &[(&str, &[&str])] = &[
         "Sample rate / changing the DAC",
         &[
             "With 'Follow macOS default output' on, Output and Sample rate track the macOS default output within 2 s.",
-            "After 'Device sample rate changed', set the rate you want in Audio MIDI Setup, click Stop, then Start.",
+            "The EQ follows a device sample rate change by itself.",
         ],
     ),
     (
         "Clicks, dropouts, rising underruns or drifting Hz",
-        &[
-            "Under heavy load, raise Settings > Buffer (chunksize) from 128 to 256 or 512.",
-            "Check the engine log (previous run: camilladsp.prev.log):",
-            "`~/Library/Application Support/camilla-tap/camilladsp.log`",
-        ],
+        &["Under heavy load, raise Settings > Buffer (chunksize) from 128 to 256 or 512."],
     ),
     (
         "USB DAC unplugged / Mac woke from sleep",
         &[
-            "After you press Start, auto-recovery retries every 2 s.",
+            "After you press Start, auto-recovery retries after 2 s, then less often (up to every 60 s).",
             "Still silent after 5 s: click Stop Processing, then Start Processing in the menu bar.",
         ],
     ),

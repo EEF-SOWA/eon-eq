@@ -2,10 +2,10 @@ mod audio;
 mod driver;
 mod dsp;
 mod engine;
-#[cfg(test)]
-mod engine_check;
 mod eq;
 mod help;
+#[cfg(test)]
+mod latency_check;
 mod native;
 mod native_run;
 mod spectrum;
@@ -93,38 +93,19 @@ fn pop_max_h(zoom: f32) -> f32 {
 /// The Buffer (chunksize) choices.
 const CHUNKSIZES: [u32; 7] = [64, 128, 256, 512, 1024, 2048, 4096];
 
-/// Warns when one CoreAudio IO pull exceeds the largest ringbuffer target CamillaDSP allows.
-fn io_buffer_warning(chunksize: u32, samplerate: u32, io_frames: u32) -> Option<String> {
-    let target = eq::target_level_with_io(chunksize, samplerate, io_frames);
-    (chunksize > 0 && target < io_frames).then(|| {
-        let fix = CHUNKSIZES
-            .iter()
-            .find(|&&c| eq::target_level_with_io(c, samplerate, io_frames) >= io_frames)
-            .map_or("raise Buffer".to_string(), |c| format!("raise Buffer to {c}+"));
-        format!(
-            "IO buffer is {io_frames} frames (> max target {target} at chunksize {chunksize}) — {fix} to prevent underruns"
-        )
-    })
-}
 /// macOS activation can briefly unfocus a freshly shown popover; focus loss within this doesn't dismiss it.
 const POPOVER_GRACE: Duration = Duration::from_millis(250);
 
-/// How often an IO buffer read that missed a device is retried, so a device plugged in later is picked up.
-const IO_RETRY: Duration = Duration::from_secs(5);
-
-/// Whether to read the device IO buffers again: the device pair or chunksize changed, or a device was
-/// missing at the last read and `IO_RETRY` has passed since.
-fn io_probe_due(same_key: bool, missed_since: Option<Duration>) -> bool {
-    !same_key || missed_since.is_some_and(|d| d >= IO_RETRY)
-}
+/// Edits reach the engine and the disk at most this often; a drag changes something every frame.
+const APPLY_EVERY: Duration = Duration::from_millis(100);
+const SAVE_EVERY: Duration = Duration::from_secs(1);
 
 /// How often a missing Audio Capture permission is read again.
 const TCC_EVERY: Duration = Duration::from_secs(2);
 
 /// New (playback, samplerate) when following the macOS default output: a switch to another real device takes
 /// its rate too; on the same device only a real OS rate change (vs `last_default_rate`) moves the rate, so a
-/// manual Sample rate pick sticks. A virtual default (loopback, our tap) is ignored. None when nothing changes,
-/// unless a rate change `stopped` the engine and the rate is back already, e.g. a DAW opening a project.
+/// manual Sample rate pick sticks. A virtual default (loopback, our tap) is ignored. None when nothing changes.
 fn follow_output_update(
     follow: bool,
     default_out: Option<&str>,
@@ -132,14 +113,12 @@ fn follow_output_update(
     last_default_rate: Option<u32>,
     current_pb: &str,
     current_rate: u32,
-    stopped: bool,
 ) -> Option<(Option<String>, Option<u32>)> {
     let dev = default_out.filter(|d| follow && !is_virtual(d))?;
     let pb = (dev != current_pb).then(|| dev.to_string());
     let rate = default_rate
         .filter(|&r| r != current_rate && (pb.is_some() || default_rate != last_default_rate));
-    let back = stopped && default_rate == Some(current_rate);
-    (pb.is_some() || rate.is_some() || back).then_some((pb, rate))
+    (pb.is_some() || rate.is_some()).then_some((pb, rate))
 }
 
 /// First-run output: the macOS default output when it's a real listed device, else the first real one.
@@ -182,7 +161,7 @@ fn big(text: &str, color: Color32) -> RichText {
     RichText::new(text).font(strong(14.5)).color(color)
 }
 
-const USAGE_TIP: &str = "CPU and memory in use on the whole Mac, and the load of camilladsp's real-time DSP \
+const USAGE_TIP: &str = "CPU and memory in use on the whole Mac, and the load of the engine's real-time DSP \
                          thread.";
 const ANALYZER_TIP: &str = "Live spectrum behind the curve: the filled area is the sound before the EQ, the line \
                             after it. Tilted 4.5 dB/octave so music reads flat.";
@@ -639,7 +618,8 @@ impl CurveCache {
             self.full_x = self.full.iter().map(|p| norm_x(p[0])).collect();
             self.mini = eq::response(&s.bands, fs, 96);
             self.pre = eq::effective_preamp(s);
-            self.limiting = eq::boost_exceeds_preamp(s);
+            // an auto preamp covers the boost, so it isn't computed again
+            self.limiting = !s.auto_preamp && eq::boost_exceeds_preamp(s);
             self.key = Some((s.bands.clone(), s.samplerate, s.auto_preamp, s.preamp));
             self.version += 1;
         }
@@ -705,12 +685,6 @@ struct Shared {
     /// The Troubleshooting window is open.
     show_help: bool,
     note: String,
-    /// CoreAudio IO buffer the engine gets (chunksize, or the device's minimum when larger); sizes `target_level`.
-    io_frames: Option<u32>,
-    /// (playback, chunksize) of the last IO buffer probe; None makes the next probe read fresh.
-    probed_for: Option<(String, u32)>,
-    /// When the last IO buffer probe couldn't read a named device.
-    io_missed_at: Option<Instant>,
     /// Audio Capture permission; START stays off until it's granted.
     tcc: tap::TccStatus,
     tcc_checked: Instant,
@@ -769,13 +743,7 @@ impl Shared {
         s.presets
             .values_mut()
             .for_each(|p| eq::fit_bands(&mut p.bands));
-        let engine = Engine::start(
-            data_dir().join("camilladsp.log"),
-            s.mute,
-            s.exclude_call_apps,
-            s.native_engine,
-            Default::default(),
-        );
+        let engine = Engine::start(s.mute, s.exclude_call_apps);
         // the editor below the graph starts on a band that's in use
         let selected = s.bands.iter().position(|b| b.on);
         let default_output_watch_ok = tap::watch_default_output().is_ok();
@@ -796,9 +764,6 @@ impl Shared {
             show_settings: false,
             show_help: false,
             note,
-            io_frames: None,
-            probed_for: None,
-            io_missed_at: None,
             tcc: tap::tcc_preflight(),
             tcc_checked: Instant::now(),
             tcc_requesting: Arc::new(AtomicBool::new(false)),
@@ -857,75 +822,24 @@ impl Shared {
         }
     }
 
-    /// Reads the output's smallest IO buffer when `io_probe_due`, never per EQ edit; returns the IO buffer size to plan for.
-    fn probe_io_frames(&mut self) -> u32 {
-        let key = (self.s.playback.clone(), self.s.chunksize);
-        let same_key = self.probed_for.as_ref() == Some(&key);
-        if !io_probe_due(same_key, self.io_missed_at.map(|t| t.elapsed())) {
-            return self.io_frames.unwrap_or(self.s.chunksize);
-        }
-        let pb = audio::min_output_buffer_size(&key.0);
-        let missed = !key.0.is_empty() && pb.is_none();
-        self.io_missed_at = missed.then(Instant::now);
-        let io_frames = pb.unwrap_or(0).max(key.1);
-        self.io_frames = Some(io_frames);
-        self.probed_for = Some(key);
-        io_frames
-    }
-
-    /// Current IO buffer warning, recomputed so chunksize or samplerate edits never leave it stale.
-    fn io_warning(&self) -> Option<String> {
-        if self.s.native_engine {
-            return None;
-        }
-        io_buffer_warning(self.s.chunksize, self.s.samplerate, self.io_frames?)
-    }
-
     fn apply(&mut self) {
-        let io_frames = self.probe_io_frames();
-        self.send(Cmd::Apply(engine::Config {
-            json: eq::build_config_with_io(&self.s, io_frames).to_string(),
-            preamp: eq::effective_preamp(&self.s),
-            ramp_ms: eq::preamp_ramp_ms(self.s.chunksize, self.s.samplerate) as u64,
-            native: engine::NativeConfig {
-                output: self.s.playback.clone(),
-                rate: self.s.samplerate,
-                buffer: self.s.chunksize,
-                bands: if self.s.bypass {
-                    Vec::new()
-                } else {
-                    self.s.bands.clone()
-                },
-                preamp: eq::effective_preamp(&self.s),
-                limiter: self.s.limiter,
-                low_latency: self.s.low_latency,
+        self.send(Cmd::Apply(engine::NativeConfig {
+            output: self.s.playback.clone(),
+            rate: self.s.samplerate,
+            buffer: self.s.chunksize,
+            bands: if self.s.bypass {
+                Vec::new()
+            } else {
+                self.s.bands.clone()
             },
+            preamp: eq::effective_preamp(&self.s),
+            limiter: self.s.limiter,
+            low_latency: self.s.low_latency,
         }));
-    }
-
-    /// Replaces the engine after the native switch changed; the old one fades out first.
-    fn switch_engine(&mut self) {
-        let Some(old) = self.engine.take() else {
-            return;
-        };
-        let wake = old.wake_ui();
-        drop(old);
-        self.engine = Some(Engine::start(
-            data_dir().join("camilladsp.log"),
-            self.s.mute,
-            self.s.exclude_call_apps,
-            self.s.native_engine,
-            wake,
-        ));
-        if self.running {
-            self.apply();
-        }
     }
 
     fn start(&mut self) {
         self.running = true;
-        // another device may have taken this name since the last probe
-        self.probed_for = None;
         self.apply();
     }
 
@@ -953,7 +867,7 @@ impl Shared {
         self.save_soon();
     }
 
-    /// Saves within 100 ms without touching the engine config.
+    /// Saves within `SAVE_EVERY` without touching the engine config.
     fn save_soon(&mut self) {
         self.dirty_save.get_or_insert(Instant::now());
     }
@@ -969,14 +883,14 @@ impl Shared {
 
     /// Sends due EQ edits to the engine and writes due saves.
     fn flush(&mut self) {
-        let due = |t: Option<Instant>| t.is_some_and(|t| t.elapsed() >= Duration::from_millis(100));
-        if due(self.dirty_eq) {
+        let due = |t: Option<Instant>, every| t.is_some_and(|t| t.elapsed() >= every);
+        if due(self.dirty_eq, APPLY_EVERY) {
             self.dirty_eq = None;
             if self.running {
                 self.apply();
             }
         }
-        if due(self.dirty_save) {
+        if due(self.dirty_save, SAVE_EVERY) {
             self.persist();
         }
     }
@@ -989,9 +903,8 @@ impl Shared {
             None => *st = Status::default(),
             Some(e) => st.clone_from(&e.status.lock().unwrap()),
         }
-        let engine = self.engine.as_ref().and_then(Engine::child_pid);
         let dsp = (st.connected && st.state == "Running").then_some(st.load);
-        self.usage.sample(engine, dsp);
+        self.usage.sample(dsp);
         if self.tcc != tap::TccStatus::Granted {
             if self.tcc_requesting.load(Ordering::SeqCst) {
                 // read it again right after the request returns
@@ -1028,7 +941,6 @@ impl Shared {
                 self.last_default_rate,
                 &self.s.playback,
                 self.s.samplerate,
-                self.running && st.state == "Inactive" && engine::is_format_change(&st.stop_reason),
             );
             self.last_default_rate = default_rate;
             if let Some((pb, rate)) = update {
@@ -1038,7 +950,6 @@ impl Shared {
                 if let Some(rate) = rate {
                     self.s.samplerate = rate;
                 }
-                self.probed_for = None;
                 self.commit();
             }
         }
@@ -1051,13 +962,6 @@ impl Shared {
             {
                 self.start();
             }
-        }
-        // keeps io_frames current for the tooltips, warning and export while stopped too
-        let planned_for = self.io_frames;
-        self.probe_io_frames();
-        if self.running && self.io_frames != planned_for {
-            // e.g. a DAC plugged in after Start: the engine still replays a target sized without it
-            self.dirty_eq.get_or_insert(Instant::now());
         }
         self.history
             .record(&self.s, Instant::now(), self.dragging.is_some());
@@ -1080,7 +984,6 @@ impl Shared {
         if let Some(r) = audio::device_sample_rate(&self.s.playback) {
             self.s.samplerate = r;
         }
-        self.probed_for = None;
         self.commit();
     }
 
@@ -1283,7 +1186,7 @@ impl Shared {
         if self.dirty_save.is_some() || self.save_failed {
             self.persist();
         }
-        // Drop fades out through the mute ramp, kills the camilladsp we spawned and destroys the tap
+        // Drop fades out and closes the devices, which destroys the tap
         self.engine = None;
         self.allow_quit = true;
     }
@@ -1292,8 +1195,8 @@ impl Shared {
         ui.horizontal(|ui| {
             let (lamp, state) = engine_state(st, self.running);
             let state_tip = "Engine status: grey while starting or stopped, green when running. \
-                             After you start processing, device errors trigger retries every 2 s; \
-                             a device sample-rate change stops and asks you to match rates.";
+                             After you start processing, device errors are retried, and a device \
+                             sample-rate change is followed.";
             let (r, lamp_resp) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
             lamp_resp.on_hover_text(state_tip);
             ui.painter().circle_filled(r.center(), 4.0, lamp);
@@ -1318,20 +1221,21 @@ impl Shared {
                         rate_warn = true;
                         item(ui, &format!("{rate} Hz ≠ {configured} Hz"), true).on_hover_ui(|ui| {
                             ui.label(format!(
-                                "Measured capture rate is {rate} Hz but the configured rate is {configured} Hz. \
-                                 Set both devices to the same rate in Audio MIDI Setup."
+                                "The output runs at {rate} Hz but the configured rate is {configured} Hz. \
+                                 The EQ follows the output; pick {rate} Hz as Sample rate, or turn on Follow \
+                                 macOS default output."
                             ));
                         });
                     } else {
                         item(ui, &format!("{rate} Hz"), false).on_hover_text(
-                            "Measured capture rate from the process tap; should match the configured sample rate",
+                            "The rate the output runs at; should match the configured sample rate",
                         );
                     }
                 }
                 item(ui, self.usage.line(), false).on_hover_text(USAGE_TIP);
                 if st.underruns > 0 {
                     item(ui, &format!("underruns {}", st.underruns), false).on_hover_text(
-                        "Playback buffer underruns since engine start. If rising, increase Buffer (chunksize).",
+                        "IO cycles missed since the engine started. If rising, increase Buffer (chunksize).",
                     );
                 }
             }
@@ -1359,18 +1263,13 @@ impl Shared {
                 }
             });
         });
-        if let Some(e) = engine_error(st, self.running) {
+        if let Some(e) = engine_error(st) {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(ERR, e);
                 self.help_button(ui);
             });
         }
         self.tcc_banner(ui);
-        if let Some(w) = self.io_warning() {
-            ui.colored_label(WARN, w).on_hover_text(
-                "CoreAudio pulls more frames per callback than CamillaDSP's max 6x chunksize ringbuffer.",
-            );
-        }
         if let Some(hint) = self.virtual_output_hint() {
             ui.colored_label(WARN, hint);
         }
@@ -1403,7 +1302,7 @@ impl Shared {
         );
         if ui
             .add_enabled(why.is_none(), start)
-            .on_hover_text("Send the current settings to camilladsp and start processing")
+            .on_hover_text("Start processing with the current settings")
             .on_disabled_hover_text(why.unwrap_or_default())
             .clicked()
         {
@@ -1569,14 +1468,6 @@ impl Shared {
                         .on_hover_text("Processing rate; follows the output device when you pick it or with Follow macOS default output");
                     ui.end_row();
                     ui.label("Buffer (chunksize)");
-                    let io_frames = self.io_frames.unwrap_or(self.s.chunksize);
-                    let cs_tip = format!(
-                        "Frames per processing chunk; smaller means lower latency. Target buffer {} \
-                         frames at {} Hz (the larger of 4 ms and two {io_frames}-frame IO buffers, at \
-                         most 6 chunks). Raise it if underruns occur.",
-                        eq::target_level_with_io(self.s.chunksize, self.s.samplerate, io_frames),
-                        self.s.samplerate
-                    );
                     egui::ComboBox::from_id_salt("cs")
                         .selected_text(self.s.chunksize.to_string())
                         .show_ui(ui, |ui| {
@@ -1585,14 +1476,8 @@ impl Shared {
                             }
                         })
                         .response
-                        .on_hover_text(cs_tip);
+                        .on_hover_text("IO buffer in frames; smaller means lower latency. Raise it if underruns occur.");
                     ui.end_row();
-                    if let Some(level) = st.buffer_level {
-                        ui.label("Buffered now");
-                        ui.label(RichText::new(format!("{level} frames")).monospace())
-                            .on_hover_text("Playback ringbuffer fill. Drops toward 0 before underruns.");
-                        ui.end_row();
-                    }
                 });
         let follow = ui
             .checkbox(
@@ -1628,28 +1513,15 @@ impl Shared {
             self.send(Cmd::SetExcludeCallApps(self.s.exclude_call_apps));
             self.save_soon();
         }
-        if ui
-            .checkbox(&mut self.s.native_engine, "Built-in engine (experimental)")
+        changed |= ui
+            .checkbox(&mut self.s.low_latency, "Low latency (needs CamillaTap.driver)")
             .on_hover_text(
-                "Runs the EQ inside CamillaTap instead of camilladsp: lower latency, one process less. \
-                 Switch back here if anything sounds wrong.",
+                "macOS plays into a virtual output that CamillaTap reads directly: about 12 ms instead of 54. \
+                 Call apps then go through the EQ too, and apps set to a particular output skip it.",
             )
-            .changed()
-        {
-            self.switch_engine();
-            self.save_soon();
-        }
-        if self.s.native_engine {
-            changed |= ui
-                .checkbox(&mut self.s.low_latency, "Low latency (needs CamillaTap.driver)")
-                .on_hover_text(
-                    "macOS plays into a virtual output that CamillaTap reads directly: about 11 ms instead of 54. \
-                     Call apps then go through the EQ too, and apps set to a particular output skip it.",
-                )
-                .changed();
-            if !st.low_latency.is_empty() {
-                ui.label(cap(st.low_latency));
-            }
+            .changed();
+        if !st.low_latency.is_empty() {
+            ui.label(cap(st.low_latency));
         }
         changed |= ui
             .checkbox(&mut self.s.autostart, "Start processing when the app opens")
@@ -1782,21 +1654,6 @@ impl Shared {
         {
             ui.ctx().copy_text(eq::to_apo(&self.s));
             self.note = "EQ copied as Equalizer APO text".into();
-        }
-        if ui
-            .button("Export config")
-            .on_hover_text("Write a YAML config usable with `camilladsp <file>`")
-            .clicked()
-        {
-            let p = data_dir().join("camillatap.yml");
-            // JSON is valid YAML, so camilladsp reads it directly
-            let io_frames = self.io_frames.unwrap_or(self.s.chunksize);
-            let body =
-                serde_json::to_string_pretty(&eq::standalone_config(&self.s, io_frames)).unwrap();
-            self.note = match std::fs::write(&p, body) {
-                Ok(_) => format!("saved {}", p.display()),
-                Err(e) => format!("save failed: {e}"),
-            };
         }
         ui.separator();
         if ui
@@ -2278,14 +2135,7 @@ fn kind_glyph_unit(kind: Kind, cut: bool) -> &'static [[f32; 2]; 21] {
             })
         })
     });
-    let idx = match kind {
-        Kind::Peaking => 0,
-        Kind::Lowshelf => 1,
-        Kind::Highshelf => 2,
-        Kind::Lowpass => 3,
-        Kind::Highpass => 4,
-    };
-    &table[idx * 2 + usize::from(cut)]
+    &table[kind as usize * 2 + usize::from(cut)]
 }
 
 /// The filter type as a tiny response curve in `r`, drawn as a cut when the band cuts.
@@ -2466,20 +2316,13 @@ fn engine_state(st: &Status, running: bool) -> (Color32, &str) {
         (false, _) => (OFF, "Starting…"),
         (true, "Running") => (OK, "Running"),
         (true, _) if !running => (OFF, "Stopped"),
-        (true, "Starting") => (WARN, "Starting…"),
         (true, s) => (WARN, s),
     }
 }
 
-/// The engine's error, else the error it stopped with; camilladsp keeps that one after Stop.
-fn engine_error(st: &Status, running: bool) -> Option<String> {
-    if !st.error.is_empty() {
-        Some(st.error.clone())
-    } else if running && engine::is_error_stop(&st.stop_reason) && st.state != "Running" {
-        Some(format!("stopped: {}", st.stop_reason))
-    } else {
-        None
-    }
+/// The engine's error, if it has one.
+fn engine_error(st: &Status) -> Option<String> {
+    (!st.error.is_empty()).then(|| st.error.clone())
 }
 
 /// Why START is disabled, or None when it can run.
@@ -2530,11 +2373,15 @@ fn hide_shortcut(events: &[egui::Event]) -> bool {
 
 impl Shared {
     fn idle_repaint_delay(&self) -> Duration {
-        let debounce = [self.dirty_eq, self.dirty_save]
-            .into_iter()
-            .flatten()
-            .map(|t| Duration::from_millis(100).saturating_sub(t.elapsed()))
-            .min();
+        let left =
+            |t: Option<Instant>, every: Duration| t.map(|t| every.saturating_sub(t.elapsed()));
+        let debounce = [
+            left(self.dirty_eq, APPLY_EVERY),
+            left(self.dirty_save, SAVE_EVERY),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         if let Some(d) = debounce {
             return d.max(Duration::from_millis(16));
         }
@@ -2729,8 +2576,8 @@ impl Shared {
                     });
                 ui.separator();
                 if ui
-                    .button("Open log folder")
-                    .on_hover_text("Show camilladsp.log and settings.json in Finder")
+                    .button("Open data folder")
+                    .on_hover_text("Show settings.json in Finder")
                     .clicked()
                     && let Err(e) = Command::new("open").arg(data_dir()).status()
                 {
@@ -2806,9 +2653,6 @@ impl Shared {
                     };
                     parts.push((format!("{rate} Hz"), c));
                 }
-                if let Some(level) = st.buffer_level {
-                    parts.push((format!("buf {level}"), INK_DIM));
-                }
                 if st.underruns > 0 {
                     parts.push((format!("underruns {}", st.underruns), INK_DIM));
                 }
@@ -2829,7 +2673,7 @@ impl Shared {
         if let Some(hint) = self.virtual_output_hint() {
             ui.label(RichText::new(hint).small().color(WARN));
         }
-        if let Some(e) = engine_error(st, self.running) {
+        if let Some(e) = engine_error(st) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(e).small().color(ERR));
                 if ui
@@ -2840,9 +2684,6 @@ impl Shared {
                     self.open_full(ctx, true);
                 }
             });
-        }
-        if let Some(w) = self.io_warning() {
-            ui.label(RichText::new(w).small().color(WARN));
         }
         if !self.note.is_empty() {
             ui.label(RichText::new(&self.note).small().weak());
@@ -3171,7 +3012,7 @@ impl eframe::App for App {
     }
 
     /// Any exit (tray Quit, a closed window without tray, app termination) saves, restores and stops the
-    /// engine here, so the leaked menu bar timer can't outlive it with camilladsp running.
+    /// engine here, so the leaked menu bar timer can't outlive it with the engine running.
     fn on_exit(&mut self) {
         self.sh.lock().unwrap().quit();
     }
@@ -3351,7 +3192,6 @@ mod tests {
             // still fading out after Stop
             (true, "Running", false, (OK, "Running")),
             (true, "Inactive", false, (OFF, "Stopped")),
-            (true, "Starting", true, (WARN, "Starting…")),
             (true, "Inactive", true, (WARN, "Inactive")),
         ] {
             let st = Status {
@@ -3417,25 +3257,6 @@ mod tests {
     }
 
     #[test]
-    fn io_buffer_warning_only_when_io_pull_exceeds_target() {
-        assert!(
-            io_buffer_warning(64, 48000, 512)
-                .unwrap()
-                .contains("raise Buffer to 128+")
-        );
-        assert_eq!(io_buffer_warning(128, 48000, 512), None);
-        assert_eq!(io_buffer_warning(256, 48000, 512), None);
-        assert_eq!(io_buffer_warning(64, 48000, 64), None);
-        assert_eq!(io_buffer_warning(0, 48000, 512), None);
-        // 768 < 1024 at 128 already; 256 is the smallest choice that covers it
-        assert!(
-            io_buffer_warning(128, 48000, 1024)
-                .unwrap()
-                .contains("raise Buffer to 256+")
-        );
-    }
-
-    #[test]
     fn popover_cap_stays_within_screen_points() {
         assert_eq!(pop_max_h(1.0), POP_MAX_H);
         assert!(pop_max_h(1.5) * 1.5 <= POP_MAX_H + 0.01);
@@ -3485,17 +3306,9 @@ mod tests {
     }
 
     #[test]
-    fn io_probe_retries_a_missed_device_only_after_the_retry_interval() {
-        assert!(io_probe_due(false, None));
-        assert!(!io_probe_due(true, None));
-        assert!(!io_probe_due(true, Some(Duration::from_secs(1))));
-        assert!(io_probe_due(true, Some(IO_RETRY)));
-    }
-
-    #[test]
     fn output_follows_real_default_devices_and_rates_only() {
         let f = |follow, out, rate, last, pb: &str, current| {
-            follow_output_update(follow, out, rate, last, pb, current, false)
+            follow_output_update(follow, out, rate, last, pb, current)
         };
         let boom = Some("BOOM".to_string());
         let same = Some(48000);
@@ -3550,14 +3363,6 @@ mod tests {
                 "{virt}"
             );
         }
-        // the rate changed and came back between two checks: apply again, but only once it matches
-        let stopped = |follow, rate| {
-            follow_output_update(follow, Some("BOOM"), rate, same, "BOOM", 48000, true)
-        };
-        assert_eq!(stopped(true, Some(48000)), Some((None, None)));
-        assert_eq!(stopped(true, Some(44100)), Some((None, Some(44100))));
-        assert_eq!(stopped(true, None), None);
-        assert_eq!(stopped(false, Some(48000)), None);
     }
 
     #[test]

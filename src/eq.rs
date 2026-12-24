@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::fmt::Write;
@@ -9,7 +8,7 @@ use std::path::Path;
 pub const F_MIN: f64 = 20.0;
 pub const F_MAX: f64 = 20000.0;
 
-// what the editor offers and the engine config is held to
+// what the editor offers and the engine is held to
 pub const FREQ_MIN: f64 = 10.0;
 pub const GAIN_MIN: f64 = -24.0;
 pub const GAIN_MAX: f64 = 12.0;
@@ -75,7 +74,7 @@ impl Default for Band {
 }
 
 impl Band {
-    /// The band as the engine runs it, held to the editor's ranges: camilladsp rejects the whole config for a
+    /// The band as the engine runs it, held to the editor's ranges: the filter math breaks on a
     /// Q <= 0 or a frequency at or past Nyquist (an old 48 kHz band after a switch to a 44.1 kHz output, an import).
     pub fn sane(&self, fs: f64) -> Band {
         Band {
@@ -141,7 +140,7 @@ impl Preset {
     }
 }
 
-/// Unknown keys (the old `capture`, `volume` and `resampler`) are ignored, so older settings files still load.
+/// Unknown keys (the old `capture`, `volume`, `resampler` and `native_engine`) are ignored, so older settings files still load.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -162,9 +161,7 @@ pub struct Settings {
     pub follow_default_output: bool,
     /// FaceTime, Zoom and other call apps bypass the tap (and the EQ).
     pub exclude_call_apps: bool,
-    /// Run the EQ in this process instead of in camilladsp.
-    pub native_engine: bool,
-    /// The native engine takes the sound from CamillaTap.driver, when it's installed, instead of from a tap.
+    /// The engine takes the sound from CamillaTap.driver, when it's installed, instead of from a tap.
     pub low_latency: bool,
     /// Draw the live spectrum behind the response curve.
     pub analyzer: bool,
@@ -208,7 +205,6 @@ impl Default for Settings {
             start_hidden: false,
             follow_default_output: true,
             exclude_call_apps: true,
-            native_engine: false,
             low_latency: true,
             analyzer: true,
             presets: BTreeMap::new(),
@@ -392,104 +388,6 @@ pub fn effective_preamp(s: &Settings) -> f64 {
 /// The bands boost more than the preamp takes away, so the peak limiter turns loud passages down.
 pub fn boost_exceeds_preamp(s: &Settings) -> bool {
     effective_preamp(s) > auto_preamp(&s.bands, s.samplerate as f64)
-}
-
-/// Ringbuffer target fill: at least ~4 ms and two CoreAudio IO callbacks, clamped to the engine's
-/// chunksize..=6*chunksize limits. A target under one IO pull (128-chunk vs 512-frame callback) underruns.
-pub fn target_level_with_io(chunksize: u32, samplerate: u32, io_frames: u32) -> u32 {
-    if chunksize == 0 {
-        return 0;
-    }
-    let margin_4ms = (samplerate as f64 * 0.004).round() as u32;
-    let callback_margin = io_frames.max(chunksize).saturating_mul(2);
-    margin_4ms
-        .max(callback_margin)
-        .clamp(chunksize, chunksize.saturating_mul(6))
-}
-
-const BASE_RAMP_MS: f64 = 25.0;
-
-/// Ramp time of the preamp, at least one chunk: camilladsp rounds it to whole chunks, and zero chunks is a jump.
-pub fn preamp_ramp_ms(chunksize: u32, samplerate: u32) -> f64 {
-    if samplerate == 0 {
-        return BASE_RAMP_MS;
-    }
-    BASE_RAMP_MS.max((chunksize as f64 * 1000.0 / samplerate as f64).ceil())
-}
-
-/// Full CamillaDSP v5 config: the process tap aggregate in, the DAC out, preamp + biquads on both channels.
-/// Tests only; the app passes the devices' probed IO buffer to `build_config_with_io`.
-#[cfg(test)]
-pub fn build_config(s: &Settings) -> Value {
-    build_config_with_io(s, s.chunksize)
-}
-
-/// `build_config` with `target_level` sized for the CoreAudio IO buffer the engine will get.
-/// The preamp's value isn't in it: the engine thread sets it on the Aux1 fader.
-pub fn build_config_with_io(s: &Settings, io_frames: u32) -> Value {
-    let mut filters = serde_json::Map::new();
-    let mut names = vec![json!("preamp")];
-    filters.insert(
-        "preamp".into(),
-        // a Gain filter jumps to a new value, which clicks; this one ramps
-        json!({"type": "Volume", "parameters": {"fader": "Aux1", "ramp_time_ms": preamp_ramp_ms(s.chunksize, s.samplerate)}}),
-    );
-    for (i, b) in s.bands.iter().enumerate() {
-        let mut b = b.sane(s.samplerate as f64);
-        // off is a 0 dB bell, which changes nothing: camilladsp clicks when a filter or step comes or goes
-        if !b.on || s.bypass {
-            (b.kind, b.gain) = (Kind::Peaking, 0.0);
-        }
-        let name = format!("band{}", i + 1);
-        let mut p = json!({"type": format!("{:?}", b.kind), "freq": b.freq, "q": b.q});
-        if b.kind.has_gain() {
-            p["gain"] = json!(b.gain);
-        }
-        filters.insert(name.clone(), json!({"type": "Biquad", "parameters": p}));
-        names.push(json!(name));
-    }
-    let mut config = json!({
-        "title": "camillatap",
-        "devices": {
-            "samplerate": s.samplerate,
-            "chunksize": s.chunksize,
-            // the tap and the DAC run on different clocks; the resampler absorbs the drift
-            "enable_rate_adjust": true,
-            // AsyncPoly has no anti-imaging filter: Cubic distorts 10 kHz at -34 dB and loses 4 dB at 20 kHz;
-            // this one stays under -130 dB for 1.3 ms more latency
-            "resampler": {"type": "AsyncSinc", "profile": "Fast"},
-            "capture": {"type": "CoreAudio", "channels": 2, "device": crate::tap::TAP_AGGREGATE_NAME},
-            "playback": {"type": "CoreAudio", "channels": 2, "device": s.playback},
-        },
-        "filters": filters,
-        // delays the sound by the attack time, so it's already turned down when a peak arrives;
-        // on by default, since cuts alone can raise the peaks of a loud master by several dB;
-        // a peak at exactly 0 dB counts as clipped on integer DAC formats
-        "processors": {"limiter": {"type": "LookaheadLimiter", "parameters": {
-            "channels": 2, "limit": -0.1, "attack": 1.0, "attack_unit": "ms", "release": 150.0, "release_unit": "ms",
-        }}},
-        "pipeline": [
-            {"type": "Filter", "channels": [0, 1], "names": names},
-            {"type": "Processor", "name": "limiter"},
-        ],
-    });
-    if !s.limiter {
-        config["pipeline"].as_array_mut().unwrap().pop();
-    }
-    // the default target is one chunk, which underran 16-18/min on sustained CoreAudio at chunksize 64
-    if s.chunksize > 0 {
-        config["devices"]["target_level"] =
-            json!(target_level_with_io(s.chunksize, s.samplerate, io_frames));
-    }
-    config
-}
-
-/// The config for running `camilladsp <file>` without the app: nothing sets the fader there, so the preamp is a plain gain.
-pub fn standalone_config(s: &Settings, io_frames: u32) -> Value {
-    let mut config = build_config_with_io(s, io_frames);
-    config["filters"]["preamp"] =
-        json!({"type": "Gain", "parameters": {"gain": effective_preamp(s)}});
-    config
 }
 
 /// The EQ as Equalizer APO text, which `parse_apo` reads back.
@@ -1090,7 +988,7 @@ mod tests {
     }
 
     #[test]
-    fn engine_config_never_carries_values_camilladsp_rejects() {
+    fn the_engine_never_runs_values_out_of_range() {
         let mut s = Settings {
             samplerate: 44100,
             auto_preamp: false,
@@ -1110,18 +1008,13 @@ mod tests {
             q: f64::INFINITY,
             ..Band::default()
         };
-        let c = build_config(&s);
         assert_eq!(effective_preamp(&s), 0.0);
-        let b3 = &c["filters"]["band3"]["parameters"];
-        assert_eq!(
-            (b3["freq"].as_f64(), b3["gain"].as_f64(), b3["q"].as_f64()),
-            (Some(21950.0), Some(12.0), Some(0.1))
-        );
-        let b4 = &c["filters"]["band4"]["parameters"];
-        assert_eq!(
-            (b4["freq"].as_f64(), b4["q"].as_f64()),
-            (Some(10.0), Some(20.0))
-        );
+        let b3 = s.bands[2].sane(44100.0);
+        assert_eq!((b3.freq, b3.gain, b3.q), (21950.0, 12.0, 0.1));
+        let b4 = s.bands[3].sane(44100.0);
+        assert_eq!((b4.freq, b4.q), (10.0, 20.0));
+        let p = crate::dsp::Params::new(&s.bands, 0.0, true, false, 44100.0);
+        assert!(p.coeffs.iter().flatten().all(|c| c.is_finite()));
         // the drawn curve and the auto preamp see the same clamped bands
         assert!(
             response(&s.bands, 44100.0, 50)
@@ -1129,6 +1022,31 @@ mod tests {
                 .all(|p| p[1].is_finite())
         );
         assert!(auto_preamp(&s.bands, 44100.0).is_finite());
+    }
+
+    #[test]
+    fn coeffs_match_the_rbj_cookbook() {
+        use Kind::*;
+        #[rustfmt::skip]
+        let cases = [
+            (Peaking, 1000.0, 6.0, 2.0, 48000.0, [1.02247276822, -1.938116580557, 0.932367743911, -1.938116580557, 0.954840512131]),
+            (Lowshelf, 100.0, 4.0, 0.7, 44100.0, [1.002350687642, -1.981816699121, 0.979719266746, -1.981863430119, 0.98202322339]),
+            (Highshelf, 10000.0, -5.0, 0.7, 48000.0, [0.717635558924, -0.101063539597, 0.122149011877, -0.467184895745, 0.205905926948]),
+            (Lowpass, 15000.0, 0.0, 0.71, 44100.0, [0.481895850248, 0.963791700495, 0.481895850248, 0.67309416419, 0.2544892368]),
+            (Highpass, 30.0, 0.0, 0.71, 96000.0, [0.998618204482, -1.997236408964, 0.998618204482, -1.997234483969, 0.997238333959]),
+        ];
+        for (kind, freq, gain, q, fs, want) in cases {
+            let band = Band {
+                on: true,
+                kind,
+                freq,
+                gain,
+                q,
+            };
+            for (got, want) in coeffs(&band, fs).into_iter().zip(want) {
+                assert!((got - want).abs() < 1e-9, "{kind:?}: {got} != {want}");
+            }
+        }
     }
 
     #[test]
@@ -1173,34 +1091,7 @@ mod tests {
     }
 
     #[test]
-    fn config_flattens_disabled_bands_and_skips_gain_on_filters() {
-        let s = Settings {
-            bands: vec![
-                Band {
-                    kind: Kind::Highpass,
-                    freq: 30.0,
-                    q: 0.707,
-                    ..Band::default()
-                },
-                Band {
-                    on: false,
-                    kind: Kind::Lowshelf,
-                    gain: 3.0,
-                    ..Band::default()
-                },
-            ],
-            ..Settings::default()
-        };
-        let c = build_config(&s);
-        assert!(c["filters"]["band1"]["parameters"].get("gain").is_none());
-        assert_eq!(
-            c["filters"]["band2"]["parameters"],
-            json!({"type": "Peaking", "freq": 1000.0, "q": 1.0, "gain": 0.0})
-        );
-    }
-
-    #[test]
-    fn bypass_keeps_preamp_flattens_bands() {
+    fn bypass_keeps_preamp() {
         let s = Settings {
             bands: vec![Band {
                 gain: 3.0,
@@ -1209,96 +1100,7 @@ mod tests {
             bypass: true,
             ..Settings::default()
         };
-        let c = build_config(&s);
         assert_eq!(effective_preamp(&s), -3.0);
-        assert_eq!(c["filters"]["band1"]["parameters"]["gain"], json!(0.0));
-    }
-
-    /// camilladsp rebuilds its pipeline when a filter or step comes or goes, which clicks.
-    #[test]
-    fn edits_never_change_the_pipeline() {
-        let mut s = Settings::default();
-        let steps = |s: &Settings| {
-            let c = build_config(s);
-            // a changed preamp filter would jump instead of ramp
-            (
-                c["pipeline"].clone(),
-                c["processors"].clone(),
-                c["filters"]["preamp"].clone(),
-            )
-        };
-        let all_off = steps(&s);
-        assert_eq!(all_off.0[0]["names"].as_array().unwrap().len(), 1 + N_BANDS);
-        assert_eq!(
-            all_off.0[1],
-            json!({"type": "Processor", "name": "limiter"})
-        );
-        s.bands[7].on = true;
-        s.bands[7].gain = 8.0;
-        assert_eq!(steps(&s), all_off);
-        s.auto_preamp = false;
-        assert_eq!(steps(&s), all_off);
-        s.bypass = true;
-        assert_eq!(steps(&s), all_off);
-    }
-
-    #[test]
-    fn preamp_ramp_lasts_at_least_one_chunk() {
-        for (chunksize, samplerate, ms) in [
-            (128, 48000, 25.0),
-            (1024, 48000, 25.0),
-            (4096, 24000, 171.0),
-            (2048, 16000, 128.0),
-            (128, 0, 25.0),
-        ] {
-            assert_eq!(
-                preamp_ramp_ms(chunksize, samplerate),
-                ms,
-                "{chunksize} at {samplerate}"
-            );
-        }
-        let s = Settings {
-            chunksize: 4096,
-            samplerate: 24000,
-            ..Settings::default()
-        };
-        assert_eq!(
-            build_config(&s)["filters"]["preamp"]["parameters"]["ramp_time_ms"],
-            171.0
-        );
-    }
-
-    #[test]
-    fn limiter_switch_only_drops_its_pipeline_step() {
-        let mut s = Settings::default();
-        let on = build_config(&s);
-        s.limiter = false;
-        let mut off = build_config(&s);
-        assert_eq!(off["pipeline"].as_array().unwrap().len(), 1);
-        off["pipeline"] = on["pipeline"].clone();
-        assert_eq!(off, on);
-    }
-
-    #[test]
-    fn only_the_exported_config_carries_the_preamp_value() {
-        let s = Settings {
-            auto_preamp: false,
-            preamp: -4.5,
-            ..Settings::default()
-        };
-        let live = build_config_with_io(&s, 512);
-        let mut export = standalone_config(&s, 512);
-        assert_eq!(live["pipeline"][0]["names"][0], "preamp");
-        assert_eq!(
-            live["filters"]["preamp"],
-            json!({"type": "Volume", "parameters": {"fader": "Aux1", "ramp_time_ms": 25.0}})
-        );
-        assert_eq!(
-            export["filters"]["preamp"],
-            json!({"type": "Gain", "parameters": {"gain": -4.5}})
-        );
-        export["filters"]["preamp"] = live["filters"]["preamp"].clone();
-        assert_eq!(export, live);
     }
 
     /// JSON has no infinity: it saves as null, and settings.json with a null number doesn't load again.
@@ -1332,77 +1134,10 @@ mod tests {
     }
 
     #[test]
-    fn config_captures_the_tap_with_rate_adjust_and_sinc_resampler() {
-        let config = build_config(&Settings::default());
-        let d = &config["devices"];
-        assert_eq!(d["capture"]["device"], json!("CamillaTap Input"));
-        assert_eq!(d["enable_rate_adjust"], json!(true));
-        assert_eq!(
-            d["resampler"],
-            json!({"type": "AsyncSinc", "profile": "Fast"})
-        );
-        assert_eq!(config["title"], json!("camillatap"));
-    }
-
-    #[test]
     fn defaults_follow_the_output_and_exclude_calls() {
         let s = Settings::default();
         assert_eq!(s.chunksize, 128);
         assert!(s.follow_default_output && s.exclude_call_apps);
-    }
-
-    #[test]
-    fn target_level_follows_chunksize_and_rate() {
-        for (chunksize, samplerate, target) in [
-            (16, 48000, 96),
-            (64, 48000, 192),
-            (128, 48000, 256),
-            (256, 48000, 512),
-            (1024, 48000, 2048),
-            (64, 96000, 384),
-            (128, 96000, 384),
-            (256, 96000, 512),
-            (1024, 96000, 2048),
-        ] {
-            let s = Settings {
-                chunksize,
-                samplerate,
-                ..Settings::default()
-            };
-            let d = &build_config(&s)["devices"];
-            assert_eq!(
-                d["target_level"],
-                json!(target),
-                "{chunksize} at {samplerate}"
-            );
-        }
-        assert_eq!(Settings::default().chunksize, 128);
-    }
-
-    #[test]
-    fn target_level_covers_two_io_callbacks() {
-        for (chunksize, io_frames, target) in [
-            (64, 64, 192),
-            (128, 128, 256),
-            (128, 512, 768),
-            (256, 256, 512),
-            (1024, 512, 2048),
-            (0, 512, 0),
-        ] {
-            assert_eq!(
-                target_level_with_io(chunksize, 48000, io_frames),
-                target,
-                "{chunksize} with {io_frames}-frame IO"
-            );
-        }
-        let s = Settings {
-            chunksize: 128,
-            ..Settings::default()
-        };
-        assert_eq!(
-            build_config_with_io(&s, 512)["devices"]["target_level"],
-            json!(768)
-        );
     }
 
     #[test]
@@ -1415,6 +1150,7 @@ mod tests {
 
     #[test]
     fn settings_with_removed_volume_and_resampler_load_and_save() {
+        use serde_json::{Value, json};
         let dir = std::env::temp_dir().join(format!("camillatap-legacy-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
@@ -1424,17 +1160,19 @@ mod tests {
             ..Settings::default()
         };
         s.presets.insert(s.preset.clone(), s.to_preset());
+        s.bands[2].on = true;
         for resampler in [json!("AsyncSincBalanced"), Value::Null, json!({})] {
             let mut legacy = serde_json::to_value(&s).unwrap();
             legacy["volume"] = json!(-12.0);
             legacy["resampler"] = resampler;
+            legacy["native_engine"] = json!(false);
             std::fs::write(&path, legacy.to_string()).unwrap();
             let (loaded, note, blocked) = load_settings(&path);
             assert!(note.is_empty() && !blocked, "{note}");
             assert!(path.exists());
             assert_eq!(
-                (loaded.mute, &loaded.preset, &loaded.presets),
-                (s.mute, &s.preset, &s.presets)
+                (loaded.mute, &loaded.preset, &loaded.presets, &loaded.bands),
+                (s.mute, &s.preset, &s.presets, &s.bands)
             );
         }
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1517,51 +1255,5 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         assert!(save_settings(&dir.join("missing/settings.json"), &s).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-}
-
-#[cfg(test)]
-mod engine_check {
-    use super::*;
-
-    /// Needs the app's camilladsp binary: `cargo test -- --ignored`.
-    #[test]
-    #[ignore]
-    fn camilladsp_accepts_generated_config() {
-        let mut s = Settings {
-            playback: "BOOM".into(),
-            ..Settings::default()
-        };
-        s.bands = Kind::ALL
-            .iter()
-            .map(|&kind| Band {
-                kind,
-                gain: 2.0,
-                freq: 500.0,
-                ..Band::default()
-            })
-            .collect();
-        let p = std::env::temp_dir().join("camillatap-check.yml");
-        for chunksize in [1024, 256, 128, 64] {
-            s.chunksize = chunksize;
-            for io_frames in [chunksize, 512] {
-                for config in [
-                    build_config_with_io(&s, io_frames),
-                    standalone_config(&s, io_frames),
-                ] {
-                    std::fs::write(&p, serde_json::to_string_pretty(&config).unwrap()).unwrap();
-                    let out = std::process::Command::new(crate::engine::binary_path())
-                        .arg("-c")
-                        .arg(&p)
-                        .output()
-                        .expect("camilladsp in the app's data folder");
-                    assert!(
-                        out.status.success(),
-                        "{chunksize} with {io_frames}-frame IO: {}",
-                        String::from_utf8_lossy(&out.stderr)
-                    );
-                }
-            }
-        }
     }
 }

@@ -1,14 +1,11 @@
 //! Core Audio process taps (macOS 14.2+) through raw FFI: the Audio Capture TCC preflight and request,
 //! CATapDescription, RAII guards for a tap and the aggregate device that exposes it, and process lookups.
 
-use crate::audio::AudioBuffer;
-use crate::spectrum::Ring;
 use std::ffi::{CStr, c_char, c_void};
 use std::mem::{MaybeUninit, size_of};
 use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
 pub type ObjectId = u32;
 type CFTypeRef = *const c_void;
@@ -16,14 +13,12 @@ type CFStringRef = *const c_void;
 type Id = *mut c_void;
 type Sel = *mut c_void;
 
-/// UID and name of the public tap-only aggregate camilladsp captures from.
+/// UID and name of the public tap-only aggregate older versions captured from.
 pub const TAP_AGGREGATE_UID: &str = "dev.local.camillatap.tap";
 pub const TAP_AGGREGATE_NAME: &str = "CamillaTap Input";
 /// The private aggregate that only exists for a moment to trigger the Audio Capture prompt.
 const PERMISSION_AGGREGATE_UID: &str = "dev.local.camillatap.permission";
 const PERMISSION_AGGREGATE_NAME: &str = "CamillaTap Permission";
-const SPECTRUM_AGGREGATE_UID: &str = "dev.local.camillatap.spectrum";
-const SPECTRUM_AGGREGATE_NAME: &str = "CamillaTap Spectrum";
 /// Calls stay out of the EQ (and keep their own echo cancellation) when excluded from the tap.
 pub const CALL_APP_BUNDLE_IDS: &[&str] = &[
     "com.apple.FaceTime",
@@ -56,12 +51,10 @@ const BUNDLE_ID_TO_PLUGIN: u32 = fourcc(b"bidp");
 const PID_TO_PROCESS: u32 = fourcc(b"id2p");
 const PROCESS_LIST: u32 = fourcc(b"prs#");
 const PROCESS_BUNDLE_ID: u32 = fourcc(b"pbid");
-const PROCESS_RUNNING_INPUT: u32 = fourcc(b"piri");
-const PROCESS_RUNNING_OUTPUT: u32 = fourcc(b"piro");
 const NOMINAL_RATE: u32 = fourcc(b"nsrt");
 const TAP_LIST: u32 = fourcc(b"tps#");
 const SERVICE_RESTARTED: u32 = fourcc(b"srst");
-const PROCESSOR_OVERLOAD: u32 = fourcc(b"over");
+pub const PROCESSOR_OVERLOAD: u32 = fourcc(b"over");
 const IO_PROC_STREAM_USAGE: u32 = fourcc(b"suse");
 pub const OBJECT_NAME: u32 = fourcc(b"lnam");
 const TAP_UID: u32 = fourcc(b"tuid");
@@ -516,8 +509,6 @@ pub fn default_output() -> Option<ObjectId> {
 }
 
 pub fn set_default_output(id: ObjectId) -> Result<(), String> {
-    // ahead of the listener, which can run after the caller has already gone on
-    mark_default_output_changed();
     set(
         SYSTEM_OBJECT,
         DEFAULT_OUTPUT,
@@ -555,13 +546,6 @@ pub fn process_object(pid: i32) -> Option<ObjectId> {
         .filter(|&id| id != 0)
 }
 
-/// Whether `process` is really doing both input and output IO; true when that can't be read.
-pub fn process_runs_io(process: ObjectId) -> bool {
-    [PROCESS_RUNNING_INPUT, PROCESS_RUNNING_OUTPUT]
-        .iter()
-        .all(|&s| get::<u32>(process, s, SCOPE_GLOBAL).unwrap_or(1) != 0)
-}
-
 /// `bundle` is one of `targets` or a helper inside one (e.g. "com.hnc.Discord.helper"), which Electron apps play
 /// their audio from.
 pub fn matches_bundle_id(bundle: &str, targets: &[&str]) -> bool {
@@ -588,25 +572,6 @@ pub static COREAUDIO_RESTARTED: AtomicBool = AtomicBool::new(false);
 pub static PROCESSES_CHANGED: AtomicBool = AtomicBool::new(true);
 /// macOS default output device ('dOut') changed since the UI last read it.
 pub static DEFAULT_OUTPUT_CHANGED: AtomicBool = AtomicBool::new(true);
-/// When the default output last changed, see `default_output_settle`.
-static DEFAULT_OUTPUT_CHANGED_AT: Mutex<Option<Instant>> = Mutex::new(None);
-const DEFAULT_OUTPUT_SETTLE: Duration = Duration::from_millis(500);
-
-pub fn mark_default_output_changed() {
-    *DEFAULT_OUTPUT_CHANGED_AT.lock().unwrap() = Some(Instant::now());
-}
-
-/// How long to still leave camilladsp's devices alone: its AudioUnit moves to a new default output by itself, and
-/// closing it meanwhile deadlocks inside CoreAudio.
-pub fn default_output_settle() -> Duration {
-    DEFAULT_OUTPUT_CHANGED_AT
-        .lock()
-        .unwrap()
-        .map_or(Duration::ZERO, |t| {
-            DEFAULT_OUTPUT_SETTLE.saturating_sub(t.elapsed())
-        })
-}
-
 unsafe extern "C" fn on_service_restarted(
     _id: ObjectId,
     _count: u32,
@@ -635,50 +600,41 @@ unsafe extern "C" fn on_default_output_changed(
     _addresses: *const PropertyAddress,
     _client: *mut c_void,
 ) -> i32 {
-    mark_default_output_changed();
     DEFAULT_OUTPUT_CHANGED.store(true, Ordering::Release);
     0
 }
 
 /// Sets `COREAUDIO_RESTARTED` whenever coreaudiod restarts ('srst').
 pub fn watch_coreaudio_restarts() -> Result<(), String> {
-    let addr = address(SERVICE_RESTARTED, SCOPE_GLOBAL);
-    // SAFETY: the listener is a static function that ignores its client data
-    check(
-        unsafe {
-            AudioObjectAddPropertyListener(SYSTEM_OBJECT, &addr, on_service_restarted, null_mut())
-        },
-        "AudioObjectAddPropertyListener",
+    ListenerGuard::new(
+        SYSTEM_OBJECT,
+        SERVICE_RESTARTED,
+        SCOPE_GLOBAL,
+        on_service_restarted,
     )
+    .map(std::mem::forget)
 }
 
 /// Sets `PROCESSES_CHANGED` whenever an audio process starts or exits ('prs#').
 pub fn watch_process_list() -> Result<(), String> {
-    let addr = address(PROCESS_LIST, SCOPE_GLOBAL);
-    // SAFETY: the listener is a static function that ignores its client data
-    check(
-        unsafe {
-            AudioObjectAddPropertyListener(SYSTEM_OBJECT, &addr, on_processes_changed, null_mut())
-        },
-        "AudioObjectAddPropertyListener(prs#)",
+    ListenerGuard::new(
+        SYSTEM_OBJECT,
+        PROCESS_LIST,
+        SCOPE_GLOBAL,
+        on_processes_changed,
     )
+    .map(std::mem::forget)
 }
 
 /// Sets `DEFAULT_OUTPUT_CHANGED` whenever macOS switches the default output device ('dOut').
 pub fn watch_default_output() -> Result<(), String> {
-    let addr = address(DEFAULT_OUTPUT, SCOPE_GLOBAL);
-    // SAFETY: the listener is a static function that ignores its client data
-    check(
-        unsafe {
-            AudioObjectAddPropertyListener(
-                SYSTEM_OBJECT,
-                &addr,
-                on_default_output_changed,
-                null_mut(),
-            )
-        },
-        "AudioObjectAddPropertyListener(dOut)",
+    ListenerGuard::new(
+        SYSTEM_OBJECT,
+        DEFAULT_OUTPUT,
+        SCOPE_GLOBAL,
+        on_default_output_changed,
     )
+    .map(std::mem::forget)
 }
 
 /// Calls `listener`, without client data, when a property changes, until dropped.
@@ -719,11 +675,11 @@ impl Drop for ListenerGuard {
     }
 }
 
-/// IO cycles missed on any device an `OverloadWatch` is on.
+/// IO cycles missed on any device `on_overload` listens to.
 // static, so a notification still in flight while its watch is removed can't touch freed memory
 pub static OVERLOADS: AtomicU64 = AtomicU64::new(0);
 
-unsafe extern "C" fn on_overload(
+pub unsafe extern "C" fn on_overload(
     _id: ObjectId,
     _count: u32,
     _addresses: *const PropertyAddress,
@@ -731,31 +687,6 @@ unsafe extern "C" fn on_overload(
 ) -> i32 {
     OVERLOADS.fetch_add(1, Ordering::Relaxed);
     0
-}
-
-/// Counts a device's missed IO cycles ('over') in `OVERLOADS` until dropped.
-pub struct OverloadWatch {
-    device: ObjectId,
-}
-
-impl OverloadWatch {
-    pub fn new(device: ObjectId) -> Result<Self, String> {
-        let addr = address(PROCESSOR_OVERLOAD, SCOPE_GLOBAL);
-        // SAFETY: the listener is a static function that ignores its client data
-        check(
-            unsafe { AudioObjectAddPropertyListener(device, &addr, on_overload, null_mut()) },
-            "AudioObjectAddPropertyListener(over)",
-        )?;
-        Ok(Self { device })
-    }
-}
-
-impl Drop for OverloadWatch {
-    fn drop(&mut self) {
-        let addr = address(PROCESSOR_OVERLOAD, SCOPE_GLOBAL);
-        // SAFETY: the same listener and client data `new` added
-        unsafe { AudioObjectRemovePropertyListener(self.device, &addr, on_overload, null_mut()) };
-    }
 }
 
 /// The audio server plug-in with this bundle id, None when it isn't installed.
@@ -1066,62 +997,6 @@ pub unsafe extern "C" fn noop_proc(
     0
 }
 
-/// Mixes one IO cycle of the tap down to mono and pushes it into the Ring behind `client`.
-unsafe extern "C" fn spectrum_proc(
-    _device: ObjectId,
-    _now: *const c_void,
-    input: *const c_void,
-    _input_time: *const c_void,
-    _output: *mut c_void,
-    _output_time: *const c_void,
-    client: *mut c_void,
-) -> i32 {
-    if input.is_null() {
-        return 0;
-    }
-    // SAFETY: `client` is the Ring its SpectrumIo keeps alive until the IOProc has stopped; `input` is this
-    // cycle's AudioBufferList, a u32 count and then that many AudioBuffers at offset 8
-    unsafe {
-        let ring = &*client.cast::<Ring>();
-        let count = *input.cast::<u32>() as usize;
-        if count == 0 {
-            return 0;
-        }
-        let buffers = std::slice::from_raw_parts(input.byte_add(8).cast::<AudioBuffer>(), count);
-        // shortcut: assumes Float32 samples (what process taps deliver), check 'sfmt' if a tap ever reports otherwise
-        if count == 1 && buffers[0].channels == 2 && !buffers[0].data.is_null() {
-            let n = buffers[0].size as usize / 8;
-            let samples = std::slice::from_raw_parts(buffers[0].data.cast::<f32>(), n * 2);
-            ring.push_block(n, |f| 0.5 * (samples[f * 2] + samples[f * 2 + 1]));
-            return 0;
-        }
-        let frames = |b: &AudioBuffer| b.size as usize / 4 / (b.channels as usize).max(1);
-        let live = || {
-            buffers
-                .iter()
-                .filter(|b| b.channels > 0 && !b.data.is_null())
-        };
-        let channels: u32 = live().map(|b| b.channels).sum();
-        if channels == 0 {
-            return 0;
-        }
-        let inv_ch = 1.0 / channels as f32;
-        let n = live().map(frames).min().unwrap_or(0);
-        ring.push_block(n, |frame| {
-            let mut sum = 0.0;
-            for b in live() {
-                let ch = b.channels as usize;
-                let samples = b.data.cast::<f32>().add(frame * ch);
-                for c in 0..ch {
-                    sum += *samples.add(c);
-                }
-            }
-            sum * inv_ch
-        });
-    }
-    0
-}
-
 /// An IOProc on a device; drop stops it, then destroys it.
 pub struct IoProcGuard {
     device: ObjectId,
@@ -1203,47 +1078,6 @@ impl Drop for IoProcGuard {
     }
 }
 
-/// The analyzer's reader, feeding a Ring from a private non-muting tap of its own: when any reader of a muting tap
-/// stops, macOS unmutes the tapped apps even though camilladsp still reads it, and they play twice. Fields drop in
-/// order: the IOProc stops before its device and the Ring it writes to can go.
-pub struct SpectrumIo {
-    _io: IoProcGuard,
-    dev: TapDevice,
-    _ring: Arc<Ring>,
-}
-
-impl SpectrumIo {
-    pub fn start(exclude: &[ObjectId], ring: Arc<Ring>) -> Result<Self, String> {
-        destroy_leftovers(SPECTRUM_AGGREGATE_UID, SPECTRUM_AGGREGATE_NAME);
-        let desc = TapDescription::global_excluding_unmuted(exclude)?;
-        desc.set_private(true);
-        desc.set_name(SPECTRUM_AGGREGATE_NAME);
-        let dev = TapDevice::create(
-            &desc,
-            &AggregateSpec {
-                uid: SPECTRUM_AGGREGATE_UID,
-                name: SPECTRUM_AGGREGATE_NAME,
-                private: true,
-                output_uid: None,
-            },
-        )?;
-        let device = dev.aggregate.id;
-        ring.set_rate(nominal_rate(device).unwrap_or(0.0) as u32);
-        let mut io = IoProcGuard::create(device, spectrum_proc, Arc::as_ptr(&ring) as *mut c_void)?;
-        io.start()?;
-        Ok(Self {
-            _io: io,
-            dev,
-            _ring: ring,
-        })
-    }
-
-    /// Stops reading without destroying the tap, whose ids are stale.
-    pub fn forget_dev(self) {
-        std::mem::forget(self.dev);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1317,17 +1151,6 @@ mod tests {
                 taps_named()
             );
             std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    }
-
-    /// The analyzer toggled off and on right away must get its tap back each time. Needs CoreAudio.
-    #[test]
-    #[ignore]
-    fn coreaudio_spectrum_reader_restarts() {
-        for _ in 0..3 {
-            let io = SpectrumIo::start(&[], Arc::new(Ring::new())).expect("spectrum reader");
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            drop(io);
         }
     }
 

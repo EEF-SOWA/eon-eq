@@ -1,4 +1,4 @@
-//! The native engine's signal path: preamp, 8-band EQ, mute fade and lookahead limiter. Pure math on frames, no
+//! The engine's signal path: preamp, 8-band EQ, mute fade and lookahead limiter. Pure math on frames, no
 //! CoreAudio. `process` runs in the audio callback: no allocation, locks, logging or syscalls.
 
 use crate::eq::{Band, N_BANDS, coeffs};

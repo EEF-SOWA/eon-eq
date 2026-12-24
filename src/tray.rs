@@ -39,16 +39,13 @@ pub fn icon_state(
 }
 
 pub fn status_line(st: &Status, running: bool) -> String {
-    if let Some(e) = engine_error(st, running) {
+    if let Some(e) = engine_error(st) {
         return format!("Error: {e}");
     }
     let mut line = engine_state(st, running).1.to_string();
     if st.connected && st.state == "Running" {
         if let Some(rate) = st.capture_rate {
             line += &format!(" · {rate} Hz");
-        }
-        if let Some(buf) = st.buffer_level {
-            line += &format!(" · buf {buf}");
         }
         if st.underruns > 0 {
             line += &format!(" · {} underruns", st.underruns);
@@ -774,7 +771,7 @@ mod tests {
         for (running, connected, state, error, tcc_ok) in [
             (false, true, "Running", false, true),
             (true, false, "Running", false, true),
-            (true, true, "Starting", false, true),
+            (true, true, "Inactive", false, true),
             (true, true, "Running", true, true),
             (true, true, "Running", false, false),
         ] {
@@ -844,27 +841,19 @@ mod tests {
             connected: true,
             state: "Running".into(),
             capture_rate: Some(48000),
-            buffer_level: Some(110),
             ..Status::default()
         };
-        assert_eq!(status_line(&st, true), "Running · 48000 Hz · buf 110");
+        assert_eq!(status_line(&st, true), "Running · 48000 Hz");
         st.underruns = 3;
-        assert_eq!(
-            status_line(&st, true),
-            "Running · 48000 Hz · buf 110 · 3 underruns"
-        );
+        assert_eq!(status_line(&st, true), "Running · 48000 Hz · 3 underruns");
         st.state = "Inactive".into();
         assert_eq!(status_line(&st, false), "Stopped");
-        st.state = "Starting".into();
-        assert_eq!(status_line(&st, true), "Starting…");
-        st.stop_reason = "CaptureError".into();
-        st.state = "Inactive".into();
-        assert_eq!(status_line(&st, true), "Error: stopped: CaptureError");
+        assert_eq!(status_line(&st, true), "Inactive");
         assert_eq!(status_line(&st, false), "Stopped");
         st.state = "Running".into();
-        assert_eq!(engine_error(&st, true), None);
-        st.error = "camilladsp not found".into();
-        assert_eq!(status_line(&st, true), "Error: camilladsp not found");
+        assert_eq!(engine_error(&st), None);
+        st.error = "no output device".into();
+        assert_eq!(status_line(&st, true), "Error: no output device");
         assert_eq!(status_line(&Status::default(), false), "Starting…");
     }
 

@@ -1,4 +1,4 @@
-//! The native engine's control thread: the counterpart of `engine::run`, without a camilladsp process.
+//! The engine's control thread.
 
 use crate::driver;
 use crate::dsp::Params;
@@ -337,7 +337,7 @@ impl Runner {
         changed |=
             (st.clipped, st.underruns, st.capture_rate) != (clipped, m.overloads, Some(rate));
         (st.clipped, st.underruns, st.capture_rate) = (clipped, m.overloads, Some(rate));
-        // Status carries percent, like camilladsp
+        // Status carries percent
         st.load = m.load * 100.0;
         set_levels(&mut st, &m);
         (changed, m.in_peak.iter().any(|&p| dbfs(p) > AUDIBLE_DBFS))
@@ -402,7 +402,7 @@ pub fn run(rx: Receiver<Cmd>, sh: Shared, mute: bool, exclude_call_apps: bool) {
             let result = match cmd {
                 Cmd::Apply(c) => {
                     last_audible = Instant::now();
-                    r.apply(c.native).inspect(|()| error = Some(String::new()))
+                    r.apply(c).inspect(|()| error = Some(String::new()))
                 }
                 Cmd::Stop => {
                     r.close();
