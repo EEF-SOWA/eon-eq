@@ -34,13 +34,6 @@ impl Ring {
         }
     }
 
-    #[cfg(test)]
-    pub fn push(&self, v: f32) {
-        let i = self.pos.load(Ordering::Relaxed);
-        self.buf[i & MASK].store(v.to_bits(), Ordering::Relaxed);
-        self.pos.store(i.wrapping_add(1), Ordering::Release);
-    }
-
     /// Writes `count` mono samples produced by `sample` with one Release barrier at the end of the block.
     #[inline]
     pub fn push_block(&self, count: usize, mut sample: impl FnMut(usize) -> f32) {
@@ -59,29 +52,8 @@ impl Ring {
         self.rate.store(hz, Ordering::Relaxed);
     }
 
-    /// Oldest to newest into `out`; the write position it was read at.
-    #[cfg(test)]
-    fn latest(&self, out: &mut [f32]) -> usize {
-        let end = self.pos.load(Ordering::Acquire);
-        let start = end & MASK;
-        let first = N - start;
-        for (dst, src) in out[..first].iter_mut().zip(&self.buf[start..]) {
-            *dst = f32::from_bits(src.load(Ordering::Relaxed));
-        }
-        for (dst, src) in out[first..].iter_mut().zip(&self.buf[..start]) {
-            *dst = f32::from_bits(src.load(Ordering::Relaxed));
-        }
-        end
-    }
-
     /// Windowed real samples packed as even -> `re`, odd -> `im` for an N/2-point real-to-complex FFT.
-    fn latest_packed_windowed(
-        &self,
-        window: &[f32],
-        re: &mut [f32],
-        im: &mut [f32],
-        end: usize,
-    ) {
+    fn latest_packed_windowed(&self, window: &[f32], re: &mut [f32], im: &mut [f32], end: usize) {
         let start = end & MASK;
         let mut idx = start;
         let mut w = 0;
@@ -338,49 +310,35 @@ mod tests {
     #[test]
     fn ring_keeps_the_newest_samples_in_order() {
         let ring = Ring::new();
-        for n in 0..N + 10 {
-            ring.push(n as f32);
-        }
-        let mut out = vec![0.0; N];
-        assert_eq!(ring.latest(&mut out), N + 10);
-        assert_eq!((out[0], out[N - 1]), (10.0, (N + 9) as f32));
-    }
-
-    #[test]
-    fn ring_push_block_matches_push() {
-        let a = Ring::new();
-        let b = Ring::new();
-        for n in 0..N + 37 {
-            a.push(n as f32 * 0.25);
-        }
-        b.push_block(N - 13, |n| n as f32 * 0.25);
-        b.push_block(50, |n| (N - 13 + n) as f32 * 0.25);
-        let (mut oa, mut ob) = (vec![0.0; N], vec![0.0; N]);
-        assert_eq!(a.latest(&mut oa), b.latest(&mut ob));
-        assert_eq!(oa, ob);
+        ring.push_block(N - 13, |n| n as f32);
+        // wraps around the end
+        ring.push_block(23, |n| (N - 13 + n) as f32);
+        let (mut re, mut im) = (vec![0.0; HALF], vec![0.0; HALF]);
+        let end = ring.pos.load(Ordering::Acquire);
+        ring.latest_packed_windowed(&[1.0; N], &mut re, &mut im, end);
+        let read: Vec<f32> = re.iter().zip(&im).flat_map(|(&a, &b)| [a, b]).collect();
+        let newest: Vec<f32> = (10..N + 10).map(|n| n as f32).collect();
+        assert_eq!(read, newest);
     }
 
     #[test]
     fn real_fft_matches_direct_dft_on_multi_tone_signal() {
         let ring = Ring::new();
         ring.set_rate(48000);
-        ring.push_block(N, |n| {
+        let sample = |n: usize| {
             let t = n as f32 / 48000.0;
             0.6 * (2.0 * PI * 440.0 * t).sin()
                 + 0.3 * (2.0 * PI * 3000.0 * t).cos()
                 + 0.1 * (2.0 * PI * 12000.0 * t).sin()
-        });
+        };
+        ring.push_block(N, sample);
         let mut a = Analyzer::new();
         let pos = ring.pos.load(Ordering::Acquire);
         ring.latest_packed_windowed(&a.window, &mut a.re, &mut a.im, pos);
         rfft_power(&mut a.re, &mut a.im, &a.tw, &mut a.power);
 
         // Compare against direct DFT at DC, Nyquist/2, and the three tone bins
-        let mut samples = vec![0.0; N];
-        ring.latest(&mut samples);
-        for (s, w) in samples.iter_mut().zip(&a.window) {
-            *s *= *w;
-        }
+        let samples: Vec<f32> = (0..N).map(|n| sample(n) * a.window[n]).collect();
         for k in [0usize, 1, 75, 512, 2048, HALF - 1] {
             let (mut re, mut im) = (0.0f64, 0.0f64);
             for (n, &x) in samples.iter().enumerate() {
@@ -451,7 +409,7 @@ mod tests {
             let silence = |n: usize| ring.push_block(n, |_| 0.0);
             ring.set_rate(48000);
             silence(N / 2);
-            ring.push(bad);
+            ring.push_block(1, |_| bad);
             silence(N / 2 - 1);
             a.update(&ring, &pts, 0.016);
             for _ in 0..100 {

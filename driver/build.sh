@@ -34,6 +34,9 @@ cat > "$OUT/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 xattr -cr "$OUT"
-codesign --force --sign "$SIGN_ID" "$OUT"
+codesign --force --sign "$SIGN_ID" "$OUT" || {
+  echo "Couldn't sign with \"$SIGN_ID\": create that code-signing certificate in Keychain Access or set CODESIGN_IDENTITY" >&2
+  exit 1
+}
 codesign --verify --strict "$OUT"
 echo "built $OUT"

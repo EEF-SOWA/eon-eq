@@ -139,11 +139,13 @@ impl Runner {
     }
 
     fn driver_failed(&mut self) {
-        if self.live.is_some() && self.last_try.elapsed() >= DRIVER_PROVEN {
-            self.driver_retry = LOW_LATENCY_RETRY;
-        }
-        self.driver_after = Instant::now() + self.driver_retry;
-        self.driver_retry = (self.driver_retry * 4).min(LOW_LATENCY_RETRY_MAX);
+        let ran = match &self.live {
+            Some(_) => self.last_try.elapsed(),
+            None => Duration::ZERO,
+        };
+        let wait = driver_wait(self.driver_retry, ran);
+        self.driver_after = Instant::now() + wait;
+        self.driver_retry = (wait * 4).min(LOW_LATENCY_RETRY_MAX);
     }
 
     /// Starts `wanted` at `rate`, through the driver if possible.
@@ -351,6 +353,15 @@ impl Runner {
     }
 }
 
+/// The wait after a driver that ran for `ran` failed; `next` is what the last failure left.
+fn driver_wait(next: Duration, ran: Duration) -> Duration {
+    if ran >= DRIVER_PROVEN {
+        LOW_LATENCY_RETRY
+    } else {
+        next
+    }
+}
+
 /// The wait after an engine that ran for `ran` broke.
 fn next_retry(last: Duration, ran: Duration) -> Duration {
     if ran >= PROVEN {
@@ -533,6 +544,46 @@ mod tests {
         assert_eq!(next_retry(RETRY, quick), RETRY * 2);
         assert_eq!(next_retry(RETRY_MAX, quick), RETRY_MAX);
         assert_eq!(next_retry(RETRY_MAX, PROVEN), RETRY);
+    }
+
+    #[test]
+    fn a_driver_that_keeps_failing_is_tried_less_often() {
+        let mut r = Runner {
+            sh: Shared {
+                status: Default::default(),
+                stop: Default::default(),
+                fast_poll: Default::default(),
+                analyze: Default::default(),
+                spectrum: Arc::new(Ring::new()),
+                wake_ui: Default::default(),
+            },
+            mute: false,
+            exclude_call_apps: false,
+            wanted: None,
+            live: None,
+            last_try: Instant::now(),
+            rate: 0,
+            retry: RETRY,
+            clipped_base: 0,
+            driver_after: Instant::now(),
+            driver_retry: LOW_LATENCY_RETRY,
+        };
+        for minutes in [1, 4, 16, 60, 60] {
+            let before = Instant::now();
+            r.driver_failed();
+            let wait = r.driver_after - before;
+            assert_eq!(wait.as_secs(), minutes * 60);
+        }
+        // one that ran well starts over
+        let quick = Duration::from_secs(3);
+        assert_eq!(
+            driver_wait(LOW_LATENCY_RETRY_MAX, quick),
+            LOW_LATENCY_RETRY_MAX
+        );
+        assert_eq!(
+            driver_wait(LOW_LATENCY_RETRY_MAX, DRIVER_PROVEN),
+            LOW_LATENCY_RETRY
+        );
     }
 
     #[test]

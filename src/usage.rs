@@ -56,11 +56,11 @@ impl Default for Usage {
 }
 
 impl Usage {
-    /// Refreshes cached metrics when `EVERY` has elapsed; returns true if a new sample was taken.
-    pub fn sample(&mut self, dsp: Option<f32>) -> bool {
+    /// Refreshes cached metrics when `EVERY` has elapsed.
+    pub fn sample(&mut self, dsp: Option<f32>) {
         let elapsed = self.at.map(|t| t.elapsed());
         if elapsed.is_some_and(|e| e < EVERY) {
-            return false;
+            return;
         }
         self.at = Some(Instant::now());
         self.dsp = dsp;
@@ -82,7 +82,6 @@ impl Usage {
         self.ticks = ticks;
         (self.mem_used, self.mem_total) = memory();
         self.refresh_cache();
-        true
     }
 
     pub fn next_sample_in(&self) -> Duration {
@@ -198,9 +197,9 @@ struct RusageInfo {
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
-struct Timebase {
-    numer: u32,
-    denom: u32,
+pub(crate) struct Timebase {
+    pub(crate) numer: u32,
+    pub(crate) denom: u32,
 }
 
 unsafe extern "C" {
@@ -249,7 +248,7 @@ fn host_mem_constants() -> (u64, u64) {
     })
 }
 
-fn timebase() -> Option<Timebase> {
+pub(crate) fn timebase() -> Option<Timebase> {
     static TB: OnceLock<Option<Timebase>> = OnceLock::new();
     *TB.get_or_init(|| {
         let mut tb = Timebase::default();

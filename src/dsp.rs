@@ -59,12 +59,12 @@ const PREAMP_MS: f64 = 25.0;
 const LIMITER_SWITCH_MS: f64 = 20.0;
 const FADE_OUT_MS: f64 = 400.0;
 const FADE_IN_MS: f64 = 100.0;
-const LOOKAHEAD_MS: f64 = 1.0;
+pub const LOOKAHEAD_MS: f64 = 1.0;
 const RELEASE_MS: f64 = 150.0;
 /// -0.1 dBFS, rounded down so that rounding the output to f32 can't pass it.
 const LIMIT: f64 = 0.988_553;
 
-fn frames_in(ms: f64, rate: f64) -> usize {
+pub fn frames_in(ms: f64, rate: f64) -> usize {
     (ms * rate / 1000.0).round() as usize
 }
 

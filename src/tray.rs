@@ -310,12 +310,7 @@ impl Tray {
 
     /// Drains queued menu item clicks.
     pub fn take_menu_events() -> Vec<String> {
-        let mut q = MENU_EVENTS.lock().unwrap();
-        if q.is_empty() {
-            Vec::new()
-        } else {
-            std::mem::take(&mut *q)
-        }
+        std::mem::take(&mut *MENU_EVENTS.lock().unwrap())
     }
 }
 

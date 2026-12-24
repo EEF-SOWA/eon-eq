@@ -3,7 +3,7 @@
 
 use crate::audio::{AudioBuffer, BUFFER_FRAME_SIZE_RANGE, SCOPE_OUTPUT, find_output, rate_of};
 use crate::driver::{self, Devices, LOOPBACK_UID, Route};
-use crate::dsp::{BlockStats, Dsp, Params};
+use crate::dsp::{BlockStats, Dsp, LOOKAHEAD_MS, Params, frames_in};
 use crate::eq::N_BANDS;
 use crate::spectrum::Ring;
 use crate::tap::{
@@ -484,7 +484,7 @@ fn tap_description(
 
 /// Frames from playing into the driver to the speaker: the output's own latency, two buffers, the aggregate's
 /// offsets and the limiter's lookahead. Within 1 ms of what was measured.
-fn reported_latency(aggregate: ObjectId, output: ObjectId, buffer: u32) -> u32 {
+fn reported_latency(aggregate: ObjectId, output: ObjectId, buffer: u32, rate: u32) -> u32 {
     let frames = |id, selector, scope| get::<u32>(id, selector, scope).unwrap_or(0);
     let stream = get_ids(output, STREAMS, SCOPE_OUTPUT)
         .first()
@@ -493,7 +493,7 @@ fn reported_latency(aggregate: ObjectId, output: ObjectId, buffer: u32) -> u32 {
         + frames(aggregate, SAFETY_OFFSET, SCOPE_INPUT)
         + frames(aggregate, SAFETY_OFFSET, SCOPE_OUTPUT)
         + 2 * frames(aggregate, LATENCY, SCOPE_INPUT)
-        + 48;
+        + frames_in(LOOKAHEAD_MS, rate.into()) as u32;
     ours + stream + frames(output, LATENCY, SCOPE_OUTPUT)
 }
 
@@ -610,6 +610,9 @@ impl NativeIo {
             private: true,
             output_uid: Some(&uid),
         };
+        // everything from here on is made by the coreaudiod that runs now: a restart before this must not make the
+        // engine loop forget it while it plays
+        tap::COREAUDIO_RESTARTED.store(false, Ordering::SeqCst);
         let source = match via {
             Via::Tap(desc) => Source::Tap(TapDevice::create(desc, &spec)?),
             Via::Loopback => {
@@ -663,7 +666,7 @@ impl NativeIo {
         let mut route = None;
         if let Source::Loopback { devices, .. } = &source {
             // no picture sync is worse than no EQ, so this may fail
-            let latency = reported_latency(device, output, buffer);
+            let latency = reported_latency(device, output, buffer, rate);
             let _ = devices.set_latency(latency);
             // it stops the output's IO for a moment, which must not come after the check below
             settles(|| get(devices.output, LATENCY, SCOPE_OUTPUT) == Ok(latency));

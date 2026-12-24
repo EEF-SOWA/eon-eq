@@ -109,17 +109,6 @@ unsafe extern "C" fn capture_proc(
     0
 }
 
-// same layout as the declaration in usage.rs, or the two clash
-#[repr(C)]
-struct Timebase {
-    numer: u32,
-    denom: u32,
-}
-
-unsafe extern "C" {
-    fn mach_timebase_info(info: *mut Timebase) -> i32;
-}
-
 /// A running unmuted tap of one process. Fields drop in order: IOProc, device, then the buffer it writes.
 struct Reader {
     _io: IoProcGuard,
@@ -183,9 +172,7 @@ fn latency_of_output_process() {
     );
     let host = |r: &Reader| r.cap.first_host.load(Ordering::Acquire);
     assert!(host(&src) != 0 && host(&out) != 0, "a tap never ran");
-    let mut base = Timebase { numer: 0, denom: 0 };
-    // SAFETY: writes the two u32s of mach_timebase_info_data_t
-    assert_eq!(unsafe { mach_timebase_info(&mut base) }, 0);
+    let base = crate::usage::timebase().unwrap();
     // seconds the output capture started after the source capture
     let offset = (host(&out) as i64 - host(&src) as i64) as f64 * f64::from(base.numer)
         / f64::from(base.denom)

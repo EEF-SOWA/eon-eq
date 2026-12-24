@@ -100,6 +100,9 @@ const POPOVER_GRACE: Duration = Duration::from_millis(250);
 const APPLY_EVERY: Duration = Duration::from_millis(100);
 const SAVE_EVERY: Duration = Duration::from_secs(1);
 
+/// Long enough to read; the 2 s usage refresh takes it off the screen.
+const NOTICE_FOR: Duration = Duration::from_secs(10);
+
 /// How often a missing Audio Capture permission is read again.
 const TCC_EVERY: Duration = Duration::from_secs(2);
 
@@ -685,6 +688,8 @@ struct Shared {
     /// The Troubleshooting window is open.
     show_help: bool,
     note: String,
+    /// What came of the last action, and when; shown for `NOTICE_FOR`.
+    notice: Option<(String, Instant)>,
     /// Audio Capture permission; START stays off until it's granted.
     tcc: tap::TccStatus,
     tcc_checked: Instant,
@@ -764,6 +769,7 @@ impl Shared {
             show_settings: false,
             show_help: false,
             note,
+            notice: None,
             tcc: tap::tcc_preflight(),
             tcc_checked: Instant::now(),
             tcc_requesting: Arc::new(AtomicBool::new(false)),
@@ -973,7 +979,7 @@ impl Shared {
     /// The user picked an output: macOS plays there too, and the sample rate follows the device.
     fn pick_output(&mut self) {
         if let Err(e) = audio::set_default_output_by_name(&self.s.playback) {
-            self.note = e;
+            self.notice = Some((e, Instant::now()));
         }
         tap::DEFAULT_OUTPUT_CHANGED.store(false, Ordering::Release);
         let (id, name, rate) = audio::default_output_info();
@@ -1002,6 +1008,16 @@ impl Shared {
             tap::request_audio_capture_permission();
             busy.store(false, Ordering::SeqCst);
         });
+    }
+
+    fn notes(&self, ui: &mut egui::Ui) {
+        let notice = self.notice.as_ref();
+        let recent = notice.filter(|(_, at)| at.elapsed() < NOTICE_FOR);
+        for text in [Some(&self.note), recent.map(|(text, _)| text)] {
+            if let Some(text) = text.filter(|t| !t.is_empty()) {
+                ui.label(RichText::new(text).small().weak());
+            }
+        }
     }
 
     /// Permission notice with Grant and Recheck, shown until Audio Capture is granted.
@@ -1651,7 +1667,7 @@ impl Shared {
             .clicked()
         {
             ui.ctx().copy_text(eq::to_apo(&self.s));
-            self.note = "EQ copied as Equalizer APO text".into();
+            self.notice = Some(("EQ copied as Equalizer APO text".into(), Instant::now()));
         }
         ui.separator();
         if ui
@@ -2489,9 +2505,7 @@ impl Shared {
                 // scrolls only when warnings or a zoomed-in window leave too little room
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     changed |= self.toolbar(ui);
-                    if !self.note.is_empty() {
-                        ui.label(RichText::new(&self.note).small().weak());
-                    }
+                    self.notes(ui);
                     // the graph takes whatever height the band rows leave
                     let plot_h = (ui.available_height() - 172.0).max(150.0);
                     changed |= self.curve(ui, plot_h);
@@ -2584,7 +2598,7 @@ impl Shared {
                     .clicked()
                     && let Err(e) = Command::new("open").arg(data_dir()).status()
                 {
-                    self.note = format!("open failed: {e}");
+                    self.notice = Some((format!("open failed: {e}"), Instant::now()));
                 }
             });
 
@@ -2688,9 +2702,7 @@ impl Shared {
                 }
             });
         }
-        if !self.note.is_empty() {
-            ui.label(RichText::new(&self.note).small().weak());
-        }
+        self.notes(ui);
 
         let (mut bypass, mut mute) = (false, false);
         ui.columns(2, |c| {
