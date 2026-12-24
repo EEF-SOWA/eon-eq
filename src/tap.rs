@@ -74,7 +74,7 @@ const RTLD_LAZY: i32 = 1;
 const TAP_UNMUTED: isize = 0;
 const TAP_MUTED_WHEN_TAPPED: isize = 2;
 
-type IoProc = unsafe extern "C" fn(
+pub type IoProc = unsafe extern "C" fn(
     ObjectId,
     *const c_void,
     *const c_void,
@@ -377,6 +377,7 @@ pub fn request_audio_capture_permission() -> TccStatus {
                 uid: PERMISSION_AGGREGATE_UID,
                 name: PERMISSION_AGGREGATE_NAME,
                 private: true,
+                output_uid: None,
             },
         )?;
         // a later local, so the IOProc stops before the aggregate and tap go away
@@ -702,6 +703,15 @@ impl TapDescription {
         Self::global_excluding(processes, TAP_UNMUTED)
     }
 
+    /// CATapUnmuted stereo mix of only `processes`, for measuring what one of them plays.
+    #[cfg(test)]
+    pub fn mix_of(processes: &[ObjectId]) -> Result<Self, String> {
+        let desc = Self::new(c"initStereoMixdownOfProcesses:", processes)?;
+        // SAFETY: setMuteBehavior: takes an NSInteger
+        unsafe { msg!(MsgSetInt)(desc.0, sel(c"setMuteBehavior:"), TAP_UNMUTED) };
+        Ok(desc)
+    }
+
     pub fn set_private(&self, private: bool) {
         // SAFETY: setPrivate: takes a BOOL
         unsafe { msg!(MsgSetBool)(self.0, sel(c"setPrivate:"), private) }
@@ -793,17 +803,26 @@ pub struct AggregateSpec<'a> {
     pub uid: &'a str,
     pub name: &'a str,
     pub private: bool,
+    /// UID of a real output to play to from the same IOProc; it is then the aggregate's clock.
+    pub output_uid: Option<&'a str>,
 }
 
-/// A tap-only aggregate. Leaves "tapautostart" unset: the tap runs only while someone does IO on the aggregate.
+/// The tap, plus the output when there is one. Leaves "tapautostart" unset: the tap runs only while someone does IO on the aggregate.
 fn aggregate_dictionary(spec: &AggregateSpec, tap_uid: &str) -> Cf {
-    let tap = Cf::dict(vec![("uid", Cf::string(tap_uid)), ("drift", Cf::number(0))]);
-    Cf::dict(vec![
+    let drift = Cf::number(spec.output_uid.is_some().into());
+    let tap = Cf::dict(vec![("uid", Cf::string(tap_uid)), ("drift", drift)]);
+    let mut pairs = vec![
         ("uid", Cf::string(spec.uid)),
         ("name", Cf::string(spec.name)),
         ("private", Cf::number(spec.private.into())),
         ("taps", Cf::array(vec![tap])),
-    ])
+    ];
+    if let Some(uid) = spec.output_uid {
+        let sub = Cf::dict(vec![("uid", Cf::string(uid))]);
+        pairs.push(("subdevices", Cf::array(vec![sub])));
+        pairs.push(("master", Cf::string(uid)));
+    }
+    Cf::dict(pairs)
 }
 
 /// An aggregate device, destroyed on drop.
@@ -926,7 +945,7 @@ unsafe extern "C" fn spectrum_proc(
 }
 
 /// An IOProc on a device; drop stops it, then destroys it.
-struct IoProcGuard {
+pub struct IoProcGuard {
     device: ObjectId,
     id: *mut c_void,
     started: bool,
@@ -937,7 +956,7 @@ unsafe impl Send for IoProcGuard {}
 
 impl IoProcGuard {
     /// `client` must outlive the guard when `proc_` reads it.
-    fn create(device: ObjectId, proc_: IoProc, client: *mut c_void) -> Result<Self, String> {
+    pub fn create(device: ObjectId, proc_: IoProc, client: *mut c_void) -> Result<Self, String> {
         let mut id = null_mut();
         // SAFETY: a device id, a proc of the IOProc signature and the client pointer it expects
         let status = unsafe { AudioDeviceCreateIOProcID(device, proc_, client, &mut id) };
@@ -949,7 +968,7 @@ impl IoProcGuard {
         })
     }
 
-    fn start(&mut self) -> Result<(), String> {
+    pub fn start(&mut self) -> Result<(), String> {
         // SAFETY: our device and IOProc id
         check(
             unsafe { AudioDeviceStart(self.device, self.id) },
@@ -993,6 +1012,7 @@ impl SpectrumIo {
                 uid: SPECTRUM_AGGREGATE_UID,
                 name: SPECTRUM_AGGREGATE_NAME,
                 private: true,
+                output_uid: None,
             },
         )?;
         let device = dev.aggregate.id;
@@ -1056,6 +1076,7 @@ mod tests {
                 uid: UID,
                 name: NAME,
                 private: false,
+                output_uid: None,
             },
         )
         .expect("create leaked tap device");

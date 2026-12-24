@@ -262,7 +262,7 @@ pub fn save_settings(path: &Path, s: &Settings) -> Result<(), String> {
 }
 
 /// RBJ cookbook coefficients normalized to a0 = 1: [b0, b1, b2, a1, a2].
-fn coeffs(b: &Band, fs: f64) -> [f64; 5] {
+pub fn coeffs(b: &Band, fs: f64) -> [f64; 5] {
     let b = &b.sane(fs);
     let w0 = 2.0 * PI * b.freq / fs;
     let (sn, cs) = w0.sin_cos();

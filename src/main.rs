@@ -1,7 +1,11 @@
 mod audio;
+mod dsp;
 mod engine;
+#[cfg(test)]
+mod engine_check;
 mod eq;
 mod help;
+mod native;
 mod spectrum;
 mod tap;
 mod tray;

@@ -739,6 +739,7 @@ impl Applier {
                     uid: tap::TAP_AGGREGATE_UID,
                     name: tap::TAP_AGGREGATE_NAME,
                     private: false,
+                    output_uid: None,
                 },
             )?;
             let mut slot = self.tap.lock().unwrap();
