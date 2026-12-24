@@ -143,6 +143,8 @@ pub struct Settings {
     pub mute: bool,
     pub auto_preamp: bool,
     pub preamp: f64,
+    /// Turn peaks down before they clip.
+    pub limiter: bool,
     pub bands: Vec<Band>,
     /// A/B compare: drop the bands but keep the preamp so the level stays matched.
     pub bypass: bool,
@@ -187,6 +189,7 @@ impl Default for Settings {
             mute: false,
             auto_preamp: true,
             preamp: 0.0,
+            limiter: true,
             bands: default_bands(),
             bypass: false,
             autostart: false,
@@ -446,7 +449,7 @@ pub fn build_config_with_io(s: &Settings, io_frames: u32) -> Value {
         },
         "filters": filters,
         // delays the sound by the attack time, so it's already turned down when a peak arrives;
-        // always in, since cuts alone can raise the peaks of a loud master by several dB;
+        // on by default, since cuts alone can raise the peaks of a loud master by several dB;
         // a peak at exactly 0 dB counts as clipped on integer DAC formats
         "processors": {"limiter": {"type": "LookaheadLimiter", "parameters": {
             "channels": 2, "limit": -0.1, "attack": 1.0, "attack_unit": "ms", "release": 150.0, "release_unit": "ms",
@@ -456,6 +459,9 @@ pub fn build_config_with_io(s: &Settings, io_frames: u32) -> Value {
             {"type": "Processor", "name": "limiter"},
         ],
     });
+    if !s.limiter {
+        config["pipeline"].as_array_mut().unwrap().pop();
+    }
     // the default target is one chunk, which underran 16-18/min on sustained CoreAudio at chunksize 64
     if s.chunksize > 0 {
         config["devices"]["target_level"] =
@@ -1203,6 +1209,17 @@ mod tests {
             build_config(&s)["filters"]["preamp"]["parameters"]["ramp_time_ms"],
             171.0
         );
+    }
+
+    #[test]
+    fn limiter_switch_only_drops_its_pipeline_step() {
+        let mut s = Settings::default();
+        let on = build_config(&s);
+        s.limiter = false;
+        let mut off = build_config(&s);
+        assert_eq!(off["pipeline"].as_array().unwrap().len(), 1);
+        off["pipeline"] = on["pipeline"].clone();
+        assert_eq!(off, on);
     }
 
     #[test]

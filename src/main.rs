@@ -1405,7 +1405,7 @@ impl Shared {
         changed
     }
 
-    /// Preamp value, its auto switch and whether the peak limiter has to hold the EQ's boost back.
+    /// Preamp value, its auto switch, the limiter switch and whether the peak limiter has to hold the EQ's boost back.
     fn preamp(&mut self, ui: &mut egui::Ui) -> bool {
         let mut changed = false;
         let curves = self.curves.get(&self.s);
@@ -1435,7 +1435,13 @@ impl Shared {
                 }
             });
         });
-        let (text, color, tip) = if limiter {
+        let (text, color, tip) = if !self.s.limiter {
+            (
+                "Limiter off",
+                if limiter { ERR } else { INK_DIM },
+                "Peaks above 0 dB clip and distort. Use Auto or lower the preamp, or turn the limiter on.",
+            )
+        } else if limiter {
             (
                 "Limiter active",
                 ACCENT,
@@ -1449,8 +1455,13 @@ impl Shared {
                 "The preamp covers the EQ's boost, so only a rare peak of a loud song is turned down.",
             )
         };
-        ui.label(RichText::new(text).small().color(color))
-            .on_hover_text(tip);
+        changed |= ui
+            .checkbox(
+                &mut self.s.limiter,
+                RichText::new(text).small().color(color),
+            )
+            .on_hover_text(tip)
+            .changed();
         changed
     }
 
