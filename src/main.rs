@@ -2176,6 +2176,27 @@ fn readout_due(shown: &[(f32, f32); 2], live: &[(f32, f32); 2], since: Duration)
     since >= READOUT_EVERY || silent(shown) != silent(live)
 }
 
+/// The zone colour at `db` dBFS.
+fn zone(db: f32) -> Color32 {
+    ZONES.iter().find(|z| db < z.1).map_or(ERR, |z| z.2)
+}
+
+/// Fills each zone where it overlaps [from, to] dBFS; `span` is the meter's rect for a dB range.
+fn fill_zones(
+    p: &egui::Painter,
+    span: impl Fn(f32, f32) -> Rect,
+    from: f32,
+    to: f32,
+    strength: f32,
+) {
+    for (lo, hi, color) in ZONES {
+        let (a, b) = (from.max(lo), to.min(hi));
+        if a < b {
+            p.rect_filled(span(a, b), 0.0, color.gamma_multiply(strength));
+        }
+    }
+}
+
 const IN_TIP: &str = "Pre-EQ capture level from the process tap. Solid bar: RMS. Bright segment: Peak. Tick: 2 s \
                       Peak Hold. P/R: Peak and RMS (dBFS). Stuck at -inf? Grant Audio Capture permission.";
 const OUT_TIP: &str = "Post-EQ playback level sent to the DAC. Solid bar: RMS. Bright segment: Peak. Tick: 2 s \
@@ -2208,7 +2229,6 @@ fn meters(
             INK_DIM,
         );
     }
-    let zone = |db: f32| ZONES.iter().find(|z| db < z.1).map_or(ERR, |z| z.2);
     for (k, (label, (peaks, rms, hold))) in ["IN", "OUT"].into_iter().zip(sides).enumerate() {
         let (max_peak, max_rms) = readouts[k];
         let x0 = rect.left() + scale_w + k as f32 * (pair_w + pair_gap);
@@ -2236,17 +2256,8 @@ fn meters(
                 egui::Rect::from_min_max(egui::pos2(x, y_of(hi)), egui::pos2(x + bar_w, y_of(lo)))
             };
             p.rect_filled(span(-60.0, 0.0), 1.0, RAISED);
-            // each zone is filled where it overlaps [from, to]
-            let fill = |from: f32, to: f32, strength: f32| {
-                for (lo, hi, color) in ZONES {
-                    let (a, b) = (from.max(lo), to.min(hi));
-                    if a < b {
-                        p.rect_filled(span(a, b), 0.0, color.gamma_multiply(strength));
-                    }
-                }
-            };
-            fill(-60.0, level, 0.55);
-            fill(level.max(-60.0), peak, 1.0);
+            fill_zones(&p, span, -60.0, level, 0.55);
+            fill_zones(&p, span, level.max(-60.0), peak, 1.0);
             let held = hold.get(ch);
             if held > -60.0 {
                 p.hline(x..=x + bar_w, y_of(held), Stroke::new(2.0, zone(held)));
@@ -2890,20 +2901,11 @@ fn hmeter(
         INK_DIM,
     );
     p.rect_filled(bar, 1.0, RAISED);
-    let fill = |from: f32, to: f32, strength: f32| {
-        for (lo, hi, color) in ZONES {
-            let (a, b) = (from.max(lo), to.min(hi));
-            if a < b {
-                let span = egui::Rect::from_x_y_ranges(x_of(a)..=x_of(b), bar.y_range());
-                p.rect_filled(span, 0.0, color.gamma_multiply(strength));
-            }
-        }
-    };
-    fill(-60.0, level, 0.55);
-    fill(level.max(-60.0), peak, 1.0);
+    let span = |lo: f32, hi: f32| egui::Rect::from_x_y_ranges(x_of(lo)..=x_of(hi), bar.y_range());
+    fill_zones(&p, span, -60.0, level, 0.55);
+    fill_zones(&p, span, level.max(-60.0), peak, 1.0);
     if held > -60.0 {
-        let zone = ZONES.iter().find(|z| held < z.1).map_or(ERR, |z| z.2);
-        p.vline(x_of(held), bar.y_range(), Stroke::new(2.0, zone));
+        p.vline(x_of(held), bar.y_range(), Stroke::new(2.0, zone(held)));
     }
     p.text(
         egui::pos2(rect.right(), rect.center().y),
