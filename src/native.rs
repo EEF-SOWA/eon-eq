@@ -1,10 +1,37 @@
 //! The native engine's device side: one private aggregate holding the real output and our muting process tap, and
 //! one IOProc that reads the tap, runs `Dsp` and writes the output.
 
-use crate::dsp::Params;
+use crate::audio::{AudioBuffer, BUFFER_FRAME_SIZE_RANGE, SCOPE_OUTPUT, find_output, rate_of};
+use crate::dsp::{BlockStats, Dsp, Params};
+use crate::eq::N_BANDS;
 use crate::spectrum::Ring;
-use crate::tap::ObjectId;
+use crate::tap::{
+    self, AggregateSpec, IoProcGuard, OVERLOADS, ObjectId, OverloadWatch, SCOPE_GLOBAL,
+    SCOPE_INPUT, TapDescription, TapDevice, fourcc, get, get_ids, get_string, set,
+    set_nominal_rate,
+};
+use std::ffi::c_void;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const AGGREGATE_UID: &str = "dev.local.camillatap.native";
+const AGGREGATE_NAME: &str = "CamillaTap Native";
+const DEVICE_UID: u32 = fourcc(b"uid ");
+const DEVICE_IS_ALIVE: u32 = fourcc(b"livn");
+const BUFFER_FRAME_SIZE: u32 = fourcc(b"fsiz");
+const STREAMS: u32 = fourcc(b"stm#");
+const STREAM_FORMAT: u32 = fourcc(b"sfmt");
+const STREAM_TERMINAL: u32 = fourcc(b"term");
+const LINEAR_PCM: u32 = fourcc(b"lpcm");
+const FLAG_IS_FLOAT: u32 = 1;
+/// How long a new rate or a new aggregate may take to show up.
+const SETTLE: Duration = Duration::from_millis(500);
+const SETTLE_POLL: Duration = Duration::from_millis(10);
+const STALL: Duration = Duration::from_secs(2);
+/// Fixed-point scale of the sums of squares, so meters can take them with one atomic swap.
+const SUM_SCALE: f64 = (1u64 << 32) as f64;
 
 /// Levels since the previous `NativeIo::meters` call, linear.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -30,45 +57,846 @@ pub enum Health {
     RateChanged(u32),
 }
 
-pub struct NativeIo {}
+/// AudioStreamBasicDescription.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct StreamFormat {
+    rate: f64,
+    id: u32,
+    flags: u32,
+    bytes_per_packet: u32,
+    frames_per_packet: u32,
+    bytes_per_frame: u32,
+    channels: u32,
+    bits: u32,
+    reserved: u32,
+}
+
+impl StreamFormat {
+    fn is_f32(&self) -> bool {
+        self.id == LINEAR_PCM && self.flags & FLAG_IS_FLOAT != 0 && self.bits == 32
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Stream {
+    format: StreamFormat,
+    /// What it's wired to, e.g. a microphone; 0 for a tap.
+    terminal: u32,
+}
+
+/// A device's streams, in the order of the IOProc's buffers.
+fn streams(device: ObjectId, scope: u32) -> Option<Vec<Stream>> {
+    get_ids(device, STREAMS, scope)
+        .into_iter()
+        .map(|s| {
+            Some(Stream {
+                format: get(s, STREAM_FORMAT, SCOPE_GLOBAL).ok()?,
+                terminal: get(s, STREAM_TERMINAL, SCOPE_GLOBAL).unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+/// Index of the tap's buffer in the aggregate's input: right after the output device's `own` input streams, which
+/// must look the same in the aggregate, so a microphone is never taken for the tap.
+fn tap_index(own: &[Stream], inputs: &[Stream]) -> Result<usize, String> {
+    let look = |s: &Stream| (s.format.channels, s.terminal);
+    match inputs.split_last() {
+        Some((tap, rest))
+            if tap.format.channels == 2
+                && tap.format.is_f32()
+                && rest.iter().map(look).eq(own.iter().map(look)) =>
+        {
+            Ok(rest.len())
+        }
+        _ => Err("The tap isn't the last input of its aggregate device".into()),
+    }
+}
+
+fn settles(mut ready: impl FnMut() -> bool) -> bool {
+    let t = Instant::now();
+    loop {
+        if ready() {
+            return true;
+        }
+        if t.elapsed() >= SETTLE {
+            return false;
+        }
+        thread::sleep(SETTLE_POLL);
+    }
+}
+
+const PARAM_WORDS: usize = N_BANDS * 5 + 2;
+
+/// A seqlock: the newest `Params` for the audio thread, which never waits. One writer, one reader.
+struct Handoff {
+    /// Odd while a write is under way.
+    seq: AtomicU32,
+    words: [AtomicU64; PARAM_WORDS],
+}
+
+impl Handoff {
+    fn new() -> Handoff {
+        Handoff {
+            seq: AtomicU32::new(0),
+            words: [const { AtomicU64::new(0) }; PARAM_WORDS],
+        }
+    }
+
+    fn write(&self, p: &Params) {
+        let seq = self.seq.load(Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        let (coeffs, rest) = self.words.split_at(N_BANDS * 5);
+        for (word, c) in coeffs.iter().zip(p.coeffs.as_flattened()) {
+            word.store(c.to_bits(), Ordering::Relaxed);
+        }
+        rest[0].store(p.preamp_db.to_bits(), Ordering::Relaxed);
+        let flags = u64::from(p.limiter) | u64::from(p.mute) << 1;
+        rest[1].store(flags, Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Params newer than `seen`; None too when a write is under way, for the next callback to get.
+    fn read(&self, seen: &mut u32) -> Option<Params> {
+        let seq = self.seq.load(Ordering::Acquire);
+        if seq == *seen || seq % 2 == 1 {
+            return None;
+        }
+        let word = |i: usize| self.words[i].load(Ordering::Relaxed);
+        let mut coeffs = [[0.0; 5]; N_BANDS];
+        for (i, c) in coeffs.as_flattened_mut().iter_mut().enumerate() {
+            *c = f64::from_bits(word(i));
+        }
+        let preamp_db = f64::from_bits(word(PARAM_WORDS - 2));
+        let flags = word(PARAM_WORDS - 1);
+        fence(Ordering::Acquire);
+        if self.seq.load(Ordering::Relaxed) != seq {
+            return None;
+        }
+        *seen = seq;
+        Some(Params {
+            coeffs,
+            preamp_db,
+            limiter: flags & 1 != 0,
+            mute: flags & 2 != 0,
+        })
+    }
+}
+
+/// What the control thread and the callback both touch.
+struct Shared {
+    params: Handoff,
+    analyze: AtomicBool,
+    epoch: Instant,
+    /// Nanoseconds from `epoch` to the last callback.
+    last: AtomicU64,
+    /// Frames in the last callback.
+    buffer: AtomicU32,
+    // since the last `take_meters`; peaks and load are f32 bits, which order like the numbers when not negative
+    frames: AtomicU64,
+    in_peak: [AtomicU32; 2],
+    in_sum_sq: [AtomicU64; 2],
+    out_peak: [AtomicU32; 2],
+    out_sum_sq: [AtomicU64; 2],
+    load: AtomicU32,
+    clipped: AtomicU64,
+}
+
+impl Shared {
+    fn new(buffer: u32) -> Shared {
+        Shared {
+            params: Handoff::new(),
+            analyze: AtomicBool::new(false),
+            epoch: Instant::now(),
+            last: AtomicU64::new(0),
+            buffer: AtomicU32::new(buffer),
+            frames: AtomicU64::new(0),
+            in_peak: Default::default(),
+            in_sum_sq: Default::default(),
+            out_peak: Default::default(),
+            out_sum_sq: Default::default(),
+            load: AtomicU32::new(0),
+            clipped: AtomicU64::new(0),
+        }
+    }
+
+    fn now(&self) -> u64 {
+        self.epoch.elapsed().as_nanos() as u64
+    }
+
+    fn record(&self, frames: usize, s: &BlockStats) {
+        for c in 0..2 {
+            self.in_peak[c].fetch_max(s.in_peak[c].to_bits(), Ordering::Relaxed);
+            self.out_peak[c].fetch_max(s.out_peak[c].to_bits(), Ordering::Relaxed);
+            self.in_sum_sq[c].fetch_add((s.in_sum_sq[c] * SUM_SCALE) as u64, Ordering::Relaxed);
+            self.out_sum_sq[c].fetch_add((s.out_sum_sq[c] * SUM_SCALE) as u64, Ordering::Relaxed);
+        }
+        self.frames.fetch_add(frames as u64, Ordering::Relaxed);
+        self.clipped
+            .fetch_add(u64::from(s.clipped), Ordering::Relaxed);
+    }
+
+    /// `overloads` is left at 0.
+    fn take_meters(&self) -> Meters {
+        let frames = self.frames.swap(0, Ordering::Relaxed).max(1) as f64;
+        let max = |a: &AtomicU32| f32::from_bits(a.swap(0, Ordering::Relaxed));
+        let rms = |a: &AtomicU64| {
+            (a.swap(0, Ordering::Relaxed) as f64 / SUM_SCALE / frames).sqrt() as f32
+        };
+        Meters {
+            in_peak: self.in_peak.each_ref().map(max),
+            in_rms: self.in_sum_sq.each_ref().map(rms),
+            out_peak: self.out_peak.each_ref().map(max),
+            out_rms: self.out_sum_sq.each_ref().map(rms),
+            clipped: self.clipped.load(Ordering::Relaxed),
+            overloads: 0,
+            load: max(&self.load),
+        }
+    }
+
+    fn stalled(&self) -> bool {
+        let last = Duration::from_nanos(self.last.load(Ordering::Relaxed));
+        self.epoch.elapsed().saturating_sub(last) >= STALL
+    }
+}
+
+/// The AudioBuffers of an AudioBufferList.
+///
+/// # Safety
+/// `list` is null or a live AudioBufferList: a u32 count and then that many AudioBuffers at offset 8.
+unsafe fn buffers<'a>(list: *const c_void) -> &'a [AudioBuffer] {
+    if list.is_null() {
+        return &[];
+    }
+    // SAFETY: see above
+    unsafe {
+        std::slice::from_raw_parts(
+            list.byte_add(8).cast::<AudioBuffer>(),
+            *list.cast::<u32>() as usize,
+        )
+    }
+}
+
+/// A buffer's samples; empty for a stream that is switched off, which has null data.
+///
+/// # Safety
+/// `b` describes live Float32 memory that nothing else uses while the slice lives.
+unsafe fn samples<'a>(b: &AudioBuffer) -> &'a mut [f32] {
+    if b.data.is_null() {
+        return &mut [];
+    }
+    // SAFETY: see above
+    unsafe { std::slice::from_raw_parts_mut(b.data.cast::<f32>(), b.size as usize / 4) }
+}
+
+fn frames_of(b: &AudioBuffer) -> usize {
+    b.size as usize / 4 / (b.channels as usize).max(1)
+}
+
+/// Copies the interleaved stereo `tap` from frame `at` on; silence past its end.
+fn read_tap(tap: &[f32], at: usize, out: &mut [[f32; 2]]) {
+    let tap = tap.as_chunks::<2>().0.get(at..).unwrap_or(&[]);
+    let n = tap.len().min(out.len());
+    out[..n].copy_from_slice(&tap[..n]);
+    out[n..].fill([0.0; 2]);
+}
+
+/// Writes `frames` to the first two channels from frame `at` on, whether they share a buffer or not.
+///
+/// # Safety
+/// As for `samples`, for each buffer.
+unsafe fn write_output(output: &[AudioBuffer], at: usize, frames: &[[f32; 2]]) {
+    let mut first = 0;
+    for b in output {
+        let channels = b.channels as usize;
+        if channels > 0 && first < 2 {
+            // SAFETY: see above
+            let samples = unsafe { samples(b) };
+            for (dst, src) in samples.chunks_exact_mut(channels).skip(at).zip(frames) {
+                for (dst, src) in dst.iter_mut().zip(&src[first..]) {
+                    *dst = *src;
+                }
+            }
+        }
+        first += channels;
+    }
+}
+
+/// What the IOProc owns.
+struct Callback {
+    shared: Arc<Shared>,
+    ring: Arc<Ring>,
+    dsp: Dsp,
+    /// The last `Handoff` sequence number applied.
+    seen: u32,
+    tap_index: usize,
+    rate: f64,
+    scratch: Vec<[f32; 2]>,
+}
+
+impl Callback {
+    /// # Safety
+    /// As for `samples`, for each buffer of both.
+    unsafe fn run(&mut self, input: &[AudioBuffer], output: &[AudioBuffer]) {
+        let start = self.shared.now();
+        if let Some(p) = self.shared.params.read(&mut self.seen) {
+            self.dsp.set(&p);
+        }
+        let analyze = self.shared.analyze.load(Ordering::Relaxed);
+        let tap: &[f32] = match input.get(self.tap_index) {
+            // SAFETY: see above
+            Some(b) if b.channels == 2 => unsafe { samples(b) },
+            _ => &[],
+        };
+        for b in output {
+            // SAFETY: see above
+            unsafe { samples(b) }.fill(0.0);
+        }
+        let total = output.first().map_or(0, frames_of);
+        let mut at = 0;
+        while at < total {
+            let n = (total - at).min(self.scratch.len());
+            let block = &mut self.scratch[..n];
+            read_tap(tap, at, block);
+            if analyze {
+                self.ring
+                    .push_block(n, |f| 0.5 * (block[f][0] + block[f][1]));
+            }
+            let stats = self.dsp.process(block);
+            self.shared.record(n, &stats);
+            // SAFETY: see above
+            unsafe { write_output(output, at, block) };
+            at += n;
+        }
+        let end = self.shared.now();
+        self.shared.buffer.store(total as u32, Ordering::Relaxed);
+        self.shared.last.store(end, Ordering::Relaxed);
+        if total > 0 {
+            let load = (end - start) as f64 * 1e-9 * self.rate / total as f64;
+            self.shared
+                .load
+                .fetch_max((load as f32).to_bits(), Ordering::Relaxed);
+        }
+    }
+}
+
+unsafe extern "C" fn io_proc(
+    _device: ObjectId,
+    _now: *const c_void,
+    input: *const c_void,
+    _input_time: *const c_void,
+    output: *mut c_void,
+    _output_time: *const c_void,
+    client: *mut c_void,
+) -> i32 {
+    // SAFETY: `client` is the Callback its NativeIo keeps alive until the IOProc has stopped, used by nothing else;
+    // the lists are this cycle's, Float32 as checked before the start
+    unsafe {
+        let callback = &mut *client.cast::<Callback>();
+        callback.run(buffers(input), buffers(output.cast_const()));
+    }
+    0
+}
+
+/// The heap `Callback` CoreAudio holds a pointer to. A raw pointer because a Box would claim it isn't aliased.
+struct CallbackPtr(*mut Callback);
+
+// SAFETY: an owning pointer
+unsafe impl Send for CallbackPtr where Callback: Send {}
+
+impl Drop for CallbackPtr {
+    fn drop(&mut self) {
+        // SAFETY: from Box::into_raw in `open`; whoever holds this drops the IOProc first
+        drop(unsafe { Box::from_raw(self.0) });
+    }
+}
+
+/// Private stereo tap of everything but `own` and `call_apps`, muted at the source while it's read.
+fn tap_description(own: ObjectId, call_apps: &[ObjectId]) -> Result<TapDescription, String> {
+    let mut exclude = vec![own];
+    exclude.extend(call_apps);
+    let desc = TapDescription::global_excluding_muted(&exclude)?;
+    desc.set_private(true);
+    desc.set_name(AGGREGATE_NAME);
+    Ok(desc)
+}
+
+/// Fields drop in order: the IOProc stops before its device goes, and the Callback goes last.
+pub struct NativeIo {
+    _io: IoProcGuard,
+    _overloads: OverloadWatch,
+    dev: TapDevice,
+    _callback: CallbackPtr,
+    shared: Arc<Shared>,
+    output: ObjectId,
+    rate: u32,
+    /// Our process object, always left out of the tap.
+    own: ObjectId,
+    /// `OVERLOADS` at the start.
+    overloads_before: u64,
+}
 
 impl NativeIo {
     /// Plays system audio, except our own process and `call_apps`, through `params` to the output device named
     /// `output`. Sets that device to `rate` first when it runs at another one.
     pub fn start(
-        _output: &str,
-        _rate: u32,
-        _buffer: u32,
-        _call_apps: &[ObjectId],
-        _params: &Params,
-        _ring: Arc<Ring>,
+        output: &str,
+        rate: u32,
+        buffer: u32,
+        call_apps: &[ObjectId],
+        params: &Params,
+        ring: Arc<Ring>,
     ) -> Result<NativeIo, String> {
-        Err("not implemented".into())
+        let device =
+            find_output(output)?.ok_or_else(|| format!("No macOS output device named {output}"))?;
+        // tapping what we play ourselves would feed back
+        let own = tap::process_object(std::process::id() as i32)
+            .ok_or("Couldn't leave CamillaTap itself out of the process tap")?;
+        let desc = tap_description(own, call_apps)?;
+        Self::open(&desc, own, device, rate, buffer, params, ring)
     }
 
-    pub fn set_params(&self, _params: &Params) {}
+    fn open(
+        desc: &TapDescription,
+        own: ObjectId,
+        output: ObjectId,
+        rate: u32,
+        buffer: u32,
+        params: &Params,
+        ring: Arc<Ring>,
+    ) -> Result<NativeIo, String> {
+        tap::destroy_leftovers(AGGREGATE_UID, AGGREGATE_NAME);
+        if rate_of(output) != Some(rate) {
+            set_nominal_rate(output, rate.into())?;
+            if !settles(|| rate_of(output) == Some(rate)) {
+                return Err(format!("The output device didn't switch to {rate} Hz"));
+            }
+        }
+        let uid = get_string(output, DEVICE_UID).ok_or("The output device has no UID")?;
+        // AudioValueRange: minimum, maximum
+        let [min, max] = get::<[f64; 2]>(output, BUFFER_FRAME_SIZE_RANGE, SCOPE_OUTPUT)
+            .map_err(|_| "Couldn't read the output device's buffer sizes")?
+            .map(|frames| frames as u32);
+        let buffer = buffer.min(max).max(min);
+        let own_inputs =
+            streams(output, SCOPE_INPUT).ok_or("Couldn't read the output's streams")?;
+
+        let dev = TapDevice::create(
+            desc,
+            &AggregateSpec {
+                uid: AGGREGATE_UID,
+                name: AGGREGATE_NAME,
+                private: true,
+                output_uid: Some(&uid),
+            },
+        )?;
+        let device = dev.aggregate.id;
+        let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
+        if !settles(|| {
+            inputs = streams(device, SCOPE_INPUT).unwrap_or_default();
+            outputs = streams(device, SCOPE_OUTPUT).unwrap_or_default();
+            inputs.len() > own_inputs.len() && !outputs.is_empty() && rate_of(device) == Some(rate)
+        }) {
+            return Err("The tap's aggregate device didn't come up".into());
+        }
+        let tap_index = tap_index(&own_inputs, &inputs)?;
+        if !outputs.iter().all(|s| s.format.is_f32())
+            || outputs.iter().map(|s| s.format.channels).sum::<u32>() < 2
+        {
+            return Err("The output device needs two Float32 channels".into());
+        }
+        set(device, BUFFER_FRAME_SIZE, &buffer, "set the buffer size")?;
+
+        ring.set_rate(rate);
+        let shared = Arc::new(Shared::new(buffer));
+        let callback = CallbackPtr(Box::into_raw(Box::new(Callback {
+            shared: shared.clone(),
+            ring,
+            dsp: Dsp::new(rate.into(), params),
+            seen: 0,
+            tap_index,
+            rate: rate.into(),
+            scratch: vec![[0.0; 2]; max.max(buffer).max(1) as usize],
+        })));
+        let overloads_before = OVERLOADS.load(Ordering::Relaxed);
+        let overloads = OverloadWatch::new(device)?;
+        // the last local, so an error below stops it before anything it uses goes away
+        let mut io = IoProcGuard::create(device, io_proc, callback.0.cast())?;
+        // reading the output's own inputs would open the microphone
+        let used: Vec<bool> = (0..inputs.len()).map(|i| i == tap_index).collect();
+        io.set_input_usage(&used)?;
+        io.start()?;
+        // a slow start isn't a stall
+        shared.last.fetch_max(shared.now(), Ordering::Relaxed);
+        Ok(NativeIo {
+            _io: io,
+            _overloads: overloads,
+            dev,
+            _callback: callback,
+            shared,
+            output,
+            rate,
+            own,
+            overloads_before,
+        })
+    }
+
+    pub fn set_params(&self, params: &Params) {
+        // the only writer: IoProcGuard's raw pointer keeps NativeIo from being Sync
+        self.shared.params.write(params);
+    }
 
     /// Edits the live tap in place.
-    pub fn set_call_apps(&self, _call_apps: &[ObjectId]) -> Result<(), String> {
-        Ok(())
+    pub fn set_call_apps(&self, call_apps: &[ObjectId]) -> Result<(), String> {
+        let desc = tap_description(self.own, call_apps)?;
+        desc.set_uuid(&self.dev.tap_uid)?;
+        self.dev.tap.set_description(&desc)
     }
 
     /// Whether the callback also feeds the analyzer's Ring with the sound before the EQ.
-    pub fn set_analyze(&self, _on: bool) {}
+    pub fn set_analyze(&self, on: bool) {
+        self.shared.analyze.store(on, Ordering::Relaxed);
+    }
 
     pub fn meters(&self) -> Meters {
-        Meters::default()
+        Meters {
+            overloads: OVERLOADS.load(Ordering::Relaxed) - self.overloads_before,
+            ..self.shared.take_meters()
+        }
     }
 
     pub fn health(&self) -> Health {
-        Health::Stalled
+        if get::<u32>(self.output, DEVICE_IS_ALIVE, SCOPE_GLOBAL).unwrap_or(0) == 0 {
+            return Health::OutputGone;
+        }
+        match rate_of(self.output) {
+            None => Health::OutputGone,
+            Some(rate) if rate != self.rate => Health::RateChanged(rate),
+            _ if self.shared.stalled() => Health::Stalled,
+            _ => Health::Running,
+        }
     }
 
     /// Frames per callback the device really uses.
     pub fn buffer(&self) -> u32 {
-        0
+        self.shared.buffer.load(Ordering::Relaxed)
     }
 
     /// Drops it without touching CoreAudio objects, whose ids are stale after coreaudiod restarted.
-    pub fn forget(self) {}
+    pub fn forget(self) {
+        // leaks the Callback too, in case the old IO thread is still in it
+        std::mem::forget(self);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spectrum::Analyzer;
+    use crate::tap::device_by_uid;
+    use std::process::{Child, Command};
+    use std::ptr::null_mut;
+
+    fn params(v: f64) -> Params {
+        Params {
+            coeffs: [[v; 5]; N_BANDS],
+            preamp_db: v,
+            limiter: v % 2.0 == 1.0,
+            mute: v % 2.0 == 0.0,
+        }
+    }
+
+    fn stream(channels: u32, terminal: u32) -> Stream {
+        let format = StreamFormat {
+            rate: 48000.0,
+            id: LINEAR_PCM,
+            flags: FLAG_IS_FLOAT,
+            bytes_per_packet: 4 * channels,
+            frames_per_packet: 1,
+            bytes_per_frame: 4 * channels,
+            channels,
+            bits: 32,
+            reserved: 0,
+        };
+        Stream { format, terminal }
+    }
+
+    fn buffer(channels: u32, samples: &mut [f32]) -> AudioBuffer {
+        AudioBuffer {
+            channels,
+            size: size_of_val(samples) as u32,
+            data: samples.as_mut_ptr().cast(),
+        }
+    }
+
+    fn callback(tap_index: usize, scratch: usize) -> Callback {
+        Callback {
+            shared: Arc::new(Shared::new(0)),
+            ring: Arc::new(Ring::new()),
+            dsp: Dsp::new(48000.0, &Params::new(&[], 0.0, false, false, 48000.0)),
+            seen: 0,
+            tap_index,
+            rate: 48000.0,
+            scratch: vec![[0.0; 2]; scratch],
+        }
+    }
+
+    #[test]
+    fn native_io_is_send_and_formats_match_c() {
+        fn send<T: Send>() {}
+        send::<NativeIo>();
+        assert_eq!(size_of::<StreamFormat>(), 40);
+    }
+
+    #[test]
+    fn native_tap_is_the_input_after_the_devices_own() {
+        let line = u32::from_be_bytes(*b"line");
+        let mono = stream(1, line);
+        let stereo = stream(2, line);
+        let tap = stream(2, 0);
+        assert_eq!(tap_index(&[], &[tap]), Ok(0));
+        assert_eq!(tap_index(&[stereo], &[stereo, tap]), Ok(1));
+        assert_eq!(tap_index(&[mono, mono], &[mono, mono, tap]), Ok(2));
+        assert!(tap_index(&[stereo], &[tap, stereo]).is_err());
+        assert!(tap_index(&[mono], &[tap, mono]).is_err());
+        assert!(tap_index(&[stereo], &[tap]).is_err());
+        assert!(tap_index(&[], &[]).is_err());
+        assert!(tap_index(&[], &[tap, tap]).is_err());
+        let mut int16 = tap;
+        int16.format.bits = 16;
+        assert!(tap_index(&[], &[int16]).is_err());
+    }
+
+    #[test]
+    fn native_reads_the_tap_in_pieces_and_pads_with_silence() {
+        let tap = [1.0, -1.0, 2.0, -2.0, 3.0, -3.0];
+        let mut out = [[9.0; 2]; 2];
+        read_tap(&tap, 0, &mut out);
+        assert_eq!(out, [[1.0, -1.0], [2.0, -2.0]]);
+        read_tap(&tap, 2, &mut out);
+        assert_eq!(out, [[3.0, -3.0], [0.0; 2]]);
+        read_tap(&tap, 4, &mut out);
+        assert_eq!(out, [[0.0; 2]; 2]);
+        read_tap(&[], 0, &mut out);
+        assert_eq!(out, [[0.0; 2]; 2]);
+    }
+
+    #[test]
+    fn native_writes_the_first_two_channels_of_any_layout() {
+        let frames = [[1.0, -1.0], [2.0, -2.0]];
+        // one buffer of four channels, from the second frame on
+        let mut quad = [0.0; 12];
+        // SAFETY: the buffers point at the live arrays, here and below
+        unsafe { write_output(&[buffer(4, &mut quad)], 1, &frames) };
+        assert_eq!(
+            quad,
+            [0., 0., 0., 0., 1., -1., 0., 0., 2., -2., 0., 0.],
+            "interleaved"
+        );
+        // one buffer per channel
+        let (mut l, mut r, mut c) = ([0.0; 2], [0.0; 2], [0.0; 2]);
+        let list = [buffer(1, &mut l), buffer(1, &mut r), buffer(1, &mut c)];
+        unsafe { write_output(&list, 0, &frames) };
+        assert_eq!((l, r, c), ([1.0, 2.0], [-1.0, -2.0], [0.0; 2]));
+        // two stereo buffers, the first switched off
+        let mut second = [0.0; 4];
+        let off = AudioBuffer {
+            channels: 2,
+            size: 16,
+            data: null_mut(),
+        };
+        unsafe { write_output(&[off, buffer(2, &mut second)], 0, &frames) };
+        assert_eq!(second, [0.0; 4]);
+    }
+
+    #[test]
+    fn native_callback_always_fills_the_output() {
+        let mut cb = callback(1, 3);
+        cb.shared.analyze.store(true, Ordering::Relaxed);
+        let mut mic = [0.7f32; 20];
+        let mut tap = [0.5f32; 20];
+        // ten frames through a scratch of three
+        let mut out = [9.0f32; 40];
+        let input = [buffer(2, &mut mic), buffer(2, &mut tap)];
+        // SAFETY: the buffers point at the live arrays, here and below
+        unsafe { cb.run(&input, &[buffer(4, &mut out)]) };
+        assert!(out.iter().all(|&v| v != 9.0));
+        assert!(out.chunks(4).all(|f| f[2..] == [0.0; 2]));
+        assert_eq!(cb.shared.buffer.load(Ordering::Relaxed), 10);
+        assert_eq!(cb.shared.frames.load(Ordering::Relaxed), 10);
+        assert!(cb.shared.last.load(Ordering::Relaxed) > 0);
+        // no input at all, or only the microphone: silence
+        for input in [&[][..], &input[..1]] {
+            let mut cb = callback(1, 64);
+            out.fill(9.0);
+            unsafe { cb.run(input, &[buffer(4, &mut out)]) };
+            assert_eq!(out, [0.0; 40]);
+        }
+        unsafe { cb.run(&input, &[]) };
+    }
+
+    #[test]
+    fn native_meters_cover_the_time_since_the_last_call() {
+        let s = Shared::new(0);
+        let block = |peak: f32, sum: f64| BlockStats {
+            in_peak: [peak, 0.0],
+            in_sum_sq: [sum, 0.0],
+            out_peak: [0.0, peak],
+            out_sum_sq: [0.0, sum],
+            clipped: 3,
+        };
+        s.record(10, &block(0.5, 1.0));
+        s.record(10, &block(0.25, 4.0));
+        let m = s.take_meters();
+        assert_eq!((m.in_peak, m.out_peak), ([0.5, 0.0], [0.0, 0.5]));
+        assert!((m.in_rms[0] - 0.5).abs() < 1e-6 && (m.out_rms[1] - 0.5).abs() < 1e-6);
+        assert_eq!(m.clipped, 6);
+        let idle = Meters {
+            clipped: 6,
+            ..Meters::default()
+        };
+        assert_eq!(s.take_meters(), idle);
+    }
+
+    #[test]
+    fn native_stalls_only_after_two_quiet_seconds() {
+        let mut s = Shared::new(0);
+        assert!(!s.stalled());
+        s.epoch -= Duration::from_secs(5);
+        assert!(s.stalled());
+        s.last.store(4_000_000_000, Ordering::Relaxed);
+        assert!(!s.stalled());
+    }
+
+    #[test]
+    fn native_params_handoff_is_never_torn() {
+        const LAST: u64 = 200_000;
+        let h = Handoff::new();
+        let mut seen = 0;
+        assert_eq!(h.read(&mut seen), None);
+        thread::scope(|s| {
+            s.spawn(|| (1..=LAST).for_each(|v| h.write(&params(v as f64))));
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut last = 0.0;
+            while last < LAST as f64 {
+                assert!(Instant::now() < deadline, "stuck at {last}");
+                if let Some(p) = h.read(&mut seen) {
+                    assert_eq!(p, params(p.preamp_db));
+                    assert!(p.preamp_db > last);
+                    last = p.preamp_db;
+                }
+            }
+        });
+        assert_eq!(h.read(&mut seen), None);
+    }
+
+    const SPEAKERS: &str = "MacBook Pro Speakers";
+    const NOISE_ENV: &str = "CAMILLATAP_TEST_NOISE";
+
+    /// White noise peaking at -66 dBFS on every channel.
+    unsafe extern "C" fn noise_proc(
+        _device: ObjectId,
+        _now: *const c_void,
+        _input: *const c_void,
+        _input_time: *const c_void,
+        output: *mut c_void,
+        _output_time: *const c_void,
+        _client: *mut c_void,
+    ) -> i32 {
+        static SEED: AtomicU32 = AtomicU32::new(1);
+        let mut x = SEED.load(Ordering::Relaxed);
+        // SAFETY: this cycle's output list
+        for v in unsafe { buffers(output.cast_const()) }
+            .iter()
+            .flat_map(|b| unsafe { samples(b) })
+        {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *v = (x as f32 / u32::MAX as f32 - 0.5) * 0.001;
+        }
+        SEED.store(x, Ordering::Relaxed);
+        0
+    }
+
+    /// Runs the real graph on the built-in speakers, tapping only a child copy of this test that plays quiet noise
+    /// there (afplay would play to the default output). Needs CoreAudio and Audio Capture permission.
+    #[test]
+    #[ignore]
+    fn native_io_runs_on_the_speakers() {
+        let device = find_output(SPEAKERS).unwrap().expect("built-in speakers");
+        if std::env::var_os(NOISE_ENV).is_some() {
+            let mut io = IoProcGuard::create(device, noise_proc, null_mut()).unwrap();
+            io.start().unwrap();
+            thread::sleep(Duration::from_secs(10));
+            return;
+        }
+        struct Kill(Child);
+        impl Drop for Kill {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let child = Kill(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact"])
+                .arg("native::tests::native_io_runs_on_the_speakers")
+                .env(NOISE_ENV, "1")
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let noise = loop {
+            if let Some(p) = tap::process_object(child.0.id() as i32) {
+                break p;
+            }
+            assert!(Instant::now() < deadline, "the child has no process object");
+            thread::sleep(Duration::from_millis(50));
+        };
+        let desc = TapDescription::mix_of(&[noise]).unwrap();
+        desc.set_private(true);
+        desc.set_name(AGGREGATE_NAME);
+        let own = tap::process_object(std::process::id() as i32).unwrap();
+        // the rate it already runs at, so nothing is switched
+        let rate = rate_of(device).unwrap();
+        let flat = Params::new(&[], 0.0, false, false, rate.into());
+        let ring = Arc::new(Ring::new());
+        let io = NativeIo::open(&desc, own, device, rate, 256, &flat, ring.clone()).unwrap();
+        println!("TCC {:?}", tap::tcc_preflight());
+        println!("in {:?}", streams(io.dev.aggregate.id, SCOPE_INPUT));
+        // `tap_index` relies on an aggregate passing these through
+        let terminals = |id| -> Vec<u32> {
+            let streams = streams(id, SCOPE_OUTPUT).unwrap();
+            streams.iter().map(|s| s.terminal).collect()
+        };
+        println!("out terminals {:x?}", terminals(device));
+        assert_eq!(terminals(io.dev.aggregate.id), terminals(device));
+        io.set_analyze(true);
+        thread::sleep(Duration::from_secs(1));
+        for _ in 0..3 {
+            let before = io.shared.frames.load(Ordering::Relaxed);
+            thread::sleep(Duration::from_secs(1));
+            let frames = io.shared.frames.load(Ordering::Relaxed) - before;
+            let (health, buffer) = (io.health(), io.buffer());
+            println!(
+                "{health:?}, {frames} frames in 1 s by {buffer}, {:?}",
+                io.meters()
+            );
+            assert_eq!(health, Health::Running);
+            assert!(frames.abs_diff(rate.into()) < u64::from(rate) / 20);
+        }
+        let mut analyzer = Analyzer::new();
+        analyzer.update(&ring, &[[500.0, 0.0], [1000.0, 0.0], [2000.0, 0.0]], 0.0);
+        println!("tapped noise: {:?} dB", analyzer.db());
+        assert!(analyzer.db().iter().all(|&db| db > -150.0), "silent tap");
+        drop(io);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while device_by_uid(AGGREGATE_UID).is_some() {
+            assert!(Instant::now() < deadline, "the aggregate outlived the drop");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
