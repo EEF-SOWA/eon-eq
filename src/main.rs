@@ -734,6 +734,8 @@ struct Shared {
     mode: ViewMode,
     /// Tracked here because eframe doesn't report whether a hidden window is shown again.
     window_visible: bool,
+    /// Another window covers ours or it's minimized, so eframe draws nothing; read in `App::logic`.
+    covered: bool,
     popover_opened_at: Option<Instant>,
     /// Popover height that fits its content, measured every frame.
     pop_h: f32,
@@ -796,6 +798,7 @@ impl Shared {
             analyzer: spectrum::Analyzer::new(),
             mode: ViewMode::Full,
             window_visible: true,
+            covered: false,
             popover_opened_at: None,
             pop_h: 390.0,
             full_at: None,
@@ -873,7 +876,7 @@ impl Shared {
     /// and in state Running), the same condition that animates the meters. Start goes fast via the next tick.
     fn sync_poll_rate(&self, engine_running: bool) {
         if let Some(e) = &self.engine {
-            let shown = self.window_visible && self.running && engine_running;
+            let shown = self.window_visible && !self.covered && self.running && engine_running;
             e.set_fast_poll(shown);
             e.set_analyze(shown && self.s.analyzer && self.mode == ViewMode::Full);
         }
@@ -2942,12 +2945,15 @@ impl eframe::App for App {
     /// Keys stay in `ui`: a logic-only pass leaves them for the next ui pass, so handling them here would repeat.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let mut sh = self.sh.lock().unwrap();
-        let (close, focused) = ctx.input(|i| {
+        let (close, focused, visible) = ctx.input(|i| {
             (
                 i.viewport().close_requested(),
                 i.viewport().focused.unwrap_or(true),
+                i.viewport().visible().unwrap_or(true),
             )
         });
+        // the poll rate follows in this pass's `ui`, or on the menu bar timer when eframe skips it
+        sh.covered = !visible;
         let to_tray = close && sh.has_tray && !sh.allow_quit;
         if to_tray {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
