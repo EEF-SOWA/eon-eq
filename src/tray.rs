@@ -202,10 +202,9 @@ impl Tray {
             }
         }));
         MenuEvent::set_event_handler(Some(Arc::new(|ev| {
-            MENU_DIRTY.store(true, Ordering::Release);
-            MENU_EVENTS.lock().unwrap().push(ev.id.0);
-            wake_timer();
+            push_menu_event(ev.id.0);
         })));
+        handle_reopen();
         let icon = TrayIconBuilder::new()
             .with_icon(icon(shown.0, shown.1))
             .with_tooltip("CamillaTap")
@@ -325,6 +324,12 @@ impl Tray {
 
 static MENU_EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static MENU_DIRTY: AtomicBool = AtomicBool::new(false);
+
+fn push_menu_event(id: String) {
+    MENU_DIRTY.store(true, Ordering::Release);
+    MENU_EVENTS.lock().unwrap().push(id);
+    wake_timer();
+}
 
 /// Left-button state kept by tray-icon's event handler, which replaces its event channel.
 struct Clicks {
@@ -579,7 +584,7 @@ unsafe extern "C" {
     fn class_addMethod(
         cls: *mut c_void,
         sel: *mut c_void,
-        imp: extern "C" fn(*mut c_void, *mut c_void, *mut c_void),
+        imp: *const c_void,
         types: *const c_char,
     ) -> bool;
 }
@@ -601,7 +606,12 @@ fn ax_press_target() -> *mut c_void {
         let cls = objc_allocateClassPair(class(c"NSObject"), name.as_ptr(), 0);
         // null when an earlier call already registered the class
         if !cls.is_null() {
-            class_addMethod(cls, sel(c"press:"), ax_press, c"v@:@".as_ptr());
+            class_addMethod(
+                cls,
+                sel(c"press:"),
+                ax_press as *const c_void,
+                c"v@:@".as_ptr(),
+            );
             objc_registerClassPair(cls);
         }
         let obj = msg!(MsgId)(class(name), sel(c"alloc"));
@@ -619,6 +629,30 @@ fn redirect_ax_press(item: *mut c_void) {
         }
         msg!(MsgSetId)(button, sel(c"setTarget:"), ax_press_target());
         msg!(MsgSetId)(button, sel(c"setAction:"), sel(c"press:"));
+    }
+}
+
+/// macOS asks the running app to reopen, e.g. on a click on its Dock icon. NO: we show the window ourselves.
+extern "C" fn reopen(_this: *mut c_void, _cmd: *mut c_void, _app: *mut c_void, _: bool) -> bool {
+    push_menu_event(OPEN.into());
+    false
+}
+
+/// Adds the reopen handler winit's app delegate lacks.
+fn handle_reopen() {
+    // SAFETY: objc_msgSend is called through the exact signatures of sharedApplication, delegate and class;
+    // `reopen` matches "B@:@B"
+    unsafe {
+        let app = msg!(MsgId)(class(c"NSApplication"), sel(c"sharedApplication"));
+        let delegate = msg!(MsgId)(app, sel(c"delegate"));
+        if !delegate.is_null() {
+            class_addMethod(
+                msg!(MsgId)(delegate, sel(c"class")),
+                sel(c"applicationShouldHandleReopen:hasVisibleWindows:"),
+                reopen as *const c_void,
+                c"B@:@B".as_ptr(),
+            );
+        }
     }
 }
 
