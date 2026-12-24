@@ -407,6 +407,25 @@ unsafe extern "C" fn io_proc(
     0
 }
 
+/// Plays -120 dBFS, just enough to see whether it arrives.
+unsafe extern "C" fn probe_proc(
+    _device: ObjectId,
+    _now: *const c_void,
+    _input: *const c_void,
+    _input_time: *const c_void,
+    output: *mut c_void,
+    _output_time: *const c_void,
+    _client: *mut c_void,
+) -> i32 {
+    // SAFETY: this cycle's list, Float32 as the driver's devices always are
+    unsafe {
+        for b in buffers(output.cast_const()) {
+            samples(b).fill(1e-6);
+        }
+    }
+    0
+}
+
 /// The heap `Callback` CoreAudio holds a pointer to. A raw pointer because a Box would claim it isn't aliased.
 struct CallbackPtr(*mut Callback);
 
@@ -615,7 +634,22 @@ impl NativeIo {
         let mut route = None;
         if let Source::Loopback { devices, .. } = &source {
             // no picture sync is worse than no EQ, so this may fail
-            let _ = devices.set_latency(reported_latency(device, output, buffer));
+            let latency = reported_latency(device, output, buffer);
+            let _ = devices.set_latency(latency);
+            // it stops the output's IO for a moment, which must not come after the check below
+            settles(|| get(devices.output, LATENCY, SCOPE_OUTPUT) == Ok(latency));
+            // a silent loopback would silence the Mac once apps play into it
+            let mut probe = IoProcGuard::create(devices.output, probe_proc, std::ptr::null_mut())?;
+            probe.start()?;
+            // an output that was asleep takes its time to start
+            let t = Instant::now();
+            while shared.frames.load(Ordering::Relaxed) == 0 && t.elapsed() < STALL {
+                thread::sleep(SETTLE_POLL);
+            }
+            if !settles(|| shared.in_peak[0].load(Ordering::Relaxed) != 0) {
+                return Err("No sound came through CamillaTap.driver".into());
+            }
+            drop(probe);
             // only now that it plays, so nothing is lost
             route = Some(Route::new(devices, output, rate)?);
         }

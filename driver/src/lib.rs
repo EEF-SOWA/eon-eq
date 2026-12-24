@@ -17,6 +17,7 @@ const fn cc(s: &[u8; 4]) -> u32 {
     u32::from_be_bytes(*s)
 }
 
+// what an object is; the host sees `id` of it
 const PLUGIN: Id = 1;
 const OUT_DEVICE: Id = 2;
 const OUT_STREAM: Id = 3;
@@ -172,6 +173,25 @@ impl Clock {
     }
 }
 
+/// Counts the times the devices were published. Each time they get new ids: the host can still hold the buffers of
+/// the last ones, and gives those, silent forever, to a device with the same id.
+static GENERATION: AtomicU32 = AtomicU32::new(0);
+
+fn id(kind: Id) -> Id {
+    match kind {
+        PLUGIN => PLUGIN,
+        _ => GENERATION.load(Ordering::Acquire) << 3 | kind,
+    }
+}
+
+/// 0 when there is no such object, or no longer.
+fn kind(object: Id) -> Id {
+    match object & 7 {
+        kind if id(kind) == object => kind,
+        _ => 0,
+    }
+}
+
 /// Index of a device in the per-device arrays.
 fn index(device: Id) -> Option<usize> {
     [OUT_DEVICE, IN_DEVICE].iter().position(|&d| d == device)
@@ -203,7 +223,7 @@ fn changed(object: Id, selector: u32, scope: u32) {
         element: 0,
     };
     // SAFETY: the host interface lives as long as the plug-in
-    unsafe { ((*host).properties_changed)(host, object, 1, &address) };
+    unsafe { ((*host).properties_changed)(host, id(object), 1, &address) };
 }
 
 fn owner_changed() {
@@ -260,6 +280,10 @@ fn own(pid: i32) -> i32 {
         for clock in &STATE.clocks {
             clock.set_rate(STATE.target.load(Ordering::Relaxed));
         }
+        for running in &STATE.running {
+            running.store(0, Ordering::Relaxed);
+        }
+        GENERATION.fetch_add(1, Ordering::AcqRel);
     }
     STATE.owner.store(pid, Ordering::Release);
     log(c"CamillaTap driver: devices on for process %d (%d)", pid, 0);
@@ -286,7 +310,7 @@ fn request_change(devices: &'static [Id], action: u64) {
         for &device in devices {
             if !host.is_null() {
                 // SAFETY: the host interface lives as long as the plug-in
-                unsafe { ((*host).request_change)(host, device, action, std::ptr::null_mut()) };
+                unsafe { ((*host).request_change)(host, id(device), action, std::ptr::null_mut()) };
             }
         }
     });
@@ -331,6 +355,10 @@ fn u32s(v: &[u32]) -> Option<Value> {
     Some(Value::Bytes(
         v.iter().flat_map(|x| x.to_ne_bytes()).collect(),
     ))
+}
+
+fn ids(kinds: &[Id]) -> Option<Value> {
+    u32s(&kinds.iter().map(|&k| id(k)).collect::<Vec<_>>())
 }
 
 fn f64s(v: &[f64]) -> Option<Value> {
@@ -378,7 +406,7 @@ fn plugin_value(selector: u32, qualifier: CfRef) -> Option<Value> {
         b"clas" => u32s(&[cc(b"aplg")]),
         b"stdv" => u32s(&[0]),
         b"lmak" => Some(Value::Text("CamillaTap")),
-        b"ownd" | b"dev#" => u32s(devices),
+        b"ownd" | b"dev#" => ids(devices),
         b"box#" | b"clk#" => u32s(&[]),
         b"uidb" => u32s(&[0]),
         b"uidd" => {
@@ -394,9 +422,9 @@ fn plugin_value(selector: u32, qualifier: CfRef) -> Option<Value> {
             u32s(&[if devices.is_empty() {
                 0
             } else if is(OUT_UID) {
-                OUT_DEVICE
+                id(OUT_DEVICE)
             } else if is(IN_UID) {
-                IN_DEVICE
+                id(IN_DEVICE)
             } else {
                 0
             }])
@@ -428,17 +456,17 @@ fn device_value(device: Id, selector: u32, scope: u32) -> Option<Value> {
         b"muid" => Some(Value::Text("dev.local.camillatap.driver")),
         b"ownd" => match (here, out) {
             (false, _) => u32s(&[]),
-            (true, true) => u32s(&[OUT_STREAM, VOLUME, MUTE]),
-            (true, false) => u32s(&[IN_STREAM]),
+            (true, true) => ids(&[OUT_STREAM, VOLUME, MUTE]),
+            (true, false) => ids(&[IN_STREAM]),
         },
-        b"ctrl" => u32s(if out { &[VOLUME, MUTE] } else { &[] }),
-        b"stm#" => u32s(if here {
+        b"ctrl" => ids(if out { &[VOLUME, MUTE] } else { &[] }),
+        b"stm#" => ids(if here {
             std::slice::from_ref(&stream)
         } else {
             &[]
         }),
         b"tran" => u32s(&[cc(b"virt")]),
-        b"akin" => u32s(&[device]),
+        b"akin" => ids(&[device]),
         b"clkd" => u32s(&[cc(b"cmtp")]),
         b"livn" => u32s(&[1]),
         b"goin" => u32s(&[(STATE.running[i].load(Ordering::Relaxed) > 0).into()]),
@@ -461,7 +489,7 @@ fn stream_value(stream: Id, selector: u32) -> Option<Value> {
     match &selector.to_be_bytes() {
         b"bcls" => u32s(&[cc(b"aobj")]),
         b"clas" => u32s(&[cc(b"astr")]),
-        b"stdv" => u32s(&[if out { OUT_DEVICE } else { IN_DEVICE }]),
+        b"stdv" => ids(&[if out { OUT_DEVICE } else { IN_DEVICE }]),
         b"ownd" => u32s(&[]),
         b"sact" | b"schn" => u32s(&[1]),
         b"sdir" => u32s(&[(!out).into()]),
@@ -481,7 +509,7 @@ fn control_value(control: Id, selector: u32) -> Option<Value> {
         (VOLUME, b"clas") => u32s(&[cc(b"vlme")]),
         (MUTE, b"bcls") => u32s(&[cc(b"togl")]),
         (MUTE, b"clas") => u32s(&[cc(b"mute")]),
-        (_, b"stdv") => u32s(&[OUT_DEVICE]),
+        (_, b"stdv") => ids(&[OUT_DEVICE]),
         (_, b"ownd") => u32s(&[]),
         (_, b"cscp") => u32s(&[SCOPE_OUTPUT]),
         (_, b"celm") => u32s(&[0]),
@@ -517,6 +545,7 @@ fn settable(object: Id, selector: u32) -> bool {
 }
 
 unsafe extern "C" fn has_property(_: DriverRef, object: Id, _: i32, address: *const Address) -> u8 {
+    let object = kind(object);
     // SAFETY: the host passes a valid address, here and in every call below
     value(object, unsafe { &*address }, std::ptr::null())
         .is_ok()
@@ -530,6 +559,7 @@ unsafe extern "C" fn is_settable(
     address: *const Address,
     out: *mut u8,
 ) -> i32 {
+    let object = kind(object);
     unsafe {
         if let Err(e) = value(object, &*address, std::ptr::null()) {
             return e;
@@ -548,6 +578,7 @@ unsafe extern "C" fn get_size(
     _: *const c_void,
     size: *mut u32,
 ) -> i32 {
+    let object = kind(object);
     match value(object, unsafe { &*address }, std::ptr::null()) {
         Ok(v) => {
             unsafe {
@@ -573,6 +604,7 @@ unsafe extern "C" fn get_data(
     size: *mut u32,
     data: *mut c_void,
 ) -> i32 {
+    let object = kind(object);
     // SAFETY: `data` holds `capacity` bytes, and a CFString qualifier is passed by pointer
     unsafe {
         let selector = (*address).selector;
@@ -643,6 +675,7 @@ unsafe extern "C" fn set_data(
     size: u32,
     data: *const c_void,
 ) -> i32 {
+    let object = kind(object);
     // SAFETY: `data` holds `size` bytes, checked before each read
     unsafe {
         let selector = (*address).selector;
@@ -731,6 +764,7 @@ unsafe extern "C" fn client(_: DriverRef, _: Id, _: *const ClientInfo) -> i32 {
 }
 
 unsafe extern "C" fn perform_change(_: DriverRef, device: Id, action: u64, _: *mut c_void) -> i32 {
+    let device = kind(device);
     let Some(i) = index(device) else {
         return BAD_OBJECT;
     };
@@ -751,6 +785,11 @@ unsafe extern "C" fn abort_change(_: DriverRef, _: Id, _: u64, _: *mut c_void) -
 }
 
 unsafe extern "C" fn start_io(_: DriverRef, device: Id, _: u32) -> i32 {
+    let device = kind(device);
+    if device == 0 {
+        // the last calls for a device that is gone
+        return OK;
+    }
     let Some(i) = index(device) else {
         return BAD_OBJECT;
     };
@@ -759,6 +798,11 @@ unsafe extern "C" fn start_io(_: DriverRef, device: Id, _: u32) -> i32 {
 }
 
 unsafe extern "C" fn stop_io(_: DriverRef, device: Id, _: u32) -> i32 {
+    let device = kind(device);
+    if device == 0 {
+        // the last calls for a device that is gone
+        return OK;
+    }
     let Some(i) = index(device) else {
         return BAD_OBJECT;
     };
@@ -777,6 +821,7 @@ unsafe extern "C" fn zero_time_stamp(
     host: *mut u64,
     seed: *mut u64,
 ) -> i32 {
+    let device = kind(device);
     let Some(i) = index(device) else {
         return BAD_OBJECT;
     };
@@ -808,6 +853,7 @@ unsafe extern "C" fn will_do(
     will: *mut u8,
     in_place: *mut u8,
 ) -> i32 {
+    let device = kind(device);
     // SAFETY: the host passes valid pointers
     unsafe {
         *will = does(device, operation).into();
@@ -842,6 +888,11 @@ unsafe extern "C" fn do_io(
     main: *mut c_void,
     _: *mut c_void,
 ) -> i32 {
+    let device = kind(device);
+    if device == 0 {
+        // the last calls for a device that is gone
+        return OK;
+    }
     if main.is_null() || !does(device, operation) {
         return OK;
     }

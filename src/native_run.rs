@@ -154,13 +154,17 @@ impl Runner {
             return Ok(());
         };
         if self.driver_ready(c, rate) {
-            let io = NativeIo::start_low_latency(
-                &c.output,
-                rate,
-                c.buffer,
-                &self.params(c, rate),
-                self.sh.spectrum.clone(),
-            );
+            let start = || {
+                NativeIo::start_low_latency(
+                    &c.output,
+                    rate,
+                    c.buffer,
+                    &self.params(c, rate),
+                    self.sh.spectrum.clone(),
+                )
+            };
+            // after a crash macOS can hold on to the last devices, which closing the first try clears up
+            let io = start().or_else(|_| start());
             match io {
                 Ok(io) => {
                     self.went_live(io, rate, Vec::new());
