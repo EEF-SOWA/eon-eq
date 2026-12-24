@@ -196,7 +196,10 @@ impl Analyzer {
                 }
             }
             let octaves = (points[i][0] as f32 / TILT_PIVOT_HZ).log2();
-            *v = (10.0 * (sum / weight).log10()).max(SILENT_DB) + TILT_DB_OCT * octaves;
+            // an overflow to inf would never fall again; not clamp(), which keeps NaN
+            #[allow(clippy::manual_clamp)]
+            let db = (10.0 * (sum / weight).log10()).max(SILENT_DB).min(60.0);
+            *v = db + TILT_DB_OCT * octaves;
         }
     }
 
@@ -282,5 +285,25 @@ mod tests {
         tone(&ring, 1000.0, N);
         a.update(&ring, &pts, 0.016);
         assert!((peak(&a) - loud).abs() < 0.01);
+    }
+
+    #[test]
+    fn one_bad_sample_does_not_freeze_the_spectrum() {
+        let pts = points();
+        for bad in [f32::INFINITY, f32::NAN, 1e30, 3e38] {
+            let (ring, mut a) = (Ring::new(), Analyzer::new());
+            let silence = |n: usize| (0..n).for_each(|_| ring.push(0.0));
+            ring.set_rate(48000);
+            silence(N / 2);
+            ring.push(bad);
+            silence(N / 2 - 1);
+            a.update(&ring, &pts, 0.016);
+            for _ in 0..100 {
+                silence(N / 8);
+                a.update(&ring, &pts, 0.1);
+            }
+            assert!(a.db().iter().all(|d| d.is_finite()), "{bad}");
+            assert!(!a.moving(), "{bad}");
+        }
     }
 }
