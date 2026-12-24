@@ -43,6 +43,8 @@ const UNDERRUN: &str = "Playback interrupted, no data available";
 const TCC_REQUIRED: &str = "Audio Capture permission is required before starting";
 const EXCLUDE_FAILED: &str =
     "Couldn't exclude camilladsp from process tap; stopped to prevent feedback";
+const TAP_TAKEN: &str =
+    "Another CamillaTap took over the system audio; quit it and this one goes on by itself";
 
 #[derive(Debug, PartialEq)]
 pub enum Cmd {
@@ -493,10 +495,16 @@ fn apply_tapped(
                 .into(),
         );
     };
-    // deleted from outside, by another copy of the app or in Audio MIDI Setup: forget it and make a new one
-    if tap::device_by_uid(tap::TAP_AGGREGATE_UID).is_none() {
-        std::mem::forget(tap_slot.lock().unwrap().take());
+    let found = tap::device_by_uid(tap::TAP_AGGREGATE_UID);
+    let ours = tap_slot.lock().unwrap().as_ref().map(|t| t.aggregate.id);
+    if ours.is_some() && found != ours {
         status.lock().unwrap().tap_active = false;
+        // another copy's tap doesn't leave our camilladsp out, so it would hear itself; retried every 2 s
+        if found.is_some() {
+            return Err(TAP_TAKEN.into());
+        }
+        // deleted from outside, e.g. in Audio MIDI Setup: forget it and make a new one
+        std::mem::forget(tap_slot.lock().unwrap().take());
     }
     let created = tap_slot.lock().unwrap().is_none();
     if created {
@@ -1515,6 +1523,26 @@ mod tests {
         // another copy of the app starting up deletes our tap
         let old = tap_uid();
         tap::destroy_leftovers(tap::TAP_AGGREGATE_UID, tap::TAP_AGGREGATE_NAME);
+        runs_on_new_tap(old);
+        // and pressing Start there puts its own in place: we wait until it's gone
+        let old = tap_uid();
+        tap::destroy_leftovers(tap::TAP_AGGREGATE_UID, tap::TAP_AGGREGATE_NAME);
+        let other = TapDevice::create(
+            &tap_description(&[]).unwrap(),
+            &AggregateSpec {
+                uid: tap::TAP_AGGREGATE_UID,
+                name: tap::TAP_AGGREGATE_NAME,
+                private: false,
+            },
+        )
+        .unwrap();
+        thread::sleep(Duration::from_secs(5));
+        let s = e.status.lock().unwrap().clone();
+        assert_eq!(
+            (s.state.as_str(), s.error.as_str()),
+            ("Inactive", TAP_TAKEN)
+        );
+        drop(other);
         runs_on_new_tap(old);
     }
 }
