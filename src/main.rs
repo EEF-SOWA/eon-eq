@@ -117,7 +117,8 @@ const TCC_EVERY: Duration = Duration::from_secs(2);
 
 /// New (playback, samplerate) when following the macOS default output: a switch to another real device takes
 /// its rate too; on the same device only a real OS rate change (vs `last_default_rate`) moves the rate, so a
-/// manual Sample rate pick sticks. A virtual default (loopback, our tap) is ignored. None when nothing changes.
+/// manual Sample rate pick sticks. A virtual default (loopback, our tap) is ignored. None when nothing changes,
+/// unless a rate change `stopped` the engine and the rate is back already, e.g. a DAW opening a project.
 fn follow_output_update(
     follow: bool,
     default_out: Option<&str>,
@@ -125,12 +126,14 @@ fn follow_output_update(
     last_default_rate: Option<u32>,
     current_pb: &str,
     current_rate: u32,
+    stopped: bool,
 ) -> Option<(Option<String>, Option<u32>)> {
     let dev = default_out.filter(|d| follow && !is_virtual(d))?;
     let pb = (dev != current_pb).then(|| dev.to_string());
     let rate = default_rate
         .filter(|&r| r != current_rate && (pb.is_some() || default_rate != last_default_rate));
-    (pb.is_some() || rate.is_some()).then_some((pb, rate))
+    let back = stopped && default_rate == Some(current_rate);
+    (pb.is_some() || rate.is_some() || back).then_some((pb, rate))
 }
 
 /// First-run output: the macOS default output when it's a real listed device, else the first real one.
@@ -954,6 +957,7 @@ impl Shared {
                 self.last_default_rate,
                 &self.s.playback,
                 self.s.samplerate,
+                self.running && st.state == "Inactive" && engine::is_format_change(&st.stop_reason),
             );
             self.last_default_rate = default_rate;
             if let Some((pb, rate)) = update {
@@ -3281,7 +3285,9 @@ mod tests {
 
     #[test]
     fn output_follows_real_default_devices_and_rates_only() {
-        let f = follow_output_update;
+        let f = |follow, out, rate, last, pb: &str, current| {
+            follow_output_update(follow, out, rate, last, pb, current, false)
+        };
         let boom = Some("BOOM".to_string());
         let same = Some(48000);
         assert_eq!(
@@ -3326,6 +3332,14 @@ mod tests {
                 "{virt}"
             );
         }
+        // the rate changed and came back between two checks: apply again, but only once it matches
+        let stopped = |follow, rate| {
+            follow_output_update(follow, Some("BOOM"), rate, same, "BOOM", 48000, true)
+        };
+        assert_eq!(stopped(true, Some(48000)), Some((None, None)));
+        assert_eq!(stopped(true, Some(44100)), Some((None, Some(44100))));
+        assert_eq!(stopped(true, None), None);
+        assert_eq!(stopped(false, Some(48000)), None);
     }
 
     #[test]

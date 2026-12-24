@@ -393,7 +393,7 @@ fn diagnostics_for_state(
 
 /// The device's sample rate changed (e.g. `{"CaptureFormatChange":44100}`). Replaying the old config
 /// can't fix it when capture and playback disagree, so retrying would just loop forever.
-fn is_format_change(stop_reason: &str) -> bool {
+pub fn is_format_change(stop_reason: &str) -> bool {
     stop_reason.contains("FormatChange")
 }
 
