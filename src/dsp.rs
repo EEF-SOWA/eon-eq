@@ -2,6 +2,7 @@
 //! CoreAudio. `process` runs in the audio callback: no allocation, locks, logging or syscalls.
 
 use crate::eq::{Band, N_BANDS, coeffs};
+use std::collections::VecDeque;
 
 /// Everything `process` needs, precomputed off the audio thread and copied to it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,23 +42,605 @@ pub struct BlockStats {
     pub clipped: u32,
 }
 
+impl BlockStats {
+    fn add(&mut self, input: [f32; 2], out: [f32; 2]) {
+        for ch in 0..2 {
+            self.in_peak[ch] = self.in_peak[ch].max(input[ch].abs());
+            self.in_sum_sq[ch] += f64::from(input[ch]).powi(2);
+            self.out_peak[ch] = self.out_peak[ch].max(out[ch].abs());
+            self.out_sum_sq[ch] += f64::from(out[ch]).powi(2);
+            self.clipped += u32::from(out[ch].abs() > 1.0);
+        }
+    }
+}
+
+const COEFFS_MS: f64 = 20.0;
+const PREAMP_MS: f64 = 25.0;
+const LIMITER_SWITCH_MS: f64 = 20.0;
+const FADE_OUT_MS: f64 = 400.0;
+const FADE_IN_MS: f64 = 100.0;
+const LOOKAHEAD_MS: f64 = 1.0;
+const RELEASE_MS: f64 = 150.0;
+/// -0.1 dBFS, rounded down so that rounding the output to f32 can't pass it.
+const LIMIT: f64 = 0.988_553;
+
+fn frames_in(ms: f64, rate: f64) -> usize {
+    (ms * rate / 1000.0).round() as usize
+}
+
+fn db_to_gain(db: f64) -> f64 {
+    10f64.powf(db / 20.0)
+}
+
+/// Values moving to their targets in equal steps, one per frame.
+struct Glide<const N: usize> {
+    now: [f64; N],
+    step: [f64; N],
+    target: [f64; N],
+    left: usize,
+}
+
+impl<const N: usize> Glide<N> {
+    fn new(value: [f64; N]) -> Self {
+        Glide {
+            now: value,
+            step: [0.0; N],
+            target: value,
+            left: 0,
+        }
+    }
+
+    fn to(&mut self, target: [f64; N], frames: usize) {
+        // an unrelated edit must not stretch a glide that is under way
+        if target == self.target {
+            return;
+        }
+        self.step = std::array::from_fn(|i| (target[i] - self.now[i]) / frames as f64);
+        self.target = target;
+        self.left = frames;
+    }
+
+    fn advance(&mut self) {
+        match self.left {
+            0 => return,
+            // lands exactly, whatever the steps' rounding added up to
+            1 => self.now = self.target,
+            _ => {
+                for (now, step) in self.now.iter_mut().zip(&self.step) {
+                    *now += step;
+                }
+            }
+        }
+        self.left -= 1;
+    }
+}
+
+/// One band in transposed direct form II, with its state per channel.
+struct Biquad {
+    coeffs: Glide<5>,
+    s1: [f64; 2],
+    s2: [f64; 2],
+}
+
+impl Biquad {
+    fn new(coeffs: [f64; 5]) -> Biquad {
+        Biquad {
+            coeffs: Glide::new(coeffs),
+            s1: [0.0; 2],
+            s2: [0.0; 2],
+        }
+    }
+
+    /// A band that is off keeps its poles and puts its zeros on them: just as flat as `IDENTITY`, but the glide is
+    /// then a plain fade. Poles coming from 0 would do all of a bass band's change in the last few samples: a click.
+    fn set(&mut self, coeffs: [f64; 5], frames: usize) {
+        let off = coeffs == IDENTITY;
+        let [_, _, _, a1, a2] = if off { self.coeffs.target } else { coeffs };
+        let flat = [1.0, a1, a2, a1, a2];
+        let target = if off { flat } else { coeffs };
+        // with nothing in the state, as after some time off, the poles can move unheard
+        if target != self.coeffs.target && [self.s1, self.s2] == [[0.0; 2]; 2] {
+            self.coeffs.now = flat;
+        }
+        self.coeffs.to(target, frames);
+    }
+
+    #[inline(always)]
+    fn run(&mut self, x: [f64; 2]) -> [f64; 2] {
+        let [b0, b1, b2, a1, a2] = self.coeffs.now;
+        let mut y = [0.0; 2];
+        for ch in 0..2 {
+            y[ch] = b0 * x[ch] + self.s1[ch];
+            self.s1[ch] = flush(b1 * x[ch] - a1 * y[ch] + self.s2[ch]);
+            self.s2[ch] = flush(b2 * x[ch] - a2 * y[ch]);
+        }
+        y
+    }
+}
+
+/// A tail fading into silence would end in denormals, which are slow; Apple silicon keeps them by default.
+#[inline(always)]
+fn flush(x: f64) -> f64 {
+    if x.abs() < 1e-30 { 0.0 } else { x }
+}
+
+/// Stereo-linked peak limiter. The queues are sized in `new` and never outgrow that, so `run` doesn't allocate.
+struct Limiter {
+    lookahead: u64,
+    release: f64,
+    frame: u64,
+    delay: VecDeque<[f64; 2]>,
+    /// (frame, level) of the peaks not yet out of the delay, loudest first; a peak hidden by a later louder one is
+    /// dropped.
+    peaks: VecDeque<(u64, f64)>,
+    /// The gain with instant attack and slow release.
+    held: f64,
+    /// The last `held` gains in units of 1 / `GAIN_ONE`; their mean is the attack ramp.
+    ramp: VecDeque<f64>,
+    ramp_sum: f64,
+}
+
+/// Whole-number gains keep the running sum exact, so it can't drift over days of playback.
+const GAIN_ONE: f64 = (1u64 << 40) as f64;
+
+impl Limiter {
+    fn new(rate: f64) -> Limiter {
+        let lookahead = frames_in(LOOKAHEAD_MS, rate);
+        // a peak counts from the frame it enters the delay to the one it leaves
+        let window = lookahead + 1;
+        Limiter {
+            lookahead: lookahead as u64,
+            release: 1.0 - (-1000.0 / (RELEASE_MS * rate)).exp(),
+            frame: 0,
+            delay: VecDeque::from(vec![[0.0; 2]; lookahead]),
+            peaks: VecDeque::with_capacity(window),
+            held: 1.0,
+            ramp: VecDeque::from(vec![GAIN_ONE; window]),
+            ramp_sum: window as f64 * GAIN_ONE,
+        }
+    }
+
+    /// Delays `x` by the lookahead and turns it down; `amount` 0 only delays.
+    #[inline(always)]
+    fn run(&mut self, x: [f64; 2], amount: f64) -> [f64; 2] {
+        let gain = 1.0 + (self.gain(x[0].abs().max(x[1].abs())) - 1.0) * amount;
+        let delayed = self.delay.pop_front().unwrap_or(x);
+        self.delay.push_back(x);
+        delayed.map(|x| x * gain)
+    }
+
+    /// Every gain in the mean is low enough for each peak in the window, so the mean is too.
+    #[inline(always)]
+    fn gain(&mut self, level: f64) -> f64 {
+        let needed = LIMIT / self.loudest(level.max(LIMIT));
+        self.held = needed.min(self.held + (needed - self.held) * self.release);
+        let newest = (self.held * GAIN_ONE).floor();
+        self.ramp_sum += newest - self.ramp.pop_front().unwrap_or(newest);
+        self.ramp.push_back(newest);
+        self.ramp_sum / (self.ramp.len() as f64 * GAIN_ONE)
+    }
+
+    /// The highest level of the window that ends with `level`.
+    #[inline(always)]
+    fn loudest(&mut self, level: f64) -> f64 {
+        while self.peaks.back().is_some_and(|p| p.1 <= level) {
+            self.peaks.pop_back();
+        }
+        let expired = |p: &(u64, f64)| p.0 + self.lookahead < self.frame;
+        if self.peaks.front().is_some_and(expired) {
+            self.peaks.pop_front();
+        }
+        self.peaks.push_back((self.frame, level));
+        self.frame += 1;
+        self.peaks.front().map_or(level, |p| p.1)
+    }
+}
+
 pub struct Dsp {
-    params: Params,
+    rate: f64,
+    preamp_db: Glide<1>,
+    /// `preamp_db` as a factor.
+    preamp: f64,
+    biquads: [Biquad; N_BANDS],
+    limiter: Limiter,
+    limiter_amount: Glide<1>,
+    fade: Glide<1>,
 }
 
 impl Dsp {
     /// Starts at `params` with the output faded out, so the first block ramps in.
-    pub fn new(_rate: f64, params: &Params) -> Dsp {
-        Dsp { params: *params }
+    pub fn new(rate: f64, params: &Params) -> Dsp {
+        let mut dsp = Dsp {
+            rate,
+            preamp_db: Glide::new([params.preamp_db]),
+            preamp: db_to_gain(params.preamp_db),
+            biquads: params.coeffs.map(Biquad::new),
+            limiter: Limiter::new(rate),
+            limiter_amount: Glide::new([f64::from(params.limiter)]),
+            fade: Glide::new([0.0]),
+        };
+        dsp.set(params);
+        dsp
     }
 
     /// New targets; `process` glides to them without clicks.
     pub fn set(&mut self, params: &Params) {
-        self.params = *params;
+        let frames = |ms| frames_in(ms, self.rate);
+        for (biquad, coeffs) in self.biquads.iter_mut().zip(params.coeffs) {
+            biquad.set(coeffs, frames(COEFFS_MS));
+        }
+        self.preamp_db.to([params.preamp_db], frames(PREAMP_MS));
+        self.limiter_amount
+            .to([f64::from(params.limiter)], frames(LIMITER_SWITCH_MS));
+        let (gain, ms) = if params.mute {
+            (0.0, FADE_OUT_MS)
+        } else {
+            (1.0, FADE_IN_MS)
+        };
+        self.fade.to([gain], frames(ms));
     }
 
     /// Processes stereo frames in place.
-    pub fn process(&mut self, _frames: &mut [[f32; 2]]) -> BlockStats {
-        BlockStats::default()
+    pub fn process(&mut self, frames: &mut [[f32; 2]]) -> BlockStats {
+        let mut stats = BlockStats::default();
+        let gliding = self.glide_left().min(frames.len());
+        let (glide, steady) = frames.split_at_mut(gliding);
+        for frame in glide {
+            self.advance();
+            self.run(frame, &mut stats);
+        }
+        for frame in steady {
+            self.run(frame, &mut stats);
+        }
+        stats
+    }
+
+    fn glide_left(&self) -> usize {
+        self.biquads
+            .iter()
+            .map(|b| b.coeffs.left)
+            .fold(self.preamp_db.left, usize::max)
+            .max(self.limiter_amount.left)
+            .max(self.fade.left)
+    }
+
+    fn advance(&mut self) {
+        self.biquads.iter_mut().for_each(|b| b.coeffs.advance());
+        self.limiter_amount.advance();
+        self.fade.advance();
+        if self.preamp_db.left > 0 {
+            self.preamp_db.advance();
+            self.preamp = db_to_gain(self.preamp_db.now[0]);
+        }
+    }
+
+    #[inline(always)]
+    fn run(&mut self, frame: &mut [f32; 2], stats: &mut BlockStats) {
+        // a single NaN would stay in the filters for good
+        let input = frame.map(|x| if x.is_finite() { x } else { 0.0 });
+        let mut x = input.map(|x| f64::from(x) * self.preamp);
+        for biquad in &mut self.biquads {
+            x = biquad.run(x);
+        }
+        let x = self.limiter.run(x, self.limiter_amount.now[0]);
+        *frame = x.map(|x| (x * self.fade.now[0]) as f32);
+        stats.add(input, *frame);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eq::{Kind, band_db_at, response};
+    use std::f64::consts::PI;
+
+    const RATE: f64 = 48000.0;
+
+    fn band(kind: Kind, freq: f64, gain: f64, q: f64) -> Band {
+        Band {
+            on: true,
+            kind,
+            freq,
+            gain,
+            q,
+        }
+    }
+
+    fn params(bands: &[Band], preamp_db: f64) -> Params {
+        Params::new(bands, preamp_db, true, false, RATE)
+    }
+
+    fn sine(freq: f64, amp: f64, rate: f64, frames: usize) -> Vec<[f32; 2]> {
+        (0..frames)
+            .map(|i| [(amp * (2.0 * PI * freq * i as f64 / rate).sin()) as f32; 2])
+            .collect()
+    }
+
+    /// Loud white noise from a fixed xorshift, different on both channels.
+    fn noise(amp: f32, frames: usize) -> Vec<[f32; 2]> {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            amp * ((seed >> 40) as f32 / (1u32 << 23) as f32 - 1.0)
+        };
+        (0..frames).map(|_| [next(), next()]).collect()
+    }
+
+    fn peak(x: &[[f32; 2]]) -> f32 {
+        x.iter().flatten().fold(0.0, |m, v| m.max(v.abs()))
+    }
+
+    /// A Dsp whose fade-in is over.
+    fn settled(rate: f64, p: &Params) -> Dsp {
+        let mut dsp = Dsp::new(rate, p);
+        dsp.process(&mut vec![[0.0; 2]; frames_in(FADE_IN_MS, rate)]);
+        dsp
+    }
+
+    /// Amplitude of `freq` on the left channel, Hann-windowed so partial cycles don't matter.
+    fn amplitude(x: &[[f32; 2]], freq: f64, rate: f64) -> f64 {
+        let (mut re, mut im, mut sum) = (0.0, 0.0, 0.0);
+        for (i, f) in x.iter().enumerate() {
+            let w = 1.0 - (2.0 * PI * i as f64 / x.len() as f64).cos();
+            let (sn, cs) = (2.0 * PI * freq * i as f64 / rate).sin_cos();
+            re += w * f64::from(f[0]) * cs;
+            im += w * f64::from(f[0]) * sn;
+            sum += w;
+        }
+        2.0 * re.hypot(im) / sum
+    }
+
+    fn measured_db(bands: &[Band], freq: f64, rate: f64) -> f64 {
+        let mut dsp = settled(rate, &Params::new(bands, 0.0, true, false, rate));
+        let mut x = sine(freq, 0.1, rate, (rate * 0.4) as usize);
+        dsp.process(&mut x);
+        20.0 * (amplitude(&x[x.len() / 2..], freq, rate) / 0.1).log10()
+    }
+
+    #[test]
+    fn gain_matches_the_drawn_curve() {
+        for rate in [44100.0, 96000.0] {
+            for kind in Kind::ALL {
+                let b = band(kind, 900.0, 6.0, 0.9);
+                for freq in [900.0, 5000.0] {
+                    let (got, want) = (
+                        measured_db(std::slice::from_ref(&b), freq, rate),
+                        band_db_at(&b, rate, freq),
+                    );
+                    assert!(
+                        (got - want).abs() < 0.05,
+                        "{kind:?} {freq} Hz at {rate}: {got} != {want}"
+                    );
+                }
+            }
+            let all: Vec<_> = Kind::ALL
+                .iter()
+                .zip([300.0, 100.0, 5000.0, 15000.0, 30.0])
+                .map(|(&kind, freq)| band(kind, freq, -5.0, 0.7))
+                .collect();
+            for [freq, want] in response(&all, rate, 5) {
+                let got = measured_db(&all, freq, rate);
+                assert!(
+                    (got - want).abs() < 0.05,
+                    "all, {freq} Hz at {rate}: {got} != {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn block_split_never_changes_the_output() {
+        let start = params(&[band(Kind::Lowshelf, 100.0, 9.0, 0.7)], -3.0);
+        let mut edit = params(&[band(Kind::Peaking, 3000.0, -6.0, 2.0)], 0.0);
+        edit.limiter = false;
+        edit.mute = true;
+        let run = |block: usize| {
+            let mut x = noise(1.2, 24000);
+            let mut dsp = Dsp::new(RATE, &start);
+            let (a, b) = x.split_at_mut(9000);
+            let mut clipped = 0;
+            for c in a.chunks_mut(block) {
+                clipped += dsp.process(c).clipped;
+            }
+            dsp.set(&edit);
+            for c in b.chunks_mut(block) {
+                clipped += dsp.process(c).clipped;
+            }
+            (x, clipped)
+        };
+        let whole = run(24000);
+        for block in [1, 64, 127, 512] {
+            assert!(run(block) == whole, "blocks of {block}");
+        }
+    }
+
+    #[test]
+    fn limiter_never_lets_a_sample_past_its_threshold() {
+        let threshold = 10f64.powf(-0.1 / 20.0);
+        let boost = [band(Kind::Peaking, 1000.0, 12.0, 1.0)];
+        let mut impulses = vec![[0.0; 2]; 24000];
+        for (i, gap) in [1, 2, 40, 47, 48, 49, 50, 500, 5000].iter().enumerate() {
+            impulses[1000 + i * 100 + gap][i % 2] = 1.0 + i as f32 * 3.0;
+        }
+        for rate in [44100.0, 48000.0, 192000.0] {
+            for (name, bands, mut x) in [
+                ("noise", &[][..], noise(8.0, 24000)),
+                ("impulses", &[][..], impulses.clone()),
+                ("boosted sine", &boost[..], sine(1000.0, 1.0, rate, 24000)),
+            ] {
+                let mut dsp = settled(rate, &Params::new(bands, 0.0, true, false, rate));
+                let stats = dsp.process(&mut x);
+                let peak = f64::from(peak(&x));
+                assert!(peak <= threshold, "{name} at {rate}: {peak}");
+                assert!(peak > 0.9 * threshold, "{name} at {rate}: {peak}");
+                assert_eq!(stats.clipped, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn limiter_queues_never_grow() {
+        let mut limiter = Limiter::new(RATE);
+        let sizes = |l: &Limiter| (l.delay.capacity(), l.peaks.capacity(), l.ramp.capacity());
+        let before = sizes(&limiter);
+        // falling levels hide nothing, the most peaks the window can hold
+        for i in 0..1000 {
+            limiter.run([1000.0 - f64::from(i); 2], 1.0);
+        }
+        assert_eq!(limiter.peaks.len(), 49);
+        assert_eq!(sizes(&limiter), before);
+    }
+
+    #[test]
+    fn flat_is_a_pure_delay() {
+        for (rate, delay) in [(44100.0, 44), (48000.0, 48), (192000.0, 192)] {
+            for limiter in [true, false] {
+                let mut dsp = settled(rate, &Params::new(&[], 0.0, limiter, false, rate));
+                let x = noise(0.5, 4000);
+                let mut y = x.clone();
+                dsp.process(&mut y);
+                assert!(y[delay..] == x[..4000 - delay], "{rate} {limiter}");
+            }
+        }
+    }
+
+    #[test]
+    fn stats_see_the_input_and_the_output() {
+        let mut p = params(&[], 6.0);
+        p.limiter = false;
+        let mut dsp = settled(RATE, &p);
+        assert_eq!(dsp.process(&mut []), BlockStats::default());
+        let mut x = vec![[0.0; 2]; 100];
+        x[0] = [0.6, -0.25];
+        let s = dsp.process(&mut x);
+        let gain = db_to_gain(6.0);
+        assert_eq!(s.in_peak, [0.6, 0.25]);
+        assert_eq!(s.in_sum_sq, [f64::from(0.6f32).powi(2), 0.0625]);
+        assert_eq!(
+            s.out_peak,
+            [(f64::from(0.6f32) * gain) as f32, x[48][1].abs()]
+        );
+        assert!((s.out_sum_sq[1] - 0.0625 * gain * gain).abs() < 1e-7);
+        assert_eq!(s.clipped, 1);
+    }
+
+    #[test]
+    fn edits_never_click() {
+        let base = params(&[], 0.0);
+        let with = |b: Band| params(&[b], 0.0);
+        let edits = [
+            ("low cut", with(band(Kind::Highpass, 30.0, 0.0, 0.71))),
+            ("low shelf", with(band(Kind::Lowshelf, 100.0, 12.0, 0.7))),
+            ("bell", with(band(Kind::Peaking, 1000.0, 12.0, 5.0))),
+            ("cut", with(band(Kind::Peaking, 60.0, -24.0, 1.0))),
+            (
+                "high shelf",
+                with(band(Kind::Highshelf, 5000.0, -12.0, 0.7)),
+            ),
+            ("low pass", with(band(Kind::Lowpass, 300.0, 0.0, 0.7))),
+            ("preamp", params(&[], -30.0)),
+            (
+                "limiter",
+                Params {
+                    limiter: false,
+                    ..base
+                },
+            ),
+            ("mute", Params { mute: true, ..base }),
+        ];
+        let step = |x: &[[f32; 2]]| {
+            x.windows(2)
+                .fold(0.0, |m: f32, w| m.max((w[1][0] - w[0][0]).abs()))
+        };
+        for (name, edit) in edits {
+            for freq in [60.0, 440.0, 1000.0] {
+                // loud enough that the limiter works in its own case
+                let amp = if name == "limiter" { 1.5 } else { 0.2 };
+                let mut dsp = settled(RATE, &base);
+                let mut x = sine(freq, amp, RATE, 96000);
+                let (mut before, mut worst) = (0.0f32, 0.0f32);
+                // on, back mid-glide, on again, settled, off
+                for (i, (c, p)) in x
+                    .chunks_mut(19200)
+                    .zip([&base, &edit, &base, &edit, &base])
+                    .enumerate()
+                {
+                    dsp.set(p);
+                    if i == 2 {
+                        dsp.process(&mut c[..300]);
+                        dsp.set(&edit);
+                        dsp.process(&mut c[300..700]);
+                        dsp.set(&base);
+                        dsp.process(&mut c[700..]);
+                    } else {
+                        dsp.process(c);
+                    }
+                    let settled = step(&c[c.len() - 2400..]);
+                    if i > 0 {
+                        worst = worst.max(step(c));
+                    }
+                    before = before.max(settled);
+                }
+                assert!(
+                    worst < before * 1.3,
+                    "{name} on {freq} Hz: {worst} after {before}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recovers_from_non_finite_input() {
+        let p = params(&[band(Kind::Lowshelf, 100.0, 6.0, 0.7)], -6.0);
+        let (mut dirty, mut zeroed) = (settled(RATE, &p), settled(RATE, &p));
+        let mut x = sine(440.0, 0.5, RATE, 4800);
+        let mut y = x.clone();
+        x[100] = [f32::NAN, f32::INFINITY];
+        x[101] = [f32::NEG_INFINITY, f32::NAN];
+        (y[100], y[101]) = ([0.0; 2], [0.0; 2]);
+        assert_eq!(dirty.process(&mut x), zeroed.process(&mut y));
+        assert!(x == y && peak(&x).is_finite());
+    }
+
+    #[test]
+    fn tails_end_in_true_silence() {
+        let mut dsp = settled(
+            RATE,
+            &params(&[band(Kind::Peaking, 1000.0, 12.0, 5.0)], 0.0),
+        );
+        dsp.process(&mut noise(0.5, 4800));
+        dsp.process(&mut vec![[0.0; 2]; 48000]);
+        for b in &dsp.biquads {
+            assert_eq!((b.s1, b.s2), ([0.0; 2], [0.0; 2]));
+        }
+    }
+
+    /// `cargo test --release dsp -- --nocapture` prints the cost.
+    #[test]
+    fn throughput() {
+        let bands = vec![band(Kind::Peaking, 1000.0, 3.0, 1.0); N_BANDS];
+        let mut dsp = settled(RATE, &params(&bands, 0.0));
+        let source = noise(0.5, 512);
+        let time = |name: &str, dsp: &mut Dsp, before: &dyn Fn(&mut Dsp, usize)| {
+            let blocks = 400;
+            let mut spent = std::time::Duration::ZERO;
+            for i in 0..blocks {
+                let mut x = source.clone();
+                before(dsp, i);
+                let start = std::time::Instant::now();
+                std::hint::black_box(dsp.process(&mut x));
+                spent += start.elapsed();
+            }
+            let ns = spent.as_nanos() as f64 / (blocks * source.len()) as f64;
+            println!("{name}: {ns:.1} ns/frame");
+        };
+        time("steady", &mut dsp, &|_, _| {});
+        let flat = params(&[], -6.0);
+        let boost = params(&bands, 0.0);
+        time("gliding", &mut dsp, &|dsp, i| {
+            dsp.set(if i % 2 == 0 { &flat } else { &boost })
+        });
     }
 }
