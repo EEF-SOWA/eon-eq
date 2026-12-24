@@ -3084,7 +3084,6 @@ fn main() -> eframe::Result {
                         &sh.s,
                         &sh.usage,
                         sh.running,
-                        false,
                         sh.tcc == tap::TccStatus::Granted,
                     );
                 }

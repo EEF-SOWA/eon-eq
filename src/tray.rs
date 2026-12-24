@@ -209,7 +209,6 @@ impl Tray {
         s: &Settings,
         usage: &Usage,
         running: bool,
-        foreign: bool,
         tcc_ok: bool,
     ) {
         let names: Vec<String> = s.presets.keys().cloned().collect();
@@ -246,9 +245,6 @@ impl Tray {
         }
         set_check(&i.eq, !s.bypass);
         set_check(&i.mute, s.mute);
-        if i.mute.is_enabled() == foreign {
-            i.mute.set_enabled(!foreign);
-        }
         set_text(
             &i.start,
             if running {
