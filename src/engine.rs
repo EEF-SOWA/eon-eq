@@ -1058,28 +1058,31 @@ fn run(
         // the tap mutes the system while anyone reads it, so we only read along with a running camilladsp
         let want = analyze.load(Ordering::Relaxed) && running && !failed && polled.is_ok();
         sync_spectrum(&a.tap, &spectrum, want);
+        // not right after an apply: the stop reason may still be the previous run's
         if !failed
             && let Ok(Some((state, reason))) = &polled
-            && poll_action(state, reason) == PollAction::FormatChange
-        {
-            // stop replaying the stale config and tell the user what to fix
-            a.last_config = None;
-            drop_tap(&a.tap, &status);
-            set_err(format!(
-                "Device sample rate changed ({reason}); set matching rates in Audio MIDI Setup, press Stop, then Start"
-            ));
-        } else if !failed
-            && let Ok(Some((state, reason))) = &polled
             && let Some(SavedConfig { config: c, .. }) = a.last_config.clone()
-            && poll_action(state, reason) == PollAction::Retry
             && last_restart.elapsed() >= Duration::from_secs(2)
         {
-            last_restart = Instant::now();
-            match a.apply(w, c) {
-                Ok(_) => status.lock().unwrap().error.clear(),
-                Err(e) if e.starts_with("ws ") => failed = true,
-                // e.g. the USB DAC is still unplugged: show it and retry every 2 s
-                Err(e) => set_err(e),
+            match poll_action(state, reason) {
+                PollAction::FormatChange => {
+                    // stop replaying the stale config and tell the user what to fix
+                    a.last_config = None;
+                    drop_tap(&a.tap, &status);
+                    set_err(format!(
+                        "Device sample rate changed ({reason}); set matching rates in Audio MIDI Setup, press Stop, then Start"
+                    ));
+                }
+                PollAction::Retry => {
+                    last_restart = Instant::now();
+                    match a.apply(w, c) {
+                        Ok(_) => status.lock().unwrap().error.clear(),
+                        Err(e) if e.starts_with("ws ") => failed = true,
+                        // e.g. the USB DAC is still unplugged: show it and retry every 2 s
+                        Err(e) => set_err(e),
+                    }
+                }
+                PollAction::Nothing => {}
             }
         }
         if failed || polled.is_err() {

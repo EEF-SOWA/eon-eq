@@ -196,10 +196,8 @@ impl Analyzer {
                 }
             }
             let octaves = (points[i][0] as f32 / TILT_PIVOT_HZ).log2();
-            // an overflow to inf would never fall again; not clamp(), which keeps NaN
-            #[allow(clippy::manual_clamp)]
-            let db = (10.0 * (sum / weight).log10()).max(SILENT_DB).min(60.0);
-            *v = db + TILT_DB_OCT * octaves;
+            // an overflow to inf would never fall again
+            *v = (10.0 * (sum / weight).log10()).clamp(SILENT_DB, 60.0) + TILT_DB_OCT * octaves;
         }
     }
 
