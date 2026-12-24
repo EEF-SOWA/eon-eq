@@ -2101,16 +2101,21 @@ fn knob(
         name
     });
     ui.spacing_mut().slider_width = ui.available_width();
-    changed
-        | ui.add(
-            egui::Slider::new(value, range)
+    changed |= ui
+        .add(
+            egui::Slider::new(value, range.clone())
                 .logarithmic(log)
                 .clamping(egui::SliderClamping::Edits)
                 .show_value(false),
         )
         .labelled_by(name.inner)
         .on_hover_text(tip)
-        .changed()
+        .changed();
+    if changed {
+        // egui leaves arrow keys and VoiceOver steps unclamped then
+        *value = value.clamp(*range.start(), *range.end());
+    }
+    changed
 }
 
 /// Precomputed normalized `(x, y)` unit curves for each `(Kind, cut)`, avoiding 168 biquad evals per frame.
@@ -3182,6 +3187,33 @@ mod tests {
             repeat,
             modifiers,
         }
+    }
+
+    #[test]
+    fn a_knob_keeps_a_value_until_it_is_edited_and_edits_in_range() {
+        let gain_after = |start: f64, arrow: Key| {
+            let ctx = egui::Context::default();
+            theme(&ctx);
+            let mut gain = start;
+            // Tab focuses the number
+            for key_now in [Key::Tab].into_iter().chain([arrow; 30]) {
+                for pressed in [true, false] {
+                    let events = vec![key(key_now, pressed, false, Modifiers::NONE)];
+                    let input = egui::RawInput {
+                        events,
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(input, |ui| {
+                        knob(ui, "Gain", "", &mut gain, -24.0..=12.0, false, |v| v);
+                    });
+                    out.textures_delta.clear();
+                }
+            }
+            gain
+        };
+        assert_eq!(gain_after(30.0, Key::F1), 30.0);
+        assert_eq!(gain_after(11.0, Key::ArrowUp), 12.0);
+        assert_eq!(gain_after(-23.0, Key::ArrowDown), -24.0);
     }
 
     #[test]

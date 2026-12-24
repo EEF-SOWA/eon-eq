@@ -14,8 +14,8 @@ pub struct Usage {
     ram: u64,
     /// The engine's processing load in percent, while it runs.
     dsp: Option<f32>,
-    /// (pid, CPU ns since its start) at the last sample.
-    seen: Option<(i32, u64)>,
+    /// CPU ns since the start at the last sample.
+    seen: Option<u64>,
     at: Option<Instant>,
     /// Percent of the whole Mac.
     sys_cpu: f32,
@@ -64,13 +64,15 @@ impl Usage {
         }
         self.at = Some(Instant::now());
         self.dsp = dsp;
-        let pid = std::process::id() as i32;
-        let used = process_usage(pid);
+        let used = process_usage(std::process::id() as i32);
         self.ram = used.map_or(0, |(_, bytes)| bytes);
-        let now = used.map(|(ns, _)| (pid, ns));
-        self.cpu = elapsed.map_or(0.0, |e| {
-            cpu_percent(self.seen.as_slice(), now.as_slice(), e)
-        });
+        let now = used.map(|(ns, _)| ns);
+        self.cpu = match (self.seen, now, elapsed) {
+            (Some(old), Some(now), Some(e)) => {
+                (now.saturating_sub(old) as f64 / e.as_nanos() as f64 * 100.0) as f32
+            }
+            _ => 0.0,
+        };
         self.seen = now;
         let ticks = host_cpu_ticks();
         self.sys_cpu = self
@@ -134,18 +136,6 @@ impl Usage {
     pub fn app_line(&self) -> &str {
         &self.app_line
     }
-}
-
-/// CPU use between two samples; a process missing from `before` counts from the next sample on.
-fn cpu_percent(before: &[(i32, u64)], now: &[(i32, u64)], elapsed: Duration) -> f32 {
-    let used: u64 = now
-        .iter()
-        .filter_map(|(pid, ns)| {
-            let (_, old) = before.iter().find(|(p, _)| p == pid)?;
-            Some(ns.saturating_sub(*old))
-        })
-        .sum();
-    (used as f64 / elapsed.as_nanos() as f64 * 100.0) as f32
 }
 
 /// Busy share of all cores between two tick readings (user, system, idle, nice).
@@ -313,16 +303,6 @@ fn process_usage(pid: i32) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn cpu_counts_only_processes_seen_before() {
-        let s = Duration::from_secs(2);
-        let before = [(1, 1_000_000_000), (2, 500_000_000)];
-        // pid 2 restarted as pid 3, whose lifetime total isn't use since the last sample
-        let now = [(1, 1_100_000_000), (3, 900_000_000)];
-        assert_eq!(cpu_percent(&before, &now, s), 5.0);
-        assert_eq!(cpu_percent(&[], &now, s), 0.0);
-    }
 
     #[test]
     fn process_usage_is_in_real_nanoseconds_and_bytes() {

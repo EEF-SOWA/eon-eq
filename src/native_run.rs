@@ -296,7 +296,14 @@ impl Runner {
             },
         };
         self.close();
-        self.open(rate).map(|()| true)
+        let opened = self.open(rate);
+        if let (Err(e), Some(c)) = (&opened, &self.wanted)
+            && e == MONO
+        {
+            // the rate of a headset's call mode goes away with it
+            self.rate = c.rate;
+        }
+        opened.map(|()| true)
     }
 
     /// Returns whether the UI has something new to show besides levels, and whether sound is playing.

@@ -475,7 +475,7 @@ fn tap_description(
         TapDescription::device_excluding_muted(&exclude, &uid)?
     } else {
         // one stream per channel: only the mix has both sides
-        TapDescription::global_excluding_muted(&exclude)?
+        TapDescription::global_excluding(&exclude, tap::TAP_MUTED_WHEN_TAPPED)?
     };
     desc.set_private(true);
     desc.set_name(AGGREGATE_NAME);

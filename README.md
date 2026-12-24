@@ -17,11 +17,11 @@ The DSP was checked against [CamillaDSP](https://github.com/HEnquist/camilladsp)
 
 ## How it works
 There are two ways for the sound to get in.
-- **Process tap** (works out of the box): adds about 54 ms at a buffer of 128. Start creates a global tap that mutes tapped audio at the source while it's read. It processes what plays to the chosen output's first stream; channels 3 and up pass without EQ.
+- **Process tap** (works out of the box): adds about 54 ms at a buffer of 128. Start creates a tap on the chosen output that mutes what plays there at the source while it's read. It processes the output's first stream; channels 3 and up pass without EQ.
 - **Low latency** (in Settings, default on): adds about 12 ms at 128. It needs CamillaTap.driver, a virtual output that macOS plays into and the app reads directly, without the tap. macOS then shows `CamillaTap` as the output; its volume and mute are those of the real one. The device exists only while the app plays, so quitting or a crash gives the real output back. Call apps go through the EQ too, and an app set to a particular output (often a DAW) skips it. If the driver isn't there or fails, the app uses the tap and tries the driver again later.
 
 - **Stop** and **Quit** let go of the tap or the driver's devices, so audio plays straight to the output again.
-- Call apps (FaceTime, Zoom, Discord, Teams, Slack, WhatsApp, Telegram, KakaoTalk and their helper processes) are excluded by default, so calls and anything else those apps play skip the EQ. One opened while the EQ runs is picked up within about 2 s.
+- Call apps (FaceTime, Zoom, Discord, Teams, Slack, WhatsApp, Telegram, KakaoTalk and their helper processes) are excluded by default with the process tap, so calls and anything else those apps play skip the EQ; with low latency they can't be. One opened while the EQ runs is picked up within about 2 s.
 - **Undo** and **Redo** (Cmd+Z, Shift+Cmd+Z) cover EQ and preamp edits and preset loads, up to 100 steps until you quit. **More › Copy as EqAPO** puts the EQ on the clipboard as Equalizer APO text, which **Import** reads back.
 - The **Limiter** checkbox under Preamp (default on) turns peaks down before they clip; off, anything above 0 dB distorts.
 - **Analyzer** draws the live spectrum behind the response curve in the full window: the filled area is the sound before the EQ (fed by the engine itself), the line is that plus the EQ and preamp. It is tilted 4.5 dB/octave so music reads flat, on its own 90 dB scale.

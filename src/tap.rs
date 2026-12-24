@@ -68,8 +68,10 @@ const UTF8: u32 = 0x0800_0100;
 const CF_NUMBER_SINT32: isize = 3;
 const RTLD_LAZY: i32 = 1;
 /// CATapMuteBehavior. CATapMuted (1) is left out on purpose: it would silence the system even with nobody reading.
+/// CATapUnmuted: tapped processes keep playing as before.
 const TAP_UNMUTED: isize = 0;
-const TAP_MUTED_WHEN_TAPPED: isize = 2;
+/// CATapMutedWhenTapped: tapped processes go silent on their own outputs only while someone reads the tap.
+pub const TAP_MUTED_WHEN_TAPPED: isize = 2;
 
 pub type IoProc = unsafe extern "C" fn(
     ObjectId,
@@ -381,7 +383,7 @@ pub fn request_audio_capture_permission() -> TccStatus {
         return status;
     }
     let _ = (|| -> Result<(), String> {
-        let desc = TapDescription::global_excluding_unmuted(&[])?;
+        let desc = TapDescription::global_excluding(&[], TAP_UNMUTED)?;
         desc.set_private(true);
         desc.set_name(PERMISSION_AGGREGATE_NAME);
         let dev = TapDevice::create(
@@ -727,8 +729,14 @@ pub fn destroy_leftovers(uid: &str, tap_name: &str) {
 pub struct TapDescription(Id);
 
 impl TapDescription {
-    /// `device` is the UID that an `init` ending in `andDeviceUID:withStream:` takes, always with its first stream.
-    fn new(init: &CStr, processes: &[ObjectId], device: Option<&str>) -> Result<Self, String> {
+    /// `device` is the UID that an `init` ending in `andDeviceUID:withStream:` takes, always with its first stream;
+    /// `mute` a CATapMuteBehavior.
+    fn new(
+        init: &CStr,
+        processes: &[ObjectId],
+        device: Option<&str>,
+        mute: isize,
+    ) -> Result<Self, String> {
         let cls = class(c"CATapDescription");
         if cls.is_null() {
             return Err("CATapDescription is unavailable (needs macOS 14.2+)".into());
@@ -762,44 +770,29 @@ impl TapDescription {
         if desc.is_null() {
             return Err(format!("CATapDescription {init:?} returned nil"));
         }
+        // SAFETY: setMuteBehavior: takes an NSInteger
+        unsafe { msg!(MsgSetInt)(desc, sel(c"setMuteBehavior:"), mute) };
         Ok(Self(desc))
     }
 
-    /// Stereo mix of every process except `processes`, with the given CATapMuteBehavior.
-    fn global_excluding(processes: &[ObjectId], mute: isize) -> Result<Self, String> {
-        let desc = Self::new(c"initStereoGlobalTapButExcludeProcesses:", processes, None)?;
-        // SAFETY: setMuteBehavior: takes an NSInteger
-        unsafe { msg!(MsgSetInt)(desc.0, sel(c"setMuteBehavior:"), mute) };
-        Ok(desc)
-    }
-
-    /// CATapMutedWhenTapped: tapped processes go silent on their own outputs only while someone reads the tap.
-    pub fn global_excluding_muted(processes: &[ObjectId]) -> Result<Self, String> {
-        Self::global_excluding(processes, TAP_MUTED_WHEN_TAPPED)
+    /// Stereo mix of every process except `processes`.
+    pub fn global_excluding(processes: &[ObjectId], mute: isize) -> Result<Self, String> {
+        let init = c"initStereoGlobalTapButExcludeProcesses:";
+        Self::new(init, processes, None, mute)
     }
 
     /// CATapMutedWhenTapped, but only what goes to the first stream of the output `device`, with that stream's
     /// channels. The stereo mix halves the level of an output with four channels.
     pub fn device_excluding_muted(processes: &[ObjectId], device: &str) -> Result<Self, String> {
         let init = c"initExcludingProcesses:andDeviceUID:withStream:";
-        let desc = Self::new(init, processes, Some(device))?;
-        // SAFETY: setMuteBehavior: takes an NSInteger
-        unsafe { msg!(MsgSetInt)(desc.0, sel(c"setMuteBehavior:"), TAP_MUTED_WHEN_TAPPED) };
-        Ok(desc)
-    }
-
-    /// CATapUnmuted: tapped processes keep playing as before.
-    pub fn global_excluding_unmuted(processes: &[ObjectId]) -> Result<Self, String> {
-        Self::global_excluding(processes, TAP_UNMUTED)
+        Self::new(init, processes, Some(device), TAP_MUTED_WHEN_TAPPED)
     }
 
     /// CATapUnmuted stereo mix of only `processes`, for measuring what one of them plays.
     #[cfg(test)]
     pub fn mix_of(processes: &[ObjectId]) -> Result<Self, String> {
-        let desc = Self::new(c"initStereoMixdownOfProcesses:", processes, None)?;
-        // SAFETY: setMuteBehavior: takes an NSInteger
-        unsafe { msg!(MsgSetInt)(desc.0, sel(c"setMuteBehavior:"), TAP_UNMUTED) };
-        Ok(desc)
+        let init = c"initStereoMixdownOfProcesses:";
+        Self::new(init, processes, None, TAP_UNMUTED)
     }
 
     pub fn set_private(&self, private: bool) {
@@ -1111,7 +1104,7 @@ mod tests {
         let _cleanup = Cleanup;
 
         let make_desc = || {
-            let desc = TapDescription::global_excluding_unmuted(&[]).expect("tap description");
+            let desc = TapDescription::global_excluding(&[], TAP_UNMUTED).expect("tap description");
             desc.set_private(false);
             desc.set_name(NAME);
             desc
@@ -1151,6 +1144,20 @@ mod tests {
                 taps_named()
             );
             std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// An unmuted tap would play everything twice.
+    #[test]
+    fn tap_descriptions_mute_what_the_engine_plays_again() {
+        type MsgInt = unsafe extern "C" fn(Id, Sel) -> isize;
+        // SAFETY: isMuted, the getter of muteBehavior, returns an NSInteger
+        let mute = |d: &TapDescription| unsafe { msg!(MsgInt)(d.0, sel(c"isMuted")) };
+        let device = TapDescription::device_excluding_muted(&[], "uid").unwrap();
+        assert_eq!(mute(&device), TAP_MUTED_WHEN_TAPPED);
+        for behavior in [TAP_MUTED_WHEN_TAPPED, TAP_UNMUTED] {
+            let global = TapDescription::global_excluding(&[], behavior).unwrap();
+            assert_eq!(mute(&global), behavior);
         }
     }
 
