@@ -46,7 +46,7 @@ struct SavedConfig {
 
 /// Our live tap.
 struct OwnedTap {
-    /// The analyzer's reader, first so it stops before the tap it reads goes away.
+    /// The analyzer's reader, on a tap of its own.
     spectrum: Option<tap::SpectrumIo>,
     dev: TapDevice,
 }
@@ -54,6 +54,9 @@ struct OwnedTap {
 impl OwnedTap {
     /// Forgets a tap whose ids are stale, without destroying them.
     fn forget_dev(self) {
+        if let Some(s) = self.spectrum {
+            s.forget_dev();
+        }
         std::mem::forget(self.dev);
     }
 }
@@ -558,10 +561,13 @@ fn update_exclusions(
     call_apps: &[ObjectId],
 ) -> Result<(), String> {
     let desc = tap_description(&exclusion_list(cdsp, call_apps))?;
-    let slot = tap_slot.lock().unwrap();
-    let dev = &slot.as_ref().ok_or("The process tap is gone")?.dev;
-    desc.set_uuid(&dev.tap_uid)?;
-    dev.tap.set_description(&desc)
+    let mut slot = tap_slot.lock().unwrap();
+    let owned = slot.as_mut().ok_or("The process tap is gone")?;
+    desc.set_uuid(&owned.dev.tap_uid)?;
+    owned.dev.tap.set_description(&desc)?;
+    // sync_spectrum starts it again with the new exclusions
+    owned.spectrum = None;
+    Ok(())
 }
 
 /// camilladsp's CoreAudio process object, which appears once it opens its devices.
@@ -882,13 +888,18 @@ impl Engine {
     }
 }
 
-/// Starts or stops the analyzer's reader on our tap; a failed start only means no spectrum.
-fn sync_spectrum(tap_slot: &Mutex<Option<OwnedTap>>, ring: &Arc<Ring>, want: bool) {
-    if let Some(t) = tap_slot.lock().unwrap().as_mut() {
-        if !want {
-            t.spectrum = None;
-        } else if t.spectrum.is_none() {
-            t.spectrum = tap::SpectrumIo::start(t.dev.aggregate.id, ring.clone()).ok();
+/// Starts or stops the analyzer's reader, which leaves out what our tap does; a failed start only means no spectrum.
+/// `may_start` is only set on full polls, so a start that keeps failing isn't retried at 30 Hz.
+fn sync_spectrum(a: &Applier, ring: &Arc<Ring>, want: bool, may_start: bool) {
+    if let Some(t) = a.tap.lock().unwrap().as_mut() {
+        match a.excluded_cdsp {
+            Some(cdsp) if want => {
+                if may_start && t.spectrum.is_none() {
+                    let exclude = exclusion_list(cdsp, &a.known_call_apps);
+                    t.spectrum = tap::SpectrumIo::start(&exclude, ring.clone()).ok();
+                }
+            }
+            _ => t.spectrum = None,
         }
     }
 }
@@ -1300,9 +1311,8 @@ fn run(
             }
             Ok(Some((state, reason)))
         })();
-        // the tap mutes the system while anyone reads it, so we only read along with a running camilladsp
         let want = analyze.load(Ordering::Relaxed) && running && !failed && polled.is_ok();
-        sync_spectrum(&a.tap, &spectrum, want);
+        sync_spectrum(&a, &spectrum, want, full);
         // not right after an apply: the stop reason may still be the previous run's
         if !failed
             && let Ok(Some((state, reason))) = &polled

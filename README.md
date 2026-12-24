@@ -22,7 +22,7 @@ System audio → process tap (`CamillaTap Input`) → camilladsp (AsyncSinc resa
 - **Stop** and **Quit** destroy the tap at once, so audio plays straight to the output again.
 - Call apps (FaceTime, Zoom, Discord, Teams, Slack, WhatsApp, Telegram, KakaoTalk and their helper processes) are excluded by default, so calls and anything else those apps play skip the EQ. One opened while the EQ runs is picked up within about 2 s.
 - **Undo** and **Redo** (Cmd+Z, Shift+Cmd+Z) cover EQ and preamp edits and preset loads, up to 100 steps until you quit. **More › Copy as EqAPO** puts the EQ on the clipboard as Equalizer APO text, which **Import** reads back.
-- **Analyzer** draws the live spectrum behind the response curve in the full window: the filled area is the sound before the EQ (read from the same tap, only while camilladsp runs and the window shows), the line is that plus the EQ and preamp. It is tilted 4.5 dB/octave so music reads flat, on its own 90 dB scale.
+- **Analyzer** draws the live spectrum behind the response curve in the full window: the filled area is the sound before the EQ (read from a second, non-muting tap, only while camilladsp runs and the window shows), the line is that plus the EQ and preamp. It is tilted 4.5 dB/octave so music reads flat, on its own 90 dB scale.
 - With **Follow macOS default output** (default on) the output and sample rate track the macOS default output every 2 s.
 
 ## Menu bar

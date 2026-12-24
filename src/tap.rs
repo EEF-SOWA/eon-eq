@@ -21,6 +21,8 @@ pub const TAP_AGGREGATE_NAME: &str = "CamillaTap Input";
 /// The private aggregate that only exists for a moment to trigger the Audio Capture prompt.
 const PERMISSION_AGGREGATE_UID: &str = "dev.local.camillatap.permission";
 const PERMISSION_AGGREGATE_NAME: &str = "CamillaTap Permission";
+const SPECTRUM_AGGREGATE_UID: &str = "dev.local.camillatap.spectrum";
+const SPECTRUM_AGGREGATE_NAME: &str = "CamillaTap Spectrum";
 /// Calls stay out of the EQ (and keep their own echo cancellation) when excluded from the tap.
 pub const CALL_APP_BUNDLE_IDS: &[&str] = &[
     "com.apple.FaceTime",
@@ -941,22 +943,43 @@ impl Drop for IoProcGuard {
     }
 }
 
-/// The analyzer's own reader on the tap aggregate, feeding a Ring. Fields drop in order: the IOProc stops
-/// before the Ring it writes to can go.
+/// The analyzer's reader, feeding a Ring from a private non-muting tap of its own: when any reader of a muting tap
+/// stops, macOS unmutes the tapped apps even though camilladsp still reads it, and they play twice. Fields drop in
+/// order: the IOProc stops before its device and the Ring it writes to can go.
 pub struct SpectrumIo {
     _io: IoProcGuard,
+    dev: TapDevice,
     _ring: Arc<Ring>,
 }
 
 impl SpectrumIo {
-    pub fn start(device: ObjectId, ring: Arc<Ring>) -> Result<Self, String> {
+    pub fn start(exclude: &[ObjectId], ring: Arc<Ring>) -> Result<Self, String> {
+        destroy_leftovers(SPECTRUM_AGGREGATE_UID, SPECTRUM_AGGREGATE_NAME);
+        let desc = TapDescription::global_excluding_unmuted(exclude)?;
+        desc.set_private(true);
+        desc.set_name(SPECTRUM_AGGREGATE_NAME);
+        let dev = TapDevice::create(
+            &desc,
+            &AggregateSpec {
+                uid: SPECTRUM_AGGREGATE_UID,
+                name: SPECTRUM_AGGREGATE_NAME,
+                private: true,
+            },
+        )?;
+        let device = dev.aggregate.id;
         ring.set_rate(nominal_rate(device).unwrap_or(0.0) as u32);
         let mut io = IoProcGuard::create(device, spectrum_proc, Arc::as_ptr(&ring) as *mut c_void)?;
         io.start()?;
         Ok(Self {
             _io: io,
+            dev,
             _ring: ring,
         })
+    }
+
+    /// Stops reading without destroying the tap, whose ids are stale.
+    pub fn forget_dev(self) {
+        std::mem::forget(self.dev);
     }
 }
 
@@ -1032,6 +1055,17 @@ mod tests {
                 taps_named()
             );
             std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// The analyzer toggled off and on right away must get its tap back each time. Needs CoreAudio.
+    #[test]
+    #[ignore]
+    fn coreaudio_spectrum_reader_restarts() {
+        for _ in 0..3 {
+            let io = SpectrumIo::start(&[], Arc::new(Ring::new())).expect("spectrum reader");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            drop(io);
         }
     }
 
