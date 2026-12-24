@@ -576,6 +576,10 @@ pub fn parse_apo(text: &str) -> (Vec<Band>, Option<f64>) {
                     freq /= ratio;
                 }
             }
+            // the ratio can overflow a huge Fc; inf would be saved as null
+            if !freq.is_finite() {
+                continue;
+            }
             // Equalizer APO's default slope; it ignores "BW Oct" on shelves
             q.unwrap_or_else(|| shelf_q(g, 0.9))
         } else {
@@ -870,6 +874,16 @@ mod tests {
                 ..Settings::default()
             };
             assert_eq!(parse_apo(&to_apo(&s)).0, s.bands);
+        }
+    }
+
+    #[test]
+    fn apo_shelf_drops_an_fc_that_overflows_when_scaled() {
+        for text in [
+            "Filter 1: ON LS 6dB Fc 1e308 Hz Gain 12 dB",
+            "Filter 1: ON LS Fc 1e302 Hz Gain -24 dB Q 0.1",
+        ] {
+            assert!(parse_apo(text).0.is_empty(), "{text}");
         }
     }
 
