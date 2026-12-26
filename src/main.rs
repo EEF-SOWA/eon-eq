@@ -220,8 +220,9 @@ const ANALYZER_TIP: &str = "Live spectrum behind the curve: the filled area is t
 const LATENCY_TIP: &str = "From an app playing a sound to the output playing it, as EON EQ reports it to macOS, \
                            which delays video to match: the output's own latency, two buffers and the limiter's \
                            lookahead.";
-const TAP_LATENCY_TIP: &str = "The process tap adds about 54 ms, which macOS sets and doesn't report, so this \
-                               isn't measured live. Low latency in Settings needs EON EQ.driver.";
+const TAP_LATENCY_TIP: &str = "The process tap adds about 54 ms at a buffer of 128 frames, more with a larger one. \
+                               macOS doesn't report it, so it isn't measured live. Low latency in Settings needs \
+                               EON EQ.driver.";
 const EQ_TIP: &str = "A/B compare (B key). Bypass keeps the preamp so loudness stays matched.";
 const MUTE_TIP: &str = "Toggle mute (M key, 400 ms fade)";
 
@@ -1691,7 +1692,8 @@ impl Shared {
             ui.label(cap("PRESET"));
             ui.add_enabled_ui(!self.s.presets.is_empty(), |ui| {
                 egui::ComboBox::from_id_salt("preset")
-                    .width(200.0)
+                    // gives way in a zoomed-in window, so the buttons beside it don't overlap
+                    .width((ui.available_width() - 310.0).clamp(120.0, 200.0))
                     .selected_text(shown)
                     .show_ui(ui, |ui| {
                         let names: Vec<String> = self.s.presets.keys().cloned().collect();
@@ -1893,9 +1895,10 @@ impl Shared {
                 }
                 changed = true;
             }
-            let dy = ui.ctx().input(|inp| inp.smooth_scroll_delta.y);
+            let Vec2 { x: dx, y: dy } = ui.ctx().input(|inp| inp.smooth_scroll_delta);
+            // a sideways swipe scrolls a zoomed-in editor
             if resp.hovered()
-                && dy != 0.0
+                && dy.abs() > dx.abs()
                 && let Some(i) = self.selected
             {
                 let b = &mut self.s.bands[i];
@@ -2153,60 +2156,54 @@ impl Shared {
             let n = i + 1;
             // never finer than the 0.1 Hz the value is rounded to, or an arrow key's step would round back
             let speed = (b.freq * 0.005).max(0.1);
-            let freq = field(
+            let (freq, freq_changed) = field(
                 ui,
                 || format!("Band {n} frequency"),
                 "Center or corner frequency (drag, or double-click to type)",
                 &mut b.freq,
                 eq::FREQ_MIN..=eq::freq_max(fs),
-                |v| {
-                    v.speed(speed)
-                        .suffix(" Hz")
-                        .custom_formatter(|f, _| freq_text(f))
-                },
+                freq_text,
+                |v| v.speed(speed).suffix(" Hz"),
             );
-            if freq.changed() {
+            if freq_changed {
                 b.freq = (b.freq * 10.0).round() / 10.0;
             }
-            let gain = if b.kind.has_gain() {
-                let gain = field(
+            let (gain, gain_changed) = if b.kind.has_gain() {
+                let (gain, changed) = field(
                     ui,
                     || format!("Band {n} gain"),
                     "Boost or cut (-24 to +12 dB)",
                     &mut b.gain,
                     eq::GAIN_MIN..=eq::GAIN_MAX,
+                    |g| format!("{g:+.1}"),
                     // one step is the 0.1 dB the value is rounded to, so an arrow key always moves it
-                    |v| {
-                        v.speed(0.1)
-                            .max_decimals(1)
-                            .suffix(" dB")
-                            .custom_formatter(|g, _| format!("{g:+.1}"))
-                    },
+                    |v| v.speed(0.1).max_decimals(1).suffix(" dB"),
                 );
-                if gain.changed() {
+                if changed {
                     b.gain = (b.gain * 10.0).round() / 10.0;
                 }
-                gain
+                (gain, changed)
             } else {
-                ui.add_sized(
+                let none = ui.add_sized(
                     [rows.width(), FIELD_H],
                     egui::Label::new(RichText::new("—").monospace().color(OFF)),
-                )
-                .on_hover_text("Pass filters have no gain")
+                );
+                (none.on_hover_text("Pass filters have no gain"), false)
             };
-            let q = field(
+            let (q, q_changed) = field(
                 ui,
                 || format!("Band {n} Q"),
                 "Filter width: low = wide, high = narrow. Scrolling over the graph changes it too.",
                 &mut b.q,
                 eq::Q_MIN..=eq::Q_MAX,
+                |q| format!("{q:.2}"),
                 |v| v.speed(0.01).prefix("Q ").fixed_decimals(2),
             );
-            if q.changed() {
+            if q_changed {
                 b.q = (b.q * 100.0).round() / 100.0;
             }
             let fields = [&freq, &gain, &q];
-            changed |= fields.iter().any(|r| r.changed());
+            changed |= freq_changed || gain_changed || q_changed;
             let touched = |r: &&egui::Response| r.clicked() || r.drag_started() || r.gained_focus();
             if resp.clicked() || switch.clicked() || kind.clicked() || fields.iter().any(touched) {
                 self.selected = Some(i);
@@ -2220,24 +2217,30 @@ impl Shared {
     }
 }
 
+/// The graph and the band strip scroll sideways instead of getting narrower: eight columns of "600.4 Hz".
+const EDITOR_MIN_W: f32 = 488.0;
+
 /// Height of one number in the band strip.
 const FIELD_H: f32 = 21.0;
 
-/// An editable number whose accessible name is `name`. `changed()` after an edit, which stays in `range`.
+/// An editable number shown as `text`, whose accessible name is `name`. True after an edit, which stays in `range`.
 fn field(
     ui: &mut egui::Ui,
     name: impl Fn() -> String,
     tip: &str,
     value: &mut f64,
     range: std::ops::RangeInclusive<f64>,
+    text: impl Fn(f64) -> String,
     number: impl for<'a> FnOnce(egui::DragValue<'a>) -> egui::DragValue<'a>,
-) -> egui::Response {
+) -> (egui::Response, bool) {
+    let old = *value;
     let resp = ui
         .add(number(
             // showing a value must not change it: a lower sample rate shrinks the range for a while
             egui::DragValue::new(value)
                 .range(range.clone())
-                .clamp_existing_to_range(false),
+                .clamp_existing_to_range(false)
+                .custom_formatter(|v, _| text(v)),
         ))
         .on_hover_text(tip);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, ui.is_enabled(), name()));
@@ -2245,7 +2248,13 @@ fn field(
         // egui leaves arrow keys and VoiceOver steps unclamped then
         *value = value.clamp(*range.start(), *range.end());
     }
-    resp
+    // egui reads the text back when the focus leaves, which would round or clamp a number nobody edited
+    let shown = text(old).parse::<f64>();
+    if resp.lost_focus() && shown.is_ok_and(|v| v.clamp(*range.start(), *range.end()) == *value) {
+        *value = old;
+    }
+    let changed = *value != old;
+    (resp, changed)
 }
 
 /// One filter type in a band's type menu: a lamp on the current one, its response curve and its name. Returns true
@@ -2496,7 +2505,7 @@ fn engine_state(st: &Status, running: bool) -> (Color32, &'static str) {
 fn latency(st: &Status) -> Option<(String, &'static str)> {
     match st.latency_ms {
         Some(ms) => Some((format!("{ms:.1} ms"), LATENCY_TIP)),
-        None => st.running.then(|| ("tap ~54 ms".into(), TAP_LATENCY_TIP)),
+        None => st.running.then(|| ("via tap".into(), TAP_LATENCY_TIP)),
     }
 }
 
@@ -2664,7 +2673,8 @@ impl Shared {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
                 // scrolls only when warnings or a zoomed-in window leave too little room
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::ScrollArea::both().show(ui, |ui| {
+                    ui.set_min_width(EDITOR_MIN_W);
                     changed |= self.toolbar(ui);
                     self.notes(ui);
                     // the graph takes whatever height the band strip leaves; 24 is the graph frame and the gap
@@ -3419,7 +3429,7 @@ mod tests {
         }
         // band 1 is a high pass, which has no gain
         assert!(!names.contains(&"Band 1 gain"));
-        // the driver's latency as the engine reports it, and the tap's as an estimate
+        // the driver's latency as the engine reports it, and none for the tap, which isn't known
         let shows = |nodes: &[(_, egui::accesskit::Node)], text| {
             nodes.iter().any(|(_, n)| n.value() == Some(text))
         };
@@ -3428,7 +3438,7 @@ mod tests {
             latency_ms: None,
             ..playing()
         };
-        assert!(shows(&frame(&mut sh, &tap, FULL_SIZE), "tap ~54 ms"));
+        assert!(shows(&frame(&mut sh, &tap, FULL_SIZE), "via tap"));
         sh.mode = ViewMode::Popover;
         frame(&mut sh, &Status::default(), [POP_W, 400.0]);
     }
@@ -3471,6 +3481,46 @@ mod tests {
         assert_eq!(sh.s.bands[0], tuned().bands[0]);
     }
 
+    /// The numbers are shown rounded, and a lower sample rate shrinks the frequency's range.
+    #[test]
+    fn tabbing_through_the_bands_changes_nothing() {
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let (mut sh, st) = (shared(tuned()), playing());
+        sh.s.samplerate = 44100;
+        (sh.s.bands[5].freq, sh.s.bands[5].q) = (1722.4, 1.234);
+        (sh.s.bands[6].freq, sh.s.bands[6].gain) = (23000.0, -0.84);
+        let before = sh.s.bands.clone();
+        let mut visited = std::collections::BTreeSet::new();
+        let press = |sh: &mut Shared, events: Vec<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, FULL_SIZE.into())),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| sh.draw(ui, &st));
+            out.textures_delta.clear();
+        };
+        let tab = |pressed| vec![key(Key::Tab, pressed, false, Modifiers::NONE)];
+        for _ in 0..80 {
+            press(&mut sh, tab(true));
+            press(&mut sh, tab(false));
+            visited.extend(sh.selected);
+        }
+        assert_eq!(visited.len(), eq::N_BANDS);
+        assert_eq!(sh.s.bands, before);
+        // typing still works, also when the focus leaves right after it
+        sh.selected = None;
+        while sh.selected != Some(5) {
+            press(&mut sh, tab(true));
+            press(&mut sh, tab(false));
+        }
+        press(&mut sh, vec![Event::Text("900".into())]);
+        press(&mut sh, tab(true));
+        press(&mut sh, tab(false));
+        assert_eq!(sh.s.bands[5].freq, 900.0);
+    }
+
     #[test]
     fn voiceover_reads_the_name_and_value_of_a_field() {
         let ctx = egui::Context::default();
@@ -3478,7 +3528,15 @@ mod tests {
         ctx.enable_accesskit();
         let mut gain = 3.0;
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            field(ui, || "Gain".into(), "", &mut gain, -24.0..=12.0, |v| v);
+            field(
+                ui,
+                || "Gain".into(),
+                "",
+                &mut gain,
+                -24.0..=12.0,
+                |v| v.to_string(),
+                |v| v,
+            );
         });
         // egui panics when texture uploads are dropped unseen
         out.textures_delta.clear();
@@ -3573,7 +3631,15 @@ mod tests {
                         ..Default::default()
                     };
                     let mut out = ctx.run_ui(input, |ui| {
-                        field(ui, || "Gain".into(), "", &mut gain, -24.0..=12.0, |v| v);
+                        field(
+                            ui,
+                            || "Gain".into(),
+                            "",
+                            &mut gain,
+                            -24.0..=12.0,
+                            |v| v.to_string(),
+                            |v| v,
+                        );
                     });
                     out.textures_delta.clear();
                 }

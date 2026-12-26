@@ -516,7 +516,7 @@ impl Route {
         guard.set_base_latency(frames);
         self.advance.set(guard);
         self.guard_advance();
-        self.advance.get().target()
+        self.latency()
     }
 
     /// Frames from playing into the virtual output to the speaker, as the output reports them once it settled.
