@@ -431,7 +431,7 @@ impl Runner {
         let live = self
             .live
             .as_ref()
-            .map(|l| (l.io.meters(), l.io.clipped(), l.rate));
+            .map(|l| (l.io.meters(), l.io.clipped(), l.rate, l.io.latency()));
         let mut st = self.sh.status.lock().unwrap();
         let mut changed = st.running != live.is_some();
         st.running = live.is_some();
@@ -441,12 +441,12 @@ impl Runner {
             st.error = e;
             changed = true;
         }
-        let Some((m, clipped, rate)) = live else {
+        let Some((m, clipped, rate, latency)) = live else {
             st.capture_peak.clear();
             st.capture_rms.clear();
             st.playback_peak.clear();
             st.playback_rms.clear();
-            (st.load, st.capture_rate) = (0.0, None);
+            (st.load, st.capture_rate, st.latency_ms) = (0.0, None, None);
             (st.clipped, st.underruns) = (0, 0);
             return (changed, false);
         };
@@ -455,9 +455,11 @@ impl Runner {
             return (changed, st.capture_peak.iter().any(|&p| p > AUDIBLE_DBFS));
         };
         let clipped = clipped.saturating_sub(self.clipped_base);
-        changed |=
-            (st.clipped, st.underruns, st.capture_rate) != (clipped, m.overloads, Some(rate));
-        (st.clipped, st.underruns, st.capture_rate) = (clipped, m.overloads, Some(rate));
+        let latency_ms = latency.map(|frames| frames as f32 * 1000.0 / rate as f32);
+        changed |= (st.clipped, st.underruns, st.capture_rate, st.latency_ms)
+            != (clipped, m.overloads, Some(rate), latency_ms);
+        (st.clipped, st.underruns, st.capture_rate, st.latency_ms) =
+            (clipped, m.overloads, Some(rate), latency_ms);
         // Status carries percent
         st.load = m.load * 100.0;
         set_levels(&mut st, &m);

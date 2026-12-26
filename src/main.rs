@@ -217,6 +217,11 @@ const USAGE_TIP: &str = "CPU and memory in use on the whole Mac, and the load of
                          thread.";
 const ANALYZER_TIP: &str = "Live spectrum behind the curve: the filled area is the sound before the EQ, the line \
                             after it. Tilted 4.5 dB/octave so music reads flat.";
+const LATENCY_TIP: &str = "From an app playing a sound to the output playing it, as EON EQ reports it to macOS, \
+                           which delays video to match: the output's own latency, two buffers and the limiter's \
+                           lookahead.";
+const TAP_LATENCY_TIP: &str = "The process tap adds about 54 ms, which macOS sets and doesn't report, so this \
+                               isn't measured live. Low latency in Settings needs EON EQ.driver.";
 const EQ_TIP: &str = "A/B compare (B key). Bypass keeps the preamp so loudness stays matched.";
 const MUTE_TIP: &str = "Toggle mute (M key, 400 ms fade)";
 
@@ -1360,6 +1365,11 @@ impl Shared {
                     "The rate the output runs at; should match the configured sample rate",
                 );
             }
+        }
+        if let Some(ms) = st.latency_ms {
+            item(ui, &format!("{ms:.1} ms"), false).on_hover_text(LATENCY_TIP);
+        } else if st.running {
+            item(ui, "tap ~54 ms", false).on_hover_text(TAP_LATENCY_TIP);
         }
         if st.underruns > 0 {
             item(ui, &format!("underruns {}", st.underruns), false).on_hover_text(
@@ -2826,6 +2836,11 @@ impl Shared {
                     };
                     parts.push((format!("{rate} Hz"), c));
                 }
+                match st.latency_ms {
+                    Some(ms) => parts.push((format!("{ms:.1} ms"), INK_DIM)),
+                    None if st.running => parts.push(("tap ~54 ms".into(), INK_DIM)),
+                    None => {}
+                }
                 if st.underruns > 0 {
                     parts.push((format!("underruns {}", st.underruns), INK_DIM));
                 }
@@ -3329,6 +3344,7 @@ mod tests {
             running: true,
             load: 0.006,
             capture_rate: Some(48000),
+            latency_ms: Some(4.7),
             capture_peak: vec![-9.0, -11.0],
             playback_peak: vec![-12.5, -14.0],
             capture_rms: vec![-21.0, -22.0],
@@ -3410,6 +3426,16 @@ mod tests {
         }
         // band 1 is a high pass, which has no gain
         assert!(!names.contains(&"Band 1 gain"));
+        // the driver's latency as the engine reports it, and the tap's as an estimate
+        let shows = |nodes: &[(_, egui::accesskit::Node)], text| {
+            nodes.iter().any(|(_, n)| n.value() == Some(text))
+        };
+        assert!(shows(&nodes, "4.7 ms"));
+        let tap = Status {
+            latency_ms: None,
+            ..playing()
+        };
+        assert!(shows(&frame(&mut sh, &tap, FULL_SIZE), "tap ~54 ms"));
         sh.mode = ViewMode::Popover;
         frame(&mut sh, &Status::default(), [POP_W, 400.0]);
     }

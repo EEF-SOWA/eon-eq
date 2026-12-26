@@ -881,6 +881,12 @@ impl NativeIo {
         dev.tap.set_description(&desc)
     }
 
+    /// Frames from an app playing a sound to the speaker on the driver's path; the tap's delay is macOS's own and
+    /// isn't known.
+    pub fn latency(&self) -> Option<u32> {
+        self.route.as_ref().map(Route::latency)
+    }
+
     /// Whether the sound comes from the driver.
     pub fn low_latency(&self) -> bool {
         matches!(self.source, Source::Loopback { .. })

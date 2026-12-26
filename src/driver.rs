@@ -519,6 +519,11 @@ impl Route {
         self.advance.get().target()
     }
 
+    /// Frames from playing into the virtual output to the speaker, as the output reports them once it settled.
+    pub fn latency(&self) -> u32 {
+        self.advance.get().target()
+    }
+
     pub fn reported_latency(&self) -> Option<u32> {
         get(self.virt, LATENCY, SCOPE_OUTPUT).ok()
     }

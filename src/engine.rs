@@ -65,6 +65,9 @@ pub struct Status {
     pub running: bool,
     pub load: f32,
     pub capture_rate: Option<u32>,
+    /// Milliseconds from an app playing a sound to the speaker on the low latency path; None on the tap, whose
+    /// delay macOS doesn't report.
+    pub latency_ms: Option<f32>,
     pub capture_peak: Vec<f32>,
     pub playback_peak: Vec<f32>,
     pub capture_rms: Vec<f32>,
