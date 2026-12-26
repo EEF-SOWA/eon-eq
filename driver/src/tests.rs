@@ -494,5 +494,7 @@ fn headroom_counts_only_while_the_output_plays() {
     cycle(OUT_DEVICE, 9256.0, &mut played);
     assert_eq!(text(b"hdrm"), "0,1,100");
     unsafe { stop_io(null_mut(), id(OUT_DEVICE), 1) };
+    // the advance outlives the devices, and other tests read without an owner
+    assert_eq!(advance(me(), "0"), OK);
     switch_off();
 }
