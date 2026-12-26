@@ -259,13 +259,6 @@ fn headroom(plugin: ObjectId) -> Option<(u32, u64, u32)> {
     parse_headroom(&tap::get_string(plugin, HEADROOM)?)
 }
 
-/// The advance and the count of underruns to go on with, now that the driver counts `underruns`.
-fn guarded(advance: u32, last: u64, underruns: u64) -> (u32, u64) {
-    // below `last` the driver started over, as it does whenever its output starts
-    let advance = if underruns > last { 0 } else { advance };
-    (advance, underruns)
-}
-
 fn parse_headroom(text: &str) -> Option<(u32, u64, u32)> {
     let mut parts = text.split(',');
     let parsed = (
@@ -381,7 +374,6 @@ pub struct Route {
     /// What the output reports without an advance.
     base_latency: u32,
     advance: Cell<u32>,
-    last_underruns: Cell<u64>,
 }
 
 impl Route {
@@ -423,8 +415,6 @@ impl Route {
             plugin: devices.plugin,
             base_latency,
             advance: Cell::new(advance),
-            // `set_advance` started the count over
-            last_underruns: Cell::new(0),
         };
         route.take_over()?;
         Ok(route)
@@ -442,19 +432,16 @@ impl Route {
         if self.advance.get() == 0 {
             return;
         }
-        let Some((_, underruns, _)) = headroom(self.plugin) else {
+        // `set_advance` started the count over, so any underrun came with the advance
+        if !headroom(self.plugin).is_some_and(|(_, underruns, _)| underruns > 0) {
             return;
-        };
-        let (advance, last) = guarded(self.advance.get(), self.last_underruns.get(), underruns);
-        if advance == 0 {
-            if tap::set_text(self.plugin, ADVANCE, "0").is_err() {
-                // tried again at the next `sync`
-                return;
-            }
-            let _ = tap::set_text(self.plugin, ACTIVE, &self.base_latency.to_string());
         }
-        self.advance.set(advance);
-        self.last_underruns.set(last);
+        if tap::set_text(self.plugin, ADVANCE, "0").is_err() {
+            // tried again at the next `sync`
+            return;
+        }
+        let _ = tap::set_text(self.plugin, ACTIVE, &self.base_latency.to_string());
+        self.advance.set(0);
     }
 
     /// Takes over the default output whenever it's the real one, and undoes a rate someone set on the virtual one.
@@ -600,18 +587,6 @@ mod tests {
         for bad in ["", "on", "204,3", "204,3,132,1", "204,,132", "-1,0,0"] {
             assert_eq!(parse_headroom(bad), None, "{bad}");
         }
-    }
-
-    #[test]
-    fn an_underrun_ends_the_advance() {
-        assert_eq!(guarded(132, 0, 0), (132, 0));
-        assert_eq!(guarded(132, 0, 1), (0, 1));
-        // the driver started over, and the next underrun still counts
-        assert_eq!(guarded(132, 3, 0), (132, 0));
-        assert_eq!(guarded(132, 0, 1), (0, 1));
-        // no advance to end
-        assert_eq!(guarded(0, 0, 0), (0, 0));
-        assert_eq!(guarded(0, 0, 5), (0, 5));
     }
 
     #[test]

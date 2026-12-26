@@ -173,36 +173,9 @@ fn rates() -> [f64; 2] {
 }
 
 fn loop_back(sample: f64) -> f32 {
-    let mut cycle = [0f64; 28];
-    cycle[OUTPUT_TIME / 8] = sample;
-    cycle[INPUT_TIME / 8] = sample;
-    let c = cycle.as_ptr().cast();
-    let (mut played, mut read) = ([0.5f32; 2], [9.0f32; 2]);
-    unsafe {
-        let (p, r) = (played.as_mut_ptr().cast(), read.as_mut_ptr().cast());
-        do_io(
-            null_mut(),
-            id(OUT_DEVICE),
-            OUT_STREAM,
-            1,
-            WRITE_MIX,
-            1,
-            c,
-            p,
-            null_mut(),
-        );
-        do_io(
-            null_mut(),
-            id(IN_DEVICE),
-            IN_STREAM,
-            1,
-            READ_INPUT,
-            1,
-            c,
-            r,
-            null_mut(),
-        );
-    }
+    let (mut played, mut read) = ([0.5; 2], [9.0; 2]);
+    cycle(OUT_DEVICE, sample, &mut played);
+    cycle(IN_DEVICE, sample, &mut read);
     read[0]
 }
 
@@ -382,28 +355,10 @@ fn every_object_answers_what_the_host_asks() {
 #[test]
 fn plays_back_what_was_written_at_the_same_time() {
     let _turn = turn();
-    let mut cycle = [0f64; 28];
-    cycle[OUTPUT_TIME / 8] = 5000.0;
-    cycle[INPUT_TIME / 8] = 5000.0;
     let mut played: Vec<f32> = (0..256).map(|i| i as f32 / 256.0).collect();
     let mut read = vec![9.0f32; 256];
-    let c = cycle.as_ptr().cast();
-    let io = |device, stream, op, data: &mut Vec<f32>| unsafe {
-        let data = data.as_mut_ptr().cast();
-        do_io(
-            null_mut(),
-            id(device),
-            stream,
-            1,
-            op,
-            128,
-            c,
-            data,
-            null_mut(),
-        )
-    };
-    assert_eq!(io(OUT_DEVICE, OUT_STREAM, WRITE_MIX, &mut played), OK);
-    assert_eq!(io(IN_DEVICE, IN_STREAM, READ_INPUT, &mut read), OK);
+    cycle(OUT_DEVICE, 5000.0, &mut played);
+    cycle(IN_DEVICE, 5000.0, &mut read);
     assert_eq!(read, played);
 }
 
