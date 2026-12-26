@@ -122,8 +122,49 @@ fn a_dead_owner_gets_no_devices() {
     let _turn = turn();
     let mut owner = std::process::Command::new("true").spawn().unwrap();
     owner.wait().unwrap();
-    assert_eq!(own(owner.id() as i32), ILLEGAL);
+    assert_eq!(own(owner.id() as i32, 0), ILLEGAL);
     assert_eq!(list(PLUGIN, b"dev#", SCOPE_GLOBAL), []);
+}
+
+#[test]
+fn a_live_owner_keeps_the_devices() {
+    let _turn = turn();
+    // one that could be watched, so only the owner is in its way
+    let mut other = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let pid = other.id() as i32;
+    set_active(me(), "100");
+    let lease = *LEASE.lock().unwrap();
+    let s = cf_string("2000");
+    let a = at(b"lend", SCOPE_GLOBAL);
+    let got = unsafe {
+        let got = set_data(
+            null_mut(),
+            PLUGIN,
+            pid,
+            &a,
+            0,
+            null(),
+            8,
+            (&raw const s).cast(),
+        );
+        CFRelease(s);
+        got
+    };
+    let direct = own(pid, 2000);
+    let state = (
+        STATE.owner.load(Ordering::Acquire),
+        WATCHED.load(Ordering::Acquire),
+        *LEASE.lock().unwrap(),
+        STATE.latency.load(Ordering::Relaxed),
+    );
+    other.kill().unwrap();
+    other.wait().unwrap();
+    switch_off();
+    assert_eq!((got, direct), (ILLEGAL, ILLEGAL));
+    assert_eq!(state, (me(), me(), lease, 100));
 }
 
 fn rates() -> [f64; 2] {

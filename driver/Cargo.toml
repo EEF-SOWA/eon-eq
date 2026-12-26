@@ -6,7 +6,7 @@ license = "MIT"
 description = "Virtual output device that hands system audio to EON EQ without a process tap"
 
 [lib]
-crate-type = ["cdylib", "rlib"]
+crate-type = ["cdylib"]
 
 [profile.release]
 panic = "abort"

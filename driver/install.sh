@@ -18,12 +18,12 @@ if [ "${1:-}" != "-u" ]; then
   codesign --verify --strict "$NEW"
 fi
 # moved away rather than written over, which would break the loaded copy's signature
-[ ! -d "$DEST" ] || { mkdir -p ../dist && sudo mv "$DEST" "$OLD"; }
+[ ! -d "$DEST" ] || { mkdir -p ../dist; sudo mv "$DEST" "$OLD"; }
 if [ "${1:-}" != "-u" ]; then
   sudo mv "$NEW" "$DEST" || { [ ! -d "$OLD" ] || sudo mv "$OLD" "$DEST"; exit 1; }
 fi
 # the driver's name before the app became EON EQ
-[ ! -d "$PLUGINS/HAL/CamillaTap.driver" ] || { mkdir -p ../dist && sudo mv "$PLUGINS/HAL/CamillaTap.driver" "../dist/CamillaTap-$STAMP.driver.old"; }
+[ ! -d "$PLUGINS/HAL/CamillaTap.driver" ] || { mkdir -p ../dist; sudo mv "$PLUGINS/HAL/CamillaTap.driver" "../dist/CamillaTap-$STAMP.driver.old"; }
 OLD_PID=$(pgrep -x coreaudiod || true)
 sudo killall coreaudiod
 sleep 2

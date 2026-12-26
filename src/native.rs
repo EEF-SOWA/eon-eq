@@ -522,6 +522,21 @@ enum Via<'a> {
     Loopback,
 }
 
+/// Makes `output` the macOS output again when dropped, if macOS picked the driver's `virt` by itself, as the last
+/// output in use.
+struct GiveBack {
+    virt: ObjectId,
+    output: ObjectId,
+}
+
+impl Drop for GiveBack {
+    fn drop(&mut self) {
+        if tap::default_output() == Some(self.virt) {
+            let _ = tap::set_default_output(self.output);
+        }
+    }
+}
+
 /// Fields drop in order: apps go back to the real output, the IOProc stops before its device goes, and the Callback
 /// goes last.
 pub struct NativeIo {
@@ -613,15 +628,19 @@ impl NativeIo {
         // everything from here on is made by the coreaudiod that runs now: a restart before this must not make the
         // engine loop forget it while it plays
         tap::COREAUDIO_RESTARTED.store(false, Ordering::SeqCst);
-        let source = match via {
-            Via::Tap(desc) => Source::Tap(TapDevice::create(desc, &spec)?),
+        // `give_back` comes second, so an error below drops it while the devices are still there
+        let (source, mut give_back) = match via {
+            Via::Tap(desc) => (Source::Tap(TapDevice::create(desc, &spec)?), None),
             Via::Loopback => {
                 let devices = Devices::on()?;
+                let give_back = GiveBack {
+                    virt: devices.output,
+                    output,
+                };
                 devices.set_rate(rate)?;
-                Source::Loopback {
-                    aggregate: AggregateGuard::create(&spec, AggregateInput::Device(LOOPBACK_UID))?,
-                    devices,
-                }
+                let aggregate =
+                    AggregateGuard::create(&spec, AggregateInput::Device(LOOPBACK_UID))?;
+                (Source::Loopback { aggregate, devices }, Some(give_back))
             }
         };
         let device = source.aggregate();
@@ -673,15 +692,13 @@ impl NativeIo {
             // a silent loopback would silence the Mac once apps play into it
             let mut probe = IoProcGuard::create(devices.output, probe_proc, std::ptr::null_mut())?;
             probe.start()?;
-            // macOS may have picked the driver by itself, as the last output in use
-            let give_back = || {
-                if tap::default_output() == Some(devices.output) {
-                    let _ = tap::set_default_output(output);
-                }
-            };
             let runs = || shared.frames.load(Ordering::Relaxed) != 0;
             if !settles(runs) {
-                give_back();
+                // dropping the old one gives it back now, so the Mac isn't silent during the wait below
+                give_back = Some(GiveBack {
+                    virt: devices.output,
+                    output,
+                });
                 // a USB output that was stopped a moment ago can come up without running
                 if let Err(e) = io.restart() {
                     // as below
@@ -700,12 +717,13 @@ impl NativeIo {
             if !settles(heard) {
                 // CoreAudio may fail to stop a callback that isn't running right, as in `abandon`
                 std::mem::forget(callback);
-                give_back();
                 return Err(if runs() { NO_SOUND } else { ASLEEP }.into());
             }
             drop(probe);
             // only now that it plays, so nothing is lost
             route = Some(Route::new(devices, output, rate)?);
+            // `route` does it from here on
+            std::mem::forget(give_back);
         }
         Ok(NativeIo {
             route,

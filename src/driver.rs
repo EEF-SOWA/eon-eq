@@ -42,8 +42,87 @@ static NO_MUTE: AtomicBool = AtomicBool::new(false);
 static HELD: AtomicBool = AtomicBool::new(false);
 /// `permitted` has the devices for a moment, so that macOS asks for the permission.
 static ASKING: AtomicBool = AtomicBool::new(false);
-/// When the virtual output's volume last went to the real one.
-static VOLUME_SENT: Mutex<Option<Instant>> = Mutex::new(None);
+static ECHOES: Mutex<Echoes> = Mutex::new(Echoes::NONE);
+
+/// Volume and mute, None without the control.
+type Level = (Option<f32>, Option<u32>);
+
+/// What tells a change someone made on one of the two outputs from the echo of our copying it there.
+struct Echoes {
+    /// When the virtual output's level last went to the real one.
+    sent: Option<Instant>,
+    volume: Written<f32>,
+    mute: Written<u32>,
+}
+
+/// One control of the virtual output, as the real one last set it. Both None once someone changed it there.
+struct Written<T> {
+    to: Option<T>,
+    /// What it still reads until the write arrives.
+    from: Option<T>,
+}
+
+impl Echoes {
+    const NONE: Echoes = Echoes {
+        sent: None,
+        volume: Written {
+            to: None,
+            from: None,
+        },
+        mute: Written {
+            to: None,
+            from: None,
+        },
+    };
+
+    /// Whether a notification from the real output is only an echo.
+    fn real_echoes(&mut self, now: Instant) -> bool {
+        self.sent = self.sent.filter(|&t| now.duration_since(t) <= ECHO);
+        self.sent.is_some()
+    }
+
+    /// The virtual output, now at `virt`, is about to get the level `real`.
+    fn write(&mut self, real: Level, virt: Level) {
+        self.volume.write(real.0, virt.0, same_volume);
+        self.mute.write(real.1, virt.1, |a, b| a == b);
+    }
+
+    /// What of the virtual output's level `now` isn't an echo. A control that didn't notify is None.
+    fn without_echo(&mut self, now: Level) -> Level {
+        (
+            self.volume.without_echo(now.0, same_volume),
+            self.mute.without_echo(now.1, |a, b| a == b),
+        )
+    }
+}
+
+impl<T: Copy> Written<T> {
+    fn write(&mut self, real: Option<T>, virt: Option<T>, same: impl Fn(T, T) -> bool) {
+        self.to = real;
+        self.from = real
+            .zip(virt)
+            .filter(|&(a, b)| !same(a, b))
+            .map(|(_, old)| old);
+    }
+
+    fn without_echo(&mut self, now: Option<T>, same: impl Fn(T, T) -> bool) -> Option<T> {
+        let now = now?;
+        if self.to.is_some_and(|to| same(now, to)) {
+            // it arrived, so the old value would be someone's change from here on
+            self.from = None;
+            return None;
+        }
+        if self.from.is_some_and(|from| same(now, from)) {
+            return None;
+        }
+        (self.to, self.from) = (None, None);
+        Some(now)
+    }
+}
+
+fn same_volume(a: f32, b: f32) -> bool {
+    (a - b).abs() <= SAME_VOLUME
+}
 
 /// The driver's plug-in object, None when it isn't installed or too old.
 pub fn installed() -> Option<ObjectId> {
@@ -176,12 +255,14 @@ fn mute(id: ObjectId) -> Option<u32> {
     get(id, MUTE, SCOPE_OUTPUT).ok()
 }
 
-/// Copies volume and mute from one of the two outputs to the other, calling `before` first if they differ.
-fn copy_volume(from: ObjectId, to: ObjectId, before: impl FnOnce()) {
-    let new_volume = volume(from)
-        .zip(volume(to))
-        .filter(|(a, b)| (a - b).abs() > SAME_VOLUME);
-    let new_mute = mute(from).zip(mute(to)).filter(|(a, b)| a != b);
+fn level(id: ObjectId) -> Level {
+    (volume(id), mute(id))
+}
+
+/// Gives an output the volume and mute in `from`, calling `before` first if they differ.
+fn set_level(from: Level, to: ObjectId, before: impl FnOnce()) {
+    let new_volume = from.0.zip(volume(to)).filter(|&(a, b)| !same_volume(a, b));
+    let new_mute = from.1.zip(mute(to)).filter(|(a, b)| a != b);
     if new_volume.is_some() || new_mute.is_some() {
         before();
     }
@@ -191,6 +272,14 @@ fn copy_volume(from: ObjectId, to: ObjectId, before: impl FnOnce()) {
     if let Some((m, _)) = new_mute {
         let _ = tap::set_in(to, MUTE, SCOPE_OUTPUT, &m, "set mute");
     }
+}
+
+fn real_to_virtual(real: ObjectId, virt: ObjectId) {
+    let now = level(real);
+    let old = level(virt);
+    // first, because the echo may come before the calls below return
+    ECHOES.lock().unwrap().write(now, old);
+    set_level(now, virt, || ());
 }
 
 /// The real output plays at full when it has no control, so the virtual one must not show anything else.
@@ -203,10 +292,16 @@ fn hold_full(virt: ObjectId) {
     }
 }
 
+/// Whether the volume and the mute are among the changed properties, each a selector, a scope and an element.
+fn notified(addresses: &[[u32; 3]]) -> (bool, bool) {
+    let has = |selector| addresses.is_empty() || addresses.iter().any(|a| a[0] == selector);
+    (has(VOLUME), has(MUTE))
+}
+
 unsafe extern "C" fn on_volume(
     id: ObjectId,
-    _count: u32,
-    _addresses: *const tap::PropertyAddress,
+    count: u32,
+    addresses: *const tap::PropertyAddress,
     _client: *mut c_void,
 ) -> i32 {
     let (virt, real) = (
@@ -214,12 +309,25 @@ unsafe extern "C" fn on_volume(
         REAL.load(Ordering::Acquire),
     );
     if real != 0 && id == virt {
-        copy_volume(virt, real, || {
-            *VOLUME_SENT.lock().unwrap() = Some(Instant::now());
+        let addresses = if addresses.is_null() {
+            &[]
+        } else {
+            // SAFETY: CoreAudio passes `count` addresses, each three u32 in C layout
+            unsafe { std::slice::from_raw_parts(addresses.cast::<[u32; 3]>(), count as usize) }
+        };
+        // the other control may be about to get what the real output has
+        let (volume_changed, mute_changed) = notified(addresses);
+        let now = (
+            volume_changed.then(|| volume(virt)).flatten(),
+            mute_changed.then(|| mute(virt)).flatten(),
+        );
+        let new = ECHOES.lock().unwrap().without_echo(now);
+        set_level(new, real, || {
+            ECHOES.lock().unwrap().sent = Some(Instant::now());
         });
         hold_full(virt);
-    } else if real != 0 && id == real && VOLUME_SENT.lock().unwrap().is_none() {
-        copy_volume(real, virt, || ());
+    } else if real != 0 && id == real && !ECHOES.lock().unwrap().real_echoes(Instant::now()) {
+        real_to_virtual(real, virt);
     }
     0
 }
@@ -241,7 +349,10 @@ impl Route {
         let virt = devices.output;
         NO_VOLUME.store(volume(real).is_none(), Ordering::Release);
         NO_MUTE.store(mute(real).is_none(), Ordering::Release);
-        copy_volume(real, virt, || ());
+        let now = level(real);
+        set_level(now, virt, || ());
+        // as if it was there already: nobody listens yet, so no echo would end the wait for it
+        ECHOES.lock().unwrap().write(now, now);
         hold_full(virt);
         VIRTUAL.store(virt, Ordering::Release);
         REAL.store(real, Ordering::Release);
@@ -278,16 +389,12 @@ impl Route {
     pub fn sync(&self) {
         let _ = self.take_over();
         let echoed = {
-            let mut sent = VOLUME_SENT.lock().unwrap();
-            let over = sent.is_some_and(|t| t.elapsed() > ECHO);
-            if over {
-                *sent = None;
-            }
-            over
+            let mut echoes = ECHOES.lock().unwrap();
+            echoes.sent.is_some() && !echoes.real_echoes(Instant::now())
         };
         if echoed {
             // a change on the device itself that came during the echo
-            copy_volume(self.real, self.virt, || ());
+            real_to_virtual(self.real, self.virt);
         }
         let mut off = false;
         for device in [self.virt, self.loopback] {
@@ -319,4 +426,106 @@ impl Drop for Route {
 pub fn forget() {
     REAL.store(0, Ordering::Release);
     VIRTUAL.store(0, Ordering::Release);
+    *ECHOES.lock().unwrap() = Echoes::NONE;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The real output's `real` on its way to the virtual one at `virt`.
+    fn writing(real: (f32, u32), virt: (f32, u32)) -> Echoes {
+        let mut echoes = Echoes::NONE;
+        echoes.write((Some(real.0), Some(real.1)), (Some(virt.0), Some(virt.1)));
+        echoes
+    }
+
+    #[test]
+    fn what_the_real_output_sent_does_not_go_back() {
+        let mut echoes = writing((0.5, 1), (0.8, 0));
+        // a device rounds
+        for v in [0.5, 0.5 + SAME_VOLUME / 2.0] {
+            assert_eq!(echoes.without_echo((Some(v), Some(1))), (None, None));
+        }
+    }
+
+    /// Volume and mute are written one after the other, and each notifies.
+    #[test]
+    fn a_write_that_is_half_done_does_not_go_back() {
+        let mut echoes = writing((0.5, 1), (0.8, 0));
+        // an older notification, before either write
+        assert_eq!(echoes.without_echo((Some(0.8), None)), (None, None));
+        // the volume's, alone or read together with the old mute
+        assert_eq!(echoes.without_echo((Some(0.5), None)), (None, None));
+        assert_eq!(echoes.without_echo((Some(0.5), Some(0))), (None, None));
+        assert_eq!(echoes.without_echo((None, Some(1))), (None, None));
+        // once both arrived, the old values are someone's change
+        assert_eq!(echoes.without_echo((None, Some(0))), (None, Some(0)));
+        assert_eq!(echoes.without_echo((Some(0.8), None)), (Some(0.8), None));
+    }
+
+    #[test]
+    fn a_write_that_changes_nothing_waits_for_no_echo() {
+        let mut echoes = writing((0.5, 1), (1.0, 0));
+        let now = (Some(0.5), Some(1));
+        echoes.write(now, now);
+        let user = (Some(1.0), Some(0));
+        assert_eq!(echoes.without_echo(user), user);
+    }
+
+    /// As `Route::new` leaves it for a real output that is muted and at half.
+    #[test]
+    fn the_first_unmute_of_a_route_goes_through() {
+        let mut echoes = writing((0.5, 1), (0.5, 1));
+        assert_eq!(echoes.without_echo((Some(0.5), Some(1))), (None, None));
+        assert_eq!(echoes.without_echo((None, Some(0))), (None, Some(0)));
+        assert_eq!(echoes.without_echo((Some(1.0), None)), (Some(1.0), None));
+    }
+
+    #[test]
+    fn a_change_on_the_virtual_output_goes_through() {
+        let mut echoes = writing((0.5, 0), (0.5, 0));
+        assert_eq!(
+            echoes.without_echo((Some(0.5625), None)),
+            (Some(0.5625), None)
+        );
+        // back to where it was isn't an echo any more
+        assert_eq!(echoes.without_echo((Some(0.5), None)), (Some(0.5), None));
+        // and the mute's own record is still there
+        assert_eq!(echoes.without_echo((None, Some(0))), (None, None));
+        assert_eq!(echoes.without_echo((None, Some(1))), (None, Some(1)));
+    }
+
+    #[test]
+    fn what_the_virtual_output_sent_does_not_come_back_for_a_while() {
+        let mut echoes = Echoes::NONE;
+        let t = Instant::now();
+        assert!(!echoes.real_echoes(t));
+        echoes.sent = Some(t);
+        assert!(echoes.real_echoes(t + ECHO));
+        assert!(!echoes.real_echoes(t + ECHO + Duration::from_millis(1)));
+        assert_eq!(echoes.sent, None);
+    }
+
+    #[test]
+    fn a_new_route_starts_without_echoes() {
+        *ECHOES.lock().unwrap() = Echoes {
+            sent: Some(Instant::now()),
+            ..writing((0.5, 1), (0.8, 0))
+        };
+        forget();
+        let mut echoes = ECHOES.lock().unwrap();
+        assert!(!echoes.real_echoes(Instant::now()));
+        let level = (Some(0.5), Some(1));
+        assert_eq!(echoes.without_echo(level), level);
+    }
+
+    #[test]
+    fn only_what_notified_is_looked_at() {
+        let at = |selector| [selector, SCOPE_OUTPUT, 0];
+        assert_eq!(notified(&[at(VOLUME)]), (true, false));
+        assert_eq!(notified(&[at(MUTE)]), (false, true));
+        assert_eq!(notified(&[at(MUTE), at(VOLUME)]), (true, true));
+        assert_eq!(notified(&[]), (true, true));
+    }
 }

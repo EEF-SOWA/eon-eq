@@ -278,17 +278,25 @@ fn new_generation() {
     GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
-/// Publishes the devices for as long as process `pid` lives. A process that can't be watched gets none, because its
-/// death would leave the Mac playing into silence.
-fn own(pid: i32) -> i32 {
+/// Publishes the devices, reporting a latency of `frames`, for as long as process `pid` lives. A process that can't be watched gets none, because its
+/// death would leave the Mac playing into silence. Nor does one that comes while another has them: their owner's
+/// death would go unnoticed.
+fn own(pid: i32, frames: u32) -> i32 {
     let mut lease = LEASE.lock().unwrap();
+    let was = STATE.owner.load(Ordering::Acquire);
+    if was != 0 && was != pid {
+        return ILLEGAL;
+    }
     if WATCHED.load(Ordering::Acquire) != pid && !watch(pid) {
         return ILLEGAL;
     }
     *lease += 1;
-    let was = STATE.owner.load(Ordering::Acquire);
     if was == 0 {
         new_generation();
+        // before anyone can see the devices, or the host would keep the last owner's
+        STATE.latency.store(frames, Ordering::Relaxed);
+    } else if STATE.latency.load(Ordering::Relaxed) != frames {
+        request_change(&[OUT_DEVICE], LATENCY_CHANGE | u64::from(frames));
     }
     STATE.owner.store(pid, Ordering::Release);
     if was == 0 {
@@ -353,14 +361,6 @@ fn request_change(devices: &'static [Id], action: u64) {
 
 /// Set in the action of a latency change, whose low half is the latency; other actions are a rate.
 const LATENCY_CHANGE: u64 = 1 << 63;
-
-fn set_latency(frames: u32) {
-    if STATE.owner.load(Ordering::Acquire) == 0 {
-        STATE.latency.store(frames, Ordering::Relaxed);
-    } else if STATE.latency.load(Ordering::Relaxed) != frames {
-        request_change(&[OUT_DEVICE], LATENCY_CHANGE | u64::from(frames));
-    }
-}
 
 fn request_rate(rate: f64) -> i32 {
     let Some(&rate) = RATES.iter().find(|&&r| f64::from(r) == rate) else {
@@ -734,8 +734,7 @@ unsafe extern "C" fn set_data(
                     disown(pid);
                     return OK;
                 }
-                set_latency(CFStringGetIntValue(s).max(0) as u32);
-                own(pid)
+                own(pid, CFStringGetIntValue(s).max(0) as u32)
             }
             VOLUME => {
                 let v = *data.cast::<f32>();
