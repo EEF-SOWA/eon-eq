@@ -61,7 +61,8 @@ pub enum Cmd {
 #[derive(Default, Clone)]
 pub struct Status {
     pub connected: bool,
-    pub state: String,
+    /// Sound goes through the EQ: the engine has its tap or driver and the output open.
+    pub running: bool,
     pub load: f32,
     pub capture_rate: Option<u32>,
     pub capture_peak: Vec<f32>,
@@ -72,8 +73,6 @@ pub struct Status {
     /// IO cycles missed since the engine started.
     pub underruns: u64,
     pub error: String,
-    /// Our process tap exists, so system audio is captured (and muted at the source while it's read).
-    pub tap_active: bool,
     /// What the low latency path is doing, for the settings window; empty when it's off.
     pub low_latency: &'static str,
     /// Shared, so the UI's per-frame Status clone doesn't copy every device name.
@@ -125,25 +124,32 @@ pub fn drop_stale_applies(cmds: &mut Vec<Cmd>) {
     });
 }
 
-/// Playback choices: every CoreAudio output except our own tap aggregate.
-pub fn filter_playback_devices(names: Vec<String>) -> Vec<String> {
-    names
-        .into_iter()
+/// Output devices that are loopbacks/aggregates or our own, never a sensible choice for playback.
+pub fn is_virtual(name: &str) -> bool {
+    name.contains("BlackHole")
+        || name.contains("Multi-Output")
+        || name.contains("Aggregate")
         // the driver's output, the engine's private device, and the devices of versions named CamillaTap
-        .filter(|n| {
-            n != driver::OUTPUT_NAME && !n.starts_with("EON EQ ") && !n.starts_with("CamillaTap")
-        })
-        .collect()
+        || name == driver::OUTPUT_NAME
+        || name.starts_with("EON EQ ")
+        || name.starts_with("CamillaTap")
+}
+
+/// Playback choices: every CoreAudio output except the virtual ones.
+pub fn filter_playback_devices(mut names: Vec<String>) -> Vec<String> {
+    names.retain(|n| !is_virtual(n));
+    names
 }
 
 /// How often running call apps are looked up again (a scan takes about 2 ms).
 pub const CALL_APP_SCAN: Duration = Duration::from_secs(2);
 
-pub fn call_apps(exclude: bool) -> Vec<ObjectId> {
+/// The call apps to leave out of the tap; None when CoreAudio's process list can't be read.
+pub fn call_apps(exclude: bool) -> Option<Vec<ObjectId>> {
     if exclude {
         tap::process_objects_by_bundle_ids(tap::CALL_APP_BUNDLE_IDS)
     } else {
-        Vec::new()
+        Some(Vec::new())
     }
 }
 
@@ -293,12 +299,16 @@ mod tests {
     }
 
     #[test]
-    fn playback_list_hides_our_tap() {
+    fn playback_list_hides_virtual_devices() {
         let names = vec![
             "BOOM".to_string(),
             tap::TAP_AGGREGATE_NAME.to_string(),
             driver::OUTPUT_NAME.to_string(),
             "CamillaTap".to_string(),
+            "EON EQ Engine".to_string(),
+            "BlackHole 2ch".to_string(),
+            "Multi-Output Device".to_string(),
+            "Aggregate Device".to_string(),
             "MacBook Pro Speakers".to_string(),
         ];
         assert_eq!(
@@ -306,6 +316,11 @@ mod tests {
             ["BOOM", "MacBook Pro Speakers"]
         );
         assert!(filter_playback_devices(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn no_call_apps_are_looked_up_unless_excluded() {
+        assert_eq!(call_apps(false), Some(Vec::new()));
     }
 
     #[test]

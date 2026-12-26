@@ -1,10 +1,11 @@
 //! The engine's control thread.
 
+use crate::audio;
 use crate::driver;
 use crate::dsp::Params;
 use crate::engine::{
-    CALL_APP_SCAN, Cmd, FAST_POLL_MS, NativeConfig, SILENT_AFTER, SILENT_POLL_MS, Status,
-    TCC_REQUIRED, WakeUi, call_apps, drop_stale_applies, filter_playback_devices, poll_sleep,
+    CALL_APP_SCAN, Cmd, FAST_POLL_MS, NativeConfig, SILENT_AFTER, Status, TCC_REQUIRED, WakeUi,
+    call_apps, drop_stale_applies, filter_playback_devices, poll_sleep,
 };
 use crate::native::{ASLEEP, Health, MONO, Meters, NativeIo};
 use crate::spectrum::Ring;
@@ -56,12 +57,16 @@ struct Runner {
     last_try: Instant,
     /// The rate last opened with, which can be one we followed instead of the wanted one.
     rate: u32,
+    /// `rate` was picked but hasn't played yet, so a retry sets it instead of following the device.
+    force_rate: bool,
     retry: Duration,
     /// Clips counted before the last reset.
     clipped_base: u64,
     /// When the driver may be tried next, and the wait after its next failure.
     driver_after: Instant,
     driver_retry: Duration,
+    /// The last try through the driver ended with `ASLEEP`.
+    asleep_before: bool,
 }
 
 const AUDIBLE_DBFS: f32 = -60.0;
@@ -75,6 +80,22 @@ fn dbfs(v: f32) -> f32 {
 fn needs_restart(old: &NativeConfig, new: &NativeConfig, rate: u32) -> bool {
     (&old.output, old.buffer, old.low_latency) != (&new.output, new.buffer, new.low_latency)
         || (new.rate != old.rate && new.rate != rate)
+}
+
+/// The rate to keep when `new` replaces `live`, the config that plays now and its real rate, which may be one we
+/// followed. None when the output or the wanted rate changes, so `new.rate` counts.
+fn kept_rate(live: Option<(&NativeConfig, u32)>, new: &NativeConfig) -> Option<u32> {
+    live.filter(|(old, _)| (&old.output, old.rate) == (&new.output, new.rate))
+        .map(|(_, rate)| rate)
+}
+
+/// The rate for another try: the one the device has now, which may have changed while nothing played, unless
+/// `force_rate` asks for the `remembered` one.
+fn retry_rate(force_rate: bool, remembered: u32, device_rate: Option<u32>) -> u32 {
+    match device_rate {
+        Some(rate) if !force_rate => rate,
+        _ => remembered,
+    }
 }
 
 impl Runner {
@@ -108,9 +129,7 @@ impl Runner {
                 thread::sleep(FADE + Duration::from_millis(buffers));
             }
         }
-        let mut st = self.sh.status.lock().unwrap();
-        st.tap_active = false;
-        st.low_latency = "";
+        self.sh.status.lock().unwrap().low_latency = "";
     }
 
     /// Whether `c` can play through the driver at `rate` now; says why not in the status.
@@ -148,6 +167,17 @@ impl Runner {
         self.driver_retry = (wait * 4).min(LOW_LATENCY_RETRY_MAX);
     }
 
+    /// Whether the driver is to blame for `e`, so the tap should take over. An output that is asleep, mono, gone or
+    /// not `at_rate` isn't its fault, but one asleep twice in a row may still wake for the tap.
+    fn blame_driver(&mut self, e: &str, at_rate: bool) -> bool {
+        if e == ASLEEP {
+            self.asleep_before = !self.asleep_before;
+            return !self.asleep_before;
+        }
+        self.asleep_before = false;
+        e != MONO && at_rate
+    }
+
     /// Starts `wanted` at `rate`, through the driver if possible.
     fn open(&mut self, rate: u32) -> Result<(), String> {
         self.last_try = Instant::now();
@@ -178,11 +208,8 @@ impl Runner {
                 }
                 Err(e) => {
                     eprintln!("low latency path: {e}");
-                    // an output that is asleep, mono, gone or at another rate isn't the driver's fault
-                    if e == ASLEEP
-                        || e == MONO
-                        || crate::audio::device_sample_rate(&c.output) != Some(rate)
-                    {
+                    let at_rate = audio::device_sample_rate(&c.output) == Some(rate);
+                    if !self.blame_driver(&e, at_rate) {
                         self.sh.status.lock().unwrap().low_latency = "";
                         if e == ASLEEP {
                             // the try itself took longer than the first wait
@@ -195,6 +222,7 @@ impl Runner {
                 }
             }
         }
+        self.asleep_before = false;
         let Some(c) = &self.wanted else {
             return Ok(());
         };
@@ -203,7 +231,8 @@ impl Runner {
             return Err(TCC_REQUIRED.into());
         }
         driver::wait_until_gone();
-        let apps = call_apps(self.exclude_call_apps);
+        // an unreadable process list is read again by the next scan
+        let apps = call_apps(self.exclude_call_apps).unwrap_or_default();
         let io = NativeIo::start(
             &c.output,
             rate,
@@ -218,21 +247,32 @@ impl Runner {
 
     fn went_live(&mut self, io: NativeIo, rate: u32, call_apps: Vec<ObjectId>) {
         self.clipped_base = 0;
+        self.settled();
         self.live = Some(Live {
             io,
             rate,
             call_apps,
         });
-        self.sh.status.lock().unwrap().tap_active = true;
+    }
+
+    /// The output plays at `rate`: what earlier tries left no longer counts.
+    fn settled(&mut self) {
+        (self.asleep_before, self.force_rate) = (false, false);
     }
 
     /// Moves a healthy engine to the driver once that can be used, e.g. was just installed, and back to the tap when
-    /// it no longer can, e.g. without the Microphone permission, which would be silent.
+    /// it no longer can, e.g. without the Microphone permission, which would be silent. A tap that lost its Audio
+    /// Capture permission is silent too; `open` then stops at `TCC_REQUIRED`.
     fn sync_source(&mut self) -> Result<(), String> {
         let (Some(l), Some(c)) = (&self.live, &self.wanted) else {
             return Ok(());
         };
-        if l.io.health() != Health::Running || l.io.low_latency() == self.driver_ready(c, l.rate) {
+        if l.io.health() != Health::Running {
+            return Ok(());
+        }
+        let on_driver = l.io.low_latency();
+        let revoked = !on_driver && tap::tcc_preflight() != TccStatus::Granted;
+        if on_driver == self.driver_ready(c, l.rate) && !revoked {
             return Ok(());
         }
         let rate = l.rate;
@@ -245,14 +285,17 @@ impl Runner {
             (Some(l), Some(old)) => !needs_restart(old, &c, l.rate),
             _ => false,
         };
+        let live = self.live.as_ref().map(|l| l.rate);
+        let kept = kept_rate(self.wanted.as_ref().zip(live), &c);
+        let rate = kept.unwrap_or(c.rate);
         if !keep {
             self.close();
         }
-        let rate = c.rate;
         self.retry = RETRY;
         self.wanted = Some(c);
         if !keep {
             (self.driver_after, self.driver_retry) = (Instant::now(), LOW_LATENCY_RETRY);
+            (self.asleep_before, self.force_rate) = (false, kept.is_none());
         }
         if keep {
             self.push_params();
@@ -261,27 +304,37 @@ impl Runner {
         self.open(rate)
     }
 
-    fn sync_call_apps(&mut self) -> Result<(), String> {
-        let apps = call_apps(self.exclude_call_apps);
+    /// Leaves the call apps that run now out of the tap. When that fails it keeps the last ones, and the next scan
+    /// tries again.
+    fn sync_call_apps(&mut self) {
         if let Some(l) = &mut self.live
+            && let Some(apps) = call_apps(self.exclude_call_apps)
             && l.call_apps != apps
+            && l.io.set_call_apps(&apps).is_ok()
         {
-            l.io.set_call_apps(&apps)?;
             l.call_apps = apps;
         }
-        Ok(())
     }
 
     /// Brings a broken or not yet started engine back; Ok(false) when there was nothing to do.
     fn recover(&mut self) -> Result<bool, String> {
+        let Some(wanted) = &self.wanted else {
+            return Ok(false);
+        };
         let rate = match &self.live {
-            _ if self.wanted.is_none() => return Ok(false),
             None if self.last_try.elapsed() < self.retry => return Ok(false),
-            None => self.rate,
+            None => retry_rate(
+                self.force_rate,
+                self.rate,
+                audio::device_sample_rate(&wanted.output),
+            ),
             Some(l) => match l.io.health() {
                 Health::Running => return Ok(false),
                 // follow it instead of fighting whoever changed it, e.g. a DAW opening a project
-                Health::RateChanged(r) => r,
+                Health::RateChanged(r) => {
+                    self.force_rate = false;
+                    r
+                }
                 bad => {
                     if bad == Health::Stalled && l.io.low_latency() {
                         self.driver_failed();
@@ -299,13 +352,17 @@ impl Runner {
         };
         self.close();
         let opened = self.open(rate);
-        if let (Err(e), Some(c)) = (&opened, &self.wanted)
-            && e == MONO
-        {
-            // the rate of a headset's call mode goes away with it
-            self.rate = c.rate;
+        if opened.as_ref().is_err_and(|e| e == MONO) {
+            self.restore_rate();
         }
         opened.map(|()| true)
+    }
+
+    /// The rate of a headset's call mode goes away with it, so the next try is at the wanted one.
+    fn restore_rate(&mut self) {
+        if let Some(c) = &self.wanted {
+            (self.rate, self.force_rate) = (c.rate, true);
+        }
     }
 
     /// Returns whether the UI has something new to show besides levels, and whether sound is playing.
@@ -315,15 +372,8 @@ impl Runner {
             .as_ref()
             .map(|l| (l.io.meters(), l.io.clipped(), l.rate));
         let mut st = self.sh.status.lock().unwrap();
-        let state = if live.is_some() {
-            "Running"
-        } else {
-            "Inactive"
-        };
-        let mut changed = st.state != state;
-        if changed {
-            st.state = state.into();
-        }
+        let mut changed = st.running != live.is_some();
+        st.running = live.is_some();
         if let Some(e) = error
             && st.error != e
         {
@@ -336,6 +386,7 @@ impl Runner {
             st.playback_peak.clear();
             st.playback_rms.clear();
             (st.load, st.capture_rate) = (0.0, None);
+            (st.clipped, st.underruns) = (0, 0);
             return (changed, false);
         };
         let Some(m) = m else {
@@ -392,25 +443,25 @@ pub fn run(rx: Receiver<Cmd>, sh: Shared, mute: bool, exclude_call_apps: bool) {
         live: None,
         last_try: Instant::now(),
         rate: 0,
+        force_rate: false,
         retry: RETRY,
         clipped_base: 0,
         driver_after: Instant::now(),
         driver_retry: LOW_LATENCY_RETRY,
+        asleep_before: false,
     };
     let mut last_driver_check = Instant::now();
-    let _ = tap::watch_coreaudio_restarts();
-    let process_watch_ok = tap::watch_process_list().is_ok();
     let mut last_call_scan = Instant::now();
     let mut last_audible = Instant::now();
     let mut was_audible = false;
     let mut cmds: Vec<Cmd> = Vec::new();
     r.sh.status.lock().unwrap().connected = true;
     loop {
+        tap::ensure_coreaudio_restart_watch();
         if tap::COREAUDIO_RESTARTED.swap(false, Ordering::SeqCst)
             && let Some(l) = r.live.take()
         {
             l.io.forget();
-            r.sh.status.lock().unwrap().tap_active = false;
         }
         cmds.extend(rx.try_iter());
         drop_stale_applies(&mut cmds);
@@ -425,6 +476,7 @@ pub fn run(rx: Receiver<Cmd>, sh: Shared, mute: bool, exclude_call_apps: bool) {
                 Cmd::Stop => {
                     r.close();
                     r.wanted = None;
+                    r.asleep_before = false;
                     error = Some(String::new());
                     Ok(())
                 }
@@ -439,13 +491,14 @@ pub fn run(rx: Receiver<Cmd>, sh: Shared, mute: bool, exclude_call_apps: bool) {
                 }
                 Cmd::RefreshDevices => {
                     r.sh.status.lock().unwrap().playback_devices =
-                        filter_playback_devices(crate::audio::output_names()).into();
+                        filter_playback_devices(audio::output_names()).into();
                     refresh = true;
                     Ok(())
                 }
                 Cmd::SetExcludeCallApps(v) => {
                     r.exclude_call_apps = v;
-                    r.sync_call_apps()
+                    r.sync_call_apps();
+                    Ok(())
                 }
                 Cmd::Wake => Ok(()),
             };
@@ -464,18 +517,9 @@ pub fn run(rx: Receiver<Cmd>, sh: Shared, mute: bool, exclude_call_apps: bool) {
             Ok(false) => {}
             Err(e) => error = Some(e),
         }
-        let scan_due = if process_watch_ok {
-            last_call_scan.elapsed() >= Duration::from_millis(SILENT_POLL_MS)
-                && tap::PROCESSES_CHANGED.swap(false, Ordering::AcqRel)
-        } else {
-            last_call_scan.elapsed() >= CALL_APP_SCAN
-        };
-        if r.live.is_some() && scan_due {
+        if r.live.is_some() && last_call_scan.elapsed() >= CALL_APP_SCAN {
             last_call_scan = Instant::now();
-            if r.sync_call_apps().is_err() {
-                // transient failure: retry on the next eligible pass
-                tap::PROCESSES_CHANGED.store(true, Ordering::Release);
-            }
+            r.sync_call_apps();
         }
         if last_driver_check.elapsed() >= LOW_LATENCY_CHECK {
             last_driver_check = Instant::now();
@@ -547,8 +591,67 @@ mod tests {
     }
 
     #[test]
-    fn a_driver_that_keeps_failing_is_tried_less_often() {
-        let mut r = Runner {
+    fn an_output_that_stays_asleep_falls_back_to_the_tap() {
+        let mut r = stopped_runner();
+        // a long wait left by other errors doesn't count
+        r.retry = RETRY_MAX;
+        // the first miss only waits, the second one in a row gives up on the driver, and then it starts over
+        for blamed in [false, true, false] {
+            assert_eq!(r.blame_driver(ASLEEP, true), blamed);
+        }
+        // playing in between, or another error, starts over too
+        r.settled();
+        assert!(!r.blame_driver(ASLEEP, true));
+        assert!(!r.blame_driver(MONO, true));
+        assert!(!r.blame_driver(ASLEEP, true));
+        assert!(!r.blame_driver("gone", false));
+        assert!(!r.blame_driver(ASLEEP, true));
+        assert!(r.blame_driver("no sound", true));
+        assert!(!r.blame_driver(ASLEEP, true));
+    }
+
+    #[test]
+    fn a_retry_follows_the_device_only_after_the_picked_rate_played() {
+        let mut r = stopped_runner();
+        let picked = NativeConfig {
+            rate: 96000,
+            ..Default::default()
+        };
+        // the first open failed before the device switched
+        (r.rate, r.force_rate) = (picked.rate, kept_rate(None, &picked).is_none());
+        assert_eq!(retry_rate(r.force_rate, r.rate, Some(48000)), 96000);
+        // it played, then a DAW moved the device while the engine was down
+        r.settled();
+        assert_eq!(retry_rate(r.force_rate, r.rate, Some(44100)), 44100);
+        assert_eq!(retry_rate(r.force_rate, r.rate, None), 96000);
+        // a headset in call mode
+        r.wanted = Some(picked);
+        r.rate = 16000;
+        r.restore_rate();
+        assert_eq!(retry_rate(r.force_rate, r.rate, Some(16000)), 96000);
+    }
+
+    #[test]
+    fn a_followed_rate_survives_a_buffer_change() {
+        let old = NativeConfig {
+            output: "BOOM".into(),
+            rate: 48000,
+            buffer: 128,
+            ..Default::default()
+        };
+        let edit = |f: fn(&mut NativeConfig)| {
+            let mut c = old.clone();
+            f(&mut c);
+            kept_rate(Some((&old, 96000)), &c)
+        };
+        assert_eq!(edit(|c| c.buffer = 64), Some(96000));
+        assert_eq!(edit(|c| c.rate = 44100), None);
+        assert_eq!(edit(|c| c.output = "Other".into()), None);
+        assert_eq!(kept_rate(None, &old), None);
+    }
+
+    fn stopped_runner() -> Runner {
+        Runner {
             sh: Shared {
                 status: Default::default(),
                 stop: Default::default(),
@@ -563,11 +666,30 @@ mod tests {
             live: None,
             last_try: Instant::now(),
             rate: 0,
+            force_rate: false,
             retry: RETRY,
             clipped_base: 0,
             driver_after: Instant::now(),
             driver_retry: LOW_LATENCY_RETRY,
-        };
+            asleep_before: false,
+        }
+    }
+
+    #[test]
+    fn stopping_clears_the_counters() {
+        let mut r = stopped_runner();
+        {
+            let mut st = r.sh.status.lock().unwrap();
+            (st.running, st.clipped, st.underruns) = (true, 5, 2);
+        }
+        assert_eq!(r.publish(None), (true, false));
+        let st = r.sh.status.lock().unwrap();
+        assert_eq!((st.running, st.clipped, st.underruns), (false, 0, 0));
+    }
+
+    #[test]
+    fn a_driver_that_keeps_failing_is_tried_less_often() {
+        let mut r = stopped_runner();
         for minutes in [1, 4, 16, 60, 60] {
             let before = Instant::now();
             r.driver_failed();
