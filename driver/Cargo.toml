@@ -1,6 +1,6 @@
 [package]
 name = "eon-eq-driver"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 license = "MIT"
 description = "Virtual output device that hands system audio to EON EQ without a process tap"
