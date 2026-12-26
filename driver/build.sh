@@ -2,12 +2,15 @@
 # Builds and signs dist/EON EQ.driver; install.sh puts it in place.
 set -eu
 cd "$(dirname "$0")"
-SIGN_ID="${CODESIGN_IDENTITY:-Camilla Easy Local}"
+SIGN_ID=${CODESIGN_IDENTITY:-$(git config --get eoneq.codesignIdentity || echo -)}
 OUT="../dist/EON EQ.driver"
+export RUSTFLAGS="--remap-path-prefix=$(cd .. && pwd)=/eon-eq --remap-path-prefix=$HOME=/home"
 cargo test --quiet
 cargo build --release
 mkdir -p "$OUT/Contents/MacOS"
 cp target/release/libeon_eq_driver.dylib "$OUT/Contents/MacOS/eon-eq-driver"
+# the linker names it by its path in the builder's folder
+install_name_tool -id eon-eq-driver "$OUT/Contents/MacOS/eon-eq-driver"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
 cat > "$OUT/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -34,9 +37,6 @@ cat > "$OUT/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 xattr -cr "$OUT"
-codesign --force --sign "$SIGN_ID" "$OUT" || {
-  echo "Couldn't sign with \"$SIGN_ID\": create that code-signing certificate in Keychain Access or set CODESIGN_IDENTITY" >&2
-  exit 1
-}
+codesign --force --sign "$SIGN_ID" "$OUT"
 codesign --verify --strict "$OUT"
 echo "built $OUT"

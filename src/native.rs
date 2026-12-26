@@ -820,9 +820,7 @@ impl NativeIo {
             dry_latency = switched_latency(base_latency, rate, params.limiter, false);
             let margin = frames_in(ADVANCE_MARGIN_MS, rate.into()) as u32;
             let mut advance = 0;
-            if std::env::var_os("EONEQ_NO_ADVANCE").is_none()
-                && let Some((min_headroom, ..)) = headroom
-            {
+            if let Some((min_headroom, ..)) = headroom {
                 let want = safe_advance(aggregate_input_offset(device), min_headroom, margin);
                 if want > 0 && devices.set_advance(want).is_ok() {
                     advance = want;
@@ -1014,7 +1012,7 @@ mod tests {
         assert_eq!(safe_advance(204, u32::MAX, 72), 0);
         assert_eq!(safe_advance(0, 204, 72), 0);
         assert_eq!(safe_advance(204, 71, 72), 0);
-        // the BOOM
+        // measured on a USB interface
         assert_eq!(safe_advance(204, 204, 72), 132);
         assert_eq!(safe_advance(204, 5000, 72), 204);
         assert_eq!(safe_advance(5000, 5000, 72), 512);
@@ -1051,7 +1049,7 @@ mod tests {
         assert_eq!(out, [[0.0; 2]; 2]);
         read_tap(&[], 2, 0, &mut out);
         assert_eq!(out, [[0.0; 2]; 2]);
-        // four channels, like the BOOM: the first two
+        // four channels, like some USB interfaces: the first two
         read_tap(&[1.0, 2.0, 9.0, 9.0, 3.0, 4.0, 9.0, 9.0], 4, 1, &mut out);
         assert_eq!(out[0], [3.0, 4.0]);
         assert_eq!(out[1], [0.0; 2]);

@@ -26,24 +26,12 @@ pub struct NativeConfig {
 
 pub type WakeUi = Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>;
 
-/// Makes this the only running EON EQ: `tap.lock` in `dir`, and in `old`, the folder of versions named CamillaTap.
-/// The settings in `old` move to `dir` if it has none, so an update keeps them.
-/// Held until the files are dropped; the kernel releases them on a crash.
-pub fn lock_instance(dir: &Path, old: &Path) -> Result<Vec<File>, TryLockError> {
-    let lock = |d: &Path| {
-        let file = File::create(d.join("tap.lock")).map_err(TryLockError::Error)?;
-        file.try_lock()?;
-        Ok(file)
-    };
-    let mut held = vec![lock(dir)?];
-    if old.is_dir() {
-        held.push(lock(old)?);
-        let (from, to) = (old.join("settings.json"), dir.join("settings.json"));
-        if from.exists() && !to.exists() {
-            std::fs::rename(from, to).map_err(TryLockError::Error)?;
-        }
-    }
-    Ok(held)
+/// Makes this the only running EON EQ, through `tap.lock` in `dir`. Held until the file is dropped; the kernel
+/// releases it on a crash.
+pub fn lock_instance(dir: &Path) -> Result<File, TryLockError> {
+    let file = File::create(dir.join("tap.lock")).map_err(TryLockError::Error)?;
+    file.try_lock()?;
+    Ok(file)
 }
 
 #[derive(Debug, PartialEq)]
@@ -123,10 +111,9 @@ pub fn is_virtual(name: &str) -> bool {
     name.contains("BlackHole")
         || name.contains("Multi-Output")
         || name.contains("Aggregate")
-        // the driver's output, the engine's private device, and the devices of versions named CamillaTap
+        // the driver's output and the engine's private device
         || name == driver::OUTPUT_NAME
         || name.starts_with("EON EQ ")
-        || name.starts_with("CamillaTap")
 }
 
 /// Playback choices: every CoreAudio output except the virtual ones.
@@ -161,8 +148,6 @@ impl Engine {
     }
 
     pub fn start(mute: bool, exclude_call_apps: bool) -> Engine {
-        // an older version that crashed can leave its public "CamillaTap Input" behind
-        tap::destroy_leftovers(tap::TAP_AGGREGATE_UID, tap::TAP_AGGREGATE_NAME);
         let (tx, rx) = channel();
         tx.send(Cmd::RefreshDevices).ok();
         let sh = Shared::new();
@@ -229,55 +214,19 @@ mod tests {
     #[test]
     fn only_one_instance_holds_the_lock() {
         let dir = std::env::temp_dir().join(format!("eoneq-lock-{}", std::process::id()));
-        let old = dir.join("no-old-folder");
         std::fs::create_dir_all(&dir).unwrap();
-        let held = lock_instance(&dir, &old).unwrap();
-        assert!(matches!(
-            lock_instance(&dir, &old),
-            Err(TryLockError::WouldBlock)
-        ));
+        let held = lock_instance(&dir).unwrap();
+        assert!(matches!(lock_instance(&dir), Err(TryLockError::WouldBlock)));
         drop(held);
-        assert!(lock_instance(&dir, &old).is_ok());
+        assert!(lock_instance(&dir).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn an_update_takes_over_the_old_settings() {
-        let root = std::env::temp_dir().join(format!("eoneq-update-{}", std::process::id()));
-        let (dir, old) = (root.join("eon-eq"), root.join("camilla-tap"));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::create_dir_all(&old).unwrap();
-        std::fs::write(old.join("settings.json"), "old").unwrap();
-        let settings = || std::fs::read_to_string(dir.join("settings.json"));
-
-        // the old app still runs: nothing moves
-        let running = File::create(old.join("tap.lock")).unwrap();
-        running.try_lock().unwrap();
-        assert!(matches!(
-            lock_instance(&dir, &old),
-            Err(TryLockError::WouldBlock)
-        ));
-        assert!(settings().is_err());
-        drop(running);
-
-        drop(lock_instance(&dir, &old).unwrap());
-        assert_eq!(settings().unwrap(), "old");
-
-        // settings already in the new folder win
-        std::fs::write(old.join("settings.json"), "stale").unwrap();
-        drop(lock_instance(&dir, &old).unwrap());
-        assert_eq!(settings().unwrap(), "old");
-        assert!(old.join("settings.json").exists());
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn playback_list_hides_virtual_devices() {
         let names = vec![
-            "BOOM".to_string(),
-            tap::TAP_AGGREGATE_NAME.to_string(),
+            "DAC".to_string(),
             driver::OUTPUT_NAME.to_string(),
-            "CamillaTap".to_string(),
             "EON EQ Engine".to_string(),
             "BlackHole 2ch".to_string(),
             "Multi-Output Device".to_string(),
@@ -286,7 +235,7 @@ mod tests {
         ];
         assert_eq!(
             filter_playback_devices(names),
-            ["BOOM", "MacBook Pro Speakers"]
+            ["DAC", "MacBook Pro Speakers"]
         );
         assert!(filter_playback_devices(Vec::new()).is_empty());
     }

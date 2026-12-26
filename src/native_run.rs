@@ -211,7 +211,7 @@ impl Runner {
         } else if driver::installed().is_none() {
             (
                 false,
-                "Not installed: run driver/install.sh. Using the tap.",
+                "Not installed: see Low latency in the README. Using the tap.",
             )
         } else if !driver::RATES.contains(&rate) {
             (false, "The driver has no such sample rate. Using the tap.")
@@ -654,7 +654,7 @@ mod tests {
     #[test]
     fn only_device_settings_restart_the_io() {
         let a = NativeConfig {
-            output: "BOOM".into(),
+            output: "DAC".into(),
             rate: 48000,
             buffer: 128,
             ..Default::default()
@@ -736,7 +736,7 @@ mod tests {
     #[test]
     fn a_followed_rate_survives_a_buffer_change() {
         let old = NativeConfig {
-            output: "BOOM".into(),
+            output: "DAC".into(),
             rate: 48000,
             buffer: 128,
             ..Default::default()

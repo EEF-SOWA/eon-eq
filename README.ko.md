@@ -61,40 +61,43 @@ DSP 신호 처리는 오디오 콜백 내부에서 힙 할당·락·시스템 �
 - `EON EQ.driver`가 설치되지 않았거나 열기에 실패하면 자동으로 Process Tap으로 폴백하며 이후 드라이버 연결을 다시 시도합니다.
 - **보안 참고 (HAL 루프백)**: 드라이버의 루프백 입력(`dev.local.eoneq.loopback`)은 장치 선택 목록에서 숨겨져 있지만, Core Audio는 클라이언트 간 단일 HAL 입력 버퍼를 공유하며 입력 스트림에 Hog Mode를 강제하지 않습니다. 따라서 저지연 모드가 활성화된 동안 마이크 권한을 가진 다른 로컬 앱이 해당 UID를 직접 지정하면 시스템 오디오 녹음 권한 없이도 시스템 오디오를 읽을 수 있습니다.
 
-## 요구 사항 및 설치
+## 설치
 
-- **OS**: macOS 14.2 이상
-- **빌드 도구**: Rust 툴체인(`cargo`), Xcode Command Line Tools
-
-### 1. 앱 빌드 및 실행
+Apple Silicon Mac과 macOS 14.2 이상이 필요합니다(Intel Mac은 소스에서 빌드하세요). 터미널에 다음 한 줄을 입력합니다.
 
 ```sh
-./bundle.sh
-open "dist/EON EQ.app"
+curl -fsSL https://raw.githubusercontent.com/EEF-SOWA/eon-eq/main/install.sh | sh
 ```
 
-1. 앱에서 **Grant Audio Capture…**를 클릭해 권한을 허용합니다. 권한이 허용되기 전까지 **Start** 버튼은 비활성화됩니다.
+최신 릴리스를 `/Applications`에 설치하고 바로 실행합니다. 저지연 드라이버까지 함께 설치하려면:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/EEF-SOWA/eon-eq/main/install.sh | sh -s -- --driver
+```
+
+드라이버를 설치하려면 관리자 비밀번호가 필요하며, `coreaudiod`를 재시작하므로 모든 앱의 소리가 1~2초간 끊깁니다.
+
+- **업데이트**: EON EQ를 종료하고 같은 명령을 다시 실행합니다.
+- **제거**: EON EQ를 종료하고 `--driver` 자리에 `--uninstall`을 넣어 실행합니다. 앱과 드라이버가 제거되고 설정은 남습니다.
+- **직접 설치**: [Releases](https://github.com/EEF-SOWA/eon-eq/releases)에서 `EON-EQ.zip`을 받아 앱을 `/Applications`로 옮깁니다. Apple 공증을 받지 않은 앱이라 처음 실행할 때 macOS가 막습니다. **시스템 설정 › 개인정보 보호 및 보안 › 그래도 열기**에서 허용하세요.
+
+### 처음 실행
+
+1. **Grant Audio Capture…**를 클릭해 권한을 허용합니다. 그 전까지 **Start** 버튼은 비활성화됩니다.
    - 이전에 거부했다면 **시스템 설정 › 개인정보 보호 및 보안 › 화면 및 시스템 오디오 녹음 › 시스템 오디오 녹음만**에서 **EON EQ**를 켠 뒤 **Recheck**을 클릭하세요.
-2. 출력 장치를 선택하고(macOS 출력도 함께 전환됨) **Start**를 누릅니다.
+2. 출력 장치를 선택하고(macOS 출력도 함께 바뀝니다) **Start**를 클릭합니다.
+3. 드라이버를 설치했다면 **마이크** 권한도 허용하세요. 자체 루프백 드라이버를 읽는 용도로만 사용하며 실제 마이크를 녹음하지 않습니다.
 
-### 2. 선택 사항: 저지연 드라이버 설치
+### 소스에서 빌드
 
-```sh
-./driver/build.sh
-./driver/install.sh
-```
-
-- `driver/install.sh`는 관리자 비밀번호가 필요하며 `coreaudiod`를 재시작합니다(모든 앱의 소리가 1~2초간 끊깁니다).
-- 권한 요청이 뜨면 **마이크** 권한을 허용하세요(**시스템 설정 › 개인정보 보호 및 보안 › 마이크**). EON EQ는 자체 루프백 드라이버를 읽는 용도로만 사용하며 실제 마이크를 녹음하지 않습니다.
-- 드라이버 제거:
+Rust 툴체인과 Xcode Command Line Tools가 필요합니다.
 
 ```sh
-./driver/install.sh -u
+./bundle.sh && open "dist/EON EQ.app"
+./driver/build.sh && ./driver/install.sh   # 선택 사항, 제거는 ./driver/install.sh -u
 ```
 
-### 재빌드 시 코드 서명 유지
-
-`bundle.sh`와 `driver/build.sh`는 키체인 접근에 `Camilla Easy Local`이라는 로컬 코드 서명 인증서가 하나 있을 때(또는 `CODESIGN_IDENTITY` 환경 변수 지정 시) 해당 인증서로 자동 서명합니다. 고정 인증서로 서명하면 재빌드 후에도 macOS 오디오 캡처·마이크 권한이 유지됩니다. 인증서가 없으면 `bundle.sh`는 ad-hoc 서명(`-`)으로 빌드하며, 재빌드할 때마다 macOS가 권한을 다시 물을 수 있습니다.
+기본은 ad-hoc 서명이라 다시 빌드할 때마다 macOS가 권한을 다시 물을 수 있습니다. 이를 피하려면 키체인 접근에서 코드 서명 인증서를 만들고 `CODESIGN_IDENTITY` 환경 변수나 `git config eoneq.codesignIdentity "<이름>"`으로 지정하세요. `./release.sh`는 릴리스용 zip을 만듭니다.
 
 ## 메뉴 바 및 조작
 
@@ -119,7 +122,7 @@ EON EQ는 한 번에 하나의 인스턴스만 실행됩니다. 두 번째 인�
 └── tap.lock        # 단일 인스턴스 락 파일
 ```
 
-`settings.json`이 손상되거나 읽을 수 없는 경우 프리셋 유실을 막기 위해 `settings.json.bad`로 백업됩니다. 구버전 CamillaTap에서 남은 파일(`camilladsp`, `camilladsp*.log`, `camilladsp.pid`, `camillatap.yml`)은 삭제해도 됩니다.
+`settings.json`이 손상되거나 읽을 수 없는 경우 프리셋 유실을 막기 위해 `settings.json.bad`로 백업됩니다.
 
 ## 테스트
 

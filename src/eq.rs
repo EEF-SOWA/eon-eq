@@ -143,7 +143,7 @@ impl Preset {
     }
 }
 
-/// Unknown keys (the old `capture`, `volume`, `resampler` and `native_engine`) are ignored, so older settings files still load.
+/// Unknown keys are ignored, so settings files of other versions still load.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {

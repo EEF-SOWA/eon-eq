@@ -3193,9 +3193,9 @@ impl eframe::App for App {
 }
 
 /// The lock that makes this the only running copy; without it, says why and exits.
-fn lock_or_exit() -> Vec<File> {
+fn lock_or_exit() -> File {
     let dir = data_dir();
-    let (title, text) = match engine::lock_instance(&dir, &dir.with_file_name("camilla-tap")) {
+    let (title, text) = match engine::lock_instance(&dir) {
         Ok(lock) => return lock,
         Err(TryLockError::WouldBlock) => (
             "EON EQ is already running",
@@ -3342,7 +3342,8 @@ mod tests {
             playback_peak: vec![-12.5, -14.0],
             capture_rms: vec![-21.0, -22.0],
             playback_rms: vec![-24.0, -25.5],
-            playback_devices: vec!["BOOM 3".to_string(), "MacBook Pro Speakers".to_string()].into(),
+            playback_devices: vec!["USB DAC".to_string(), "MacBook Pro Speakers".to_string()]
+                .into(),
             ..Status::default()
         }
     }
@@ -3369,14 +3370,14 @@ mod tests {
                 q,
             };
         }
-        s.playback = "BOOM 3".into();
+        s.playback = "USB DAC".into();
         s.samplerate = 48000;
         s.auto_preamp = false;
         s.preamp = -3.2;
-        for name in ["BOOM desk", "HD 650", "Flat"] {
+        for name in ["Desk", "Headphones", "Flat"] {
             s.presets.insert(name.into(), s.to_preset());
         }
-        s.preset = "BOOM desk".into();
+        s.preset = "Desk".into();
         s
     }
 
@@ -3800,56 +3801,45 @@ mod tests {
         let f = |follow, out, rate, last, pb: &str, current| {
             follow_output_update(follow, out, rate, last, pb, current)
         };
-        let boom = Some("BOOM".to_string());
+        let dac = Some("DAC".to_string());
         let same = Some(48000);
         assert_eq!(
-            f(false, Some("BOOM"), Some(44100), same, "Speakers", 48000),
+            f(false, Some("DAC"), Some(44100), same, "Speakers", 48000),
             None
         );
         // (c) a device switch takes the new device and its rate
         assert_eq!(
             f(
                 true,
-                Some("BOOM"),
+                Some("DAC"),
                 Some(44100),
                 Some(44100),
                 "Speakers",
                 48000
             ),
-            Some((boom.clone(), Some(44100)))
+            Some((dac.clone(), Some(44100)))
         );
         assert_eq!(
-            f(true, Some("BOOM"), None, None, "Speakers", 48000),
-            Some((boom, None))
+            f(true, Some("DAC"), None, None, "Speakers", 48000),
+            Some((dac, None))
         );
         // (b) a real OS rate change on the same device moves the rate
         assert_eq!(
-            f(true, Some("BOOM"), Some(96000), same, "BOOM", 48000),
+            f(true, Some("DAC"), Some(96000), same, "DAC", 48000),
             Some((None, Some(96000)))
         );
         // so does the first check after a launch
         assert_eq!(
-            f(true, Some("BOOM"), Some(96000), None, "BOOM", 48000),
+            f(true, Some("DAC"), Some(96000), None, "DAC", 48000),
             Some((None, Some(96000)))
         );
         // (a) a manual rate pick on the same device sticks while the OS rate stays put
-        assert_eq!(
-            f(true, Some("BOOM"), Some(48000), same, "BOOM", 96000),
-            None
-        );
-        assert_eq!(
-            f(true, Some("BOOM"), Some(48000), same, "BOOM", 48000),
-            None
-        );
-        assert_eq!(f(true, None, Some(44100), same, "BOOM", 48000), None);
-        for virt in [
-            "BlackHole 2ch",
-            tap::TAP_AGGREGATE_NAME,
-            "CamillaTap",
-            driver::OUTPUT_NAME,
-        ] {
+        assert_eq!(f(true, Some("DAC"), Some(48000), same, "DAC", 96000), None);
+        assert_eq!(f(true, Some("DAC"), Some(48000), same, "DAC", 48000), None);
+        assert_eq!(f(true, None, Some(44100), same, "DAC", 48000), None);
+        for virt in ["BlackHole 2ch", driver::OUTPUT_NAME] {
             assert_eq!(
-                f(true, Some(virt), Some(44100), same, "BOOM", 48000),
+                f(true, Some(virt), Some(44100), same, "DAC", 48000),
                 None,
                 "{virt}"
             );
@@ -3858,16 +3848,13 @@ mod tests {
 
     #[test]
     fn first_output_prefers_the_real_macos_default() {
-        let devs = ["BlackHole 2ch", "Speakers", "BOOM"].map(String::from);
-        assert_eq!(
-            initial_playback(Some("BOOM"), &devs).as_deref(),
-            Some("BOOM")
-        );
+        let devs = ["BlackHole 2ch", "Speakers", "DAC"].map(String::from);
+        assert_eq!(initial_playback(Some("DAC"), &devs).as_deref(), Some("DAC"));
         // virtual or unlisted defaults fall back to the first real device
         for d in [Some("BlackHole 2ch"), Some("AirPods"), None] {
             assert_eq!(initial_playback(d, &devs).as_deref(), Some("Speakers"));
         }
-        assert_eq!(initial_playback(Some("BOOM"), &[]), None);
+        assert_eq!(initial_playback(Some("DAC"), &[]), None);
     }
 
     #[test]

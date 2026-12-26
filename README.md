@@ -61,40 +61,43 @@ The DSP signal path runs directly inside the audio callback with zero heap alloc
 - If `EON EQ.driver` is not installed or fails to open, EON EQ falls back to the Process Tap automatically and retries the driver later.
 - **Security note (HAL loopback)**: The driver's loopback input (`dev.local.eoneq.loopback`) is hidden from device pickers, but Core Audio shares a single HAL input buffer across clients and does not enforce Hog Mode on input streams. While low-latency mode is active, another local app with Microphone permission that targets its UID directly can read system audio without System Audio Recording permission.
 
-## Requirements & Setup
+## Install
 
-- **OS**: macOS 14.2 or later
-- **Build tools**: Rust toolchain (`cargo`) and Xcode Command Line Tools
-
-### 1. Build and run the app
+Needs macOS 14.2 or later on Apple silicon (on an Intel Mac, build from source). In Terminal:
 
 ```sh
-./bundle.sh
-open "dist/EON EQ.app"
+curl -fsSL https://raw.githubusercontent.com/EEF-SOWA/eon-eq/main/install.sh | sh
 ```
 
-1. Click **Grant Audio Capture…** and allow permission. **Start** stays disabled until granted.
-   - If you previously denied it, enable **EON EQ** in **System Settings › Privacy & Security › Screen & System Audio Recording › System Audio Recording Only**, then click **Recheck**.
+This puts the latest release in `/Applications` and opens it. To add the low-latency driver at the same time:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/EEF-SOWA/eon-eq/main/install.sh | sh -s -- --driver
+```
+
+The driver needs an administrator password and restarts `coreaudiod`, so sound stops for 1–2 seconds in every app.
+
+- **Update**: quit EON EQ and run the same command again.
+- **Uninstall**: quit EON EQ and use `--uninstall` in place of `--driver`. It removes the app and the driver; your settings stay.
+- **By hand**: download `EON-EQ.zip` from [Releases](https://github.com/EEF-SOWA/eon-eq/releases) and move the app to `/Applications`. The app isn't notarized by Apple, so macOS blocks the first launch: allow it in **System Settings › Privacy & Security › Open Anyway**.
+
+### First start
+
+1. Click **Grant Audio Capture…** and allow it. **Start** stays disabled until then.
+   - If you denied it before, enable **EON EQ** in **System Settings › Privacy & Security › Screen & System Audio Recording › System Audio Recording Only**, then click **Recheck**.
 2. Choose your output device (this also sets the macOS output) and click **Start**.
+3. With the driver, also allow **Microphone**. EON EQ uses it only to read its own loopback driver and never records a microphone.
 
-### 2. Optional: Install the low-latency driver
+### Build from source
 
-```sh
-./driver/build.sh
-./driver/install.sh
-```
-
-- `driver/install.sh` requires an administrator password and briefly restarts `coreaudiod` (audio pauses for 1–2 seconds across all apps).
-- Grant **Microphone** permission when prompted (**System Settings › Privacy & Security › Microphone**); EON EQ uses it only to read its own loopback driver and never records a microphone.
-- To uninstall the driver:
+Needs the Rust toolchain and Xcode Command Line Tools.
 
 ```sh
-./driver/install.sh -u
+./bundle.sh && open "dist/EON EQ.app"
+./driver/build.sh && ./driver/install.sh   # optional; ./driver/install.sh -u removes it
 ```
 
-### Code signing across rebuilds
-
-Both `bundle.sh` and `driver/build.sh` sign automatically with a local code-signing certificate named `Camilla Easy Local` (when exactly one exists in Keychain Access) or the identity specified in `CODESIGN_IDENTITY`. Signing with a stable certificate keeps macOS Audio Capture and Microphone permissions intact across rebuilds. Without one, `bundle.sh` falls back to ad-hoc signing (`-`), which may cause macOS to re-prompt after each rebuild.
+Builds are signed ad hoc, so macOS may ask for the permissions again after each rebuild. To avoid that, create a code-signing certificate in Keychain Access and name it in `CODESIGN_IDENTITY` or with `git config eoneq.codesignIdentity "<name>"`. `./release.sh` packs the release zip.
 
 ## Menu Bar & Controls
 
@@ -119,7 +122,7 @@ Configuration and lock files live in:
 └── tap.lock        # Single-instance lock file
 ```
 
-If `settings.json` becomes unreadable or corrupt, it is backed up to `settings.json.bad` so presets are never silently overwritten. Legacy files from earlier CamillaTap installs (`camilladsp`, `camilladsp*.log`, `camilladsp.pid`, `camillatap.yml`) can be safely removed.
+If `settings.json` becomes unreadable or corrupt, it is backed up to `settings.json.bad` so presets are never silently overwritten.
 
 ## Testing
 

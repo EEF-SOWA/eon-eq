@@ -13,9 +13,6 @@ type CFStringRef = *const c_void;
 type Id = *mut c_void;
 type Sel = *mut c_void;
 
-/// UID and name of the public tap-only aggregate older versions captured from.
-pub const TAP_AGGREGATE_UID: &str = "dev.local.camillatap.tap";
-pub const TAP_AGGREGATE_NAME: &str = "CamillaTap Input";
 /// The private aggregate that only exists for a moment to trigger the Audio Capture prompt.
 const PERMISSION_AGGREGATE_UID: &str = "dev.local.eoneq.permission";
 const PERMISSION_AGGREGATE_NAME: &str = "EON EQ Permission";
