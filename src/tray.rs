@@ -137,10 +137,15 @@ fn icon(state: IconState, levels: [u8; 3]) -> Icon {
     Icon::from_rgba(rgba, ICON_W as u32, ICON_H as u32).expect("38x20 RGBA")
 }
 
+/// muda strips a single `&` as a mnemonic marker and shows `&&` as `&`.
+fn escape_label(text: &str) -> String {
+    text.replace('&', "&&")
+}
+
 /// Sets text/checked/enabled only when our cached value differs, avoiding AppKit FFI calls when idle.
 fn set_text(item: &MenuItem, cached: &mut String, text: &str) {
     if cached != text {
-        item.set_text(text);
+        item.set_text(escape_label(text));
         cached.clear();
         cached.push_str(text);
     }
@@ -368,6 +373,11 @@ pub const OPEN: &str = "open";
 pub const HELP: &str = "help";
 pub const QUIT: &str = "quit";
 
+fn preset_item(name: &str) -> CheckMenuItem {
+    let id = format!("preset:{name}");
+    CheckMenuItem::with_id(id, escape_label(name), true, false, None)
+}
+
 fn build_menu(presets: &[String]) -> (Menu, Items) {
     let items = Items {
         status: MenuItem::new("Starting…", false, None),
@@ -376,10 +386,7 @@ fn build_menu(presets: &[String]) -> (Menu, Items) {
         dbfs: MenuItem::new(dbfs_line(&Status::default()), false, None),
         presets: presets
             .iter()
-            .map(|n| {
-                let item = CheckMenuItem::with_id(format!("preset:{n}"), n, true, false, None);
-                (n.clone(), item)
-            })
+            .map(|n| (n.clone(), preset_item(n)))
             .collect(),
         eq: CheckMenuItem::with_id(EQ, "EQ Active", true, false, None),
         mute: CheckMenuItem::with_id(MUTE, "Mute", true, false, None),
@@ -772,6 +779,15 @@ mod tests {
                 Warning
             );
         }
+    }
+
+    #[test]
+    fn ampersands_are_escaped_in_labels_only() {
+        assert_eq!(escape_label("R&B"), "R&&B");
+        assert_eq!(escape_label("Rock"), "Rock");
+        let item = preset_item("R&B");
+        assert_eq!(item.id().0, "preset:R&B");
+        assert_eq!(item.text(), "R&&B");
     }
 
     #[test]

@@ -1176,6 +1176,7 @@ impl Shared {
     fn hide(&mut self, ctx: &egui::Context) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         self.window_visible = false;
+        self.dragging = None;
         self.sync_poll_rate(false);
     }
 

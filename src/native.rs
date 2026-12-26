@@ -11,6 +11,7 @@ use crate::tap::{
     ObjectId, PROCESSOR_OVERLOAD, SCOPE_GLOBAL, SCOPE_INPUT, TapDescription, TapDevice, fourcc,
     get, get_ids, get_string, set, set_nominal_rate,
 };
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
@@ -343,6 +344,15 @@ struct Callback {
     tap_index: usize,
     rate: f64,
     scratch: Vec<[f32; 2]>,
+    /// The tap's channels past the first two.
+    others: usize,
+    /// Their last `LOOKAHEAD_MS`, interleaved: `Dsp` delays the first two by that, limiter on or off.
+    others_delay: VecDeque<f32>,
+}
+
+/// Silence for `Callback::others_delay`. Full from the start, so the callback never grows it.
+fn others_delay(others: usize, rate: f64) -> VecDeque<f32> {
+    VecDeque::from(vec![0.0; others * frames_in(LOOKAHEAD_MS, rate)])
 }
 
 impl Callback {
@@ -379,18 +389,23 @@ impl Callback {
             // SAFETY: see above
             unsafe { write_output(output, at, block) };
             // the tap muted the other channels too, e.g. a DAW's cue mix: they pass without EQ
-            if channels > 2
-                && let Some(b) = output.first()
-                && b.channels as usize == channels
-            {
-                let step = (self.dsp.fade() - from) / n as f32;
+            let out: &mut [f32] = match output.first() {
                 // SAFETY: see above
-                let out = unsafe { samples(b) }.chunks_exact_mut(channels);
-                let tap = tap.chunks_exact(channels);
-                for (i, (dst, src)) in out.skip(at).zip(tap.skip(at)).take(n).enumerate() {
-                    let gain = from + step * (i + 1) as f32;
-                    for (dst, src) in dst[2..].iter_mut().zip(&src[2..]) {
-                        *dst = src * gain;
+                Some(b) if b.channels as usize == channels => unsafe { samples(b) },
+                _ => &mut [],
+            };
+            let step = (self.dsp.fade() - from) / n as f32;
+            let mut out = out.chunks_exact_mut(channels).skip(at);
+            let mut tap = tap.chunks_exact(channels).skip(at);
+            for i in 0..n {
+                let gain = from + step * (i + 1) as f32;
+                let (mut dst, src) = (out.next(), tap.next());
+                for ch in 2..2 + self.others {
+                    let x = src.and_then(|f| f.get(ch)).map_or(0.0, |x| *x);
+                    let delayed = self.others_delay.pop_front().unwrap_or(x);
+                    self.others_delay.push_back(x);
+                    if let Some(dst) = dst.as_mut().and_then(|f| f.get_mut(ch)) {
+                        *dst = delayed * gain;
                     }
                 }
             }
@@ -662,6 +677,7 @@ impl NativeIo {
 
         ring.set_rate(rate);
         let shared = Arc::new(Shared::new(buffer));
+        let others = inputs[tap_index].format.channels.saturating_sub(2) as usize;
         let callback = CallbackPtr(Box::into_raw(Box::new(Callback {
             shared: shared.clone(),
             ring,
@@ -670,6 +686,8 @@ impl NativeIo {
             tap_index,
             rate: rate.into(),
             scratch: vec![[0.0; 2]; max.max(buffer).max(1) as usize],
+            others,
+            others_delay: others_delay(others, rate.into()),
         })));
         let overloads_before = OVERLOADS.load(Ordering::Relaxed);
         let overloads =
@@ -864,6 +882,8 @@ mod tests {
             tap_index,
             rate: 48000.0,
             scratch: vec![[0.0; 2]; scratch],
+            others: 0,
+            others_delay: VecDeque::new(),
         }
     }
 
@@ -970,6 +990,7 @@ mod tests {
         // two seconds, so the fade-in is over at the end
         const FRAMES: usize = 96_000;
         let mut cb = callback(0, 512);
+        (cb.others, cb.others_delay) = (2, others_delay(2, 48000.0));
         let mut tap = [0.0, 0.0, 0.25, -0.5].repeat(FRAMES);
         let mut out = vec![9.0f32; 4 * FRAMES];
         let input = [buffer(4, &mut tap)];
@@ -979,12 +1000,41 @@ mod tests {
         // it fades in with the rest, without a jump
         assert!(out[2] < 0.001);
         assert!(out.chunks(4).is_sorted_by_key(|f| f[2]));
-        let steps = out.chunks(4).zip(out[4..].chunks(4));
+        // the tap's sound starts at once, so its own onset comes after the delay
+        let delay = 4 * frames_in(LOOKAHEAD_MS, 48000.0);
+        assert!(out[..delay].iter().all(|&v| v == 0.0));
+        assert!(out[delay + 2] < 0.003);
+        let steps = out[delay..].chunks(4).zip(out[delay + 4..].chunks(4));
         assert!(steps.map(|(a, b)| b[2] - a[2]).all(|d| d < 0.001));
         // an output with other channels than the tap has no place for them
         let mut six = vec![9.0f32; 6 * FRAMES];
         unsafe { cb.run(&input, &[buffer(6, &mut six)]) };
         assert_eq!(six[six.len() - 4..], [0.0; 4]);
+    }
+
+    #[test]
+    fn native_callback_delays_the_other_channels_with_the_first_two() {
+        const AT: usize = 100;
+        for limiter in [true, false] {
+            // blocks shorter than the delay, across two callbacks
+            let mut cb = callback(0, 7);
+            (cb.others, cb.others_delay) = (2, others_delay(2, 48000.0));
+            let capacity = cb.others_delay.capacity();
+            cb.dsp = Dsp::new(48000.0, &Params::new(&[], 0.0, limiter, false, 48000.0));
+            let mut tap = [0.0f32; 4 * 256];
+            tap[4 * AT..][..4].fill(0.5);
+            let mut out = [9.0f32; 4 * 256];
+            for (tap, out) in tap.chunks_mut(4 * 128).zip(out.chunks_mut(4 * 128)) {
+                // SAFETY: the buffers point at the live arrays
+                unsafe { cb.run(&[buffer(4, tap)], &[buffer(4, out)]) };
+            }
+            let delay = frames_in(LOOKAHEAD_MS, 48000.0);
+            for ch in 0..4 {
+                let heard: Vec<usize> = (0..256).filter(|f| out[4 * f + ch] != 0.0).collect();
+                assert_eq!(heard, [AT + delay], "channel {ch}, limiter {limiter}");
+            }
+            assert_eq!(cb.others_delay.capacity(), capacity);
+        }
     }
 
     #[test]
@@ -998,6 +1048,8 @@ mod tests {
             tap_index: 0,
             rate: 48000.0,
             scratch: vec![[0.0; 2]; 4],
+            others: 0,
+            others_delay: VecDeque::new(),
         };
         let (mut tap, mut out) = ([0.5f32; 8], [1.0f32; 8]);
         let list = |s: &mut [f32]| AudioBuffer {

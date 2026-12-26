@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::fmt::Write;
+use std::io::Write as _;
 use std::path::Path;
 
 /// The response curves' frequency axis.
@@ -269,11 +270,16 @@ pub fn load_settings(path: &Path) -> (Settings, String, bool) {
     }
 }
 
-/// Writes a sibling temp file and renames it over `path`, so a crash mid-write can't leave half a file.
+/// Writes a sibling temp file and renames it over `path`, so a crash or power loss mid-write can't leave half a file.
 pub fn save_settings(path: &Path, s: &Settings) -> Result<(), String> {
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     let body = serde_json::to_vec_pretty(s).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, body)
+    std::fs::File::create(&tmp)
+        .and_then(|mut file| {
+            file.write_all(&body)?;
+            // else the rename can reach the disk before the data
+            file.sync_all()
+        })
         .and_then(|()| std::fs::rename(&tmp, path))
         .map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
