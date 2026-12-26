@@ -172,8 +172,8 @@ const METER_SCALE: [(f32, &str); 8] = [
 // OUT colours: amber above -6 dBFS, red above -2 dBFS
 const ZONES: [(f32, f32, Color32); 3] = [(-60.0, -6.0, OK), (-6.0, -2.0, WARN), (-2.0, 0.0, ERR)];
 
-/// The menu bar popover, in egui points: the EQ graph and nothing else.
-const POP_SIZE: [f32; 2] = [520.0, 240.0];
+/// The menu bar popover, in egui points: one row of controls and the EQ graph.
+const POP_SIZE: [f32; 2] = [520.0, 290.0];
 /// Full editor size on first open, also its minimum, in screen points.
 const FULL_SIZE: [f32; 2] = [860.0, 560.0];
 /// Side of the hidden window: Metal keeps drawables of the window's size, about 15 MB for the full editor.
@@ -1385,6 +1385,8 @@ impl Shared {
                 self.window_visible = true;
                 self.ui_awake.store(true, Ordering::Relaxed);
                 self.popover_opened_at = Some(Instant::now());
+                // lists earbuds connected since the last scan in the popover's output picker
+                self.send(Cmd::RefreshDevices);
                 tray::activate_app();
             }
         }
@@ -1395,8 +1397,6 @@ impl Shared {
     fn open_full(&mut self, ctx: &egui::Context, help: bool) {
         use egui::ViewportCommand as V;
         self.show_help |= help;
-        // lists earbuds connected since the last scan in the output picker
-        self.send(Cmd::RefreshDevices);
         let zoom = ctx.zoom_factor().max(0.1);
         let min = Vec2::from(FULL_SIZE) / zoom;
         // only a popover needs the window rebuilt; an open editor keeps the size the user gave it
@@ -3141,19 +3141,89 @@ impl Shared {
         repaint(&ctx, animate, self.idle_repaint_delay());
     }
 
-    /// The menu bar popover: only the EQ graph. Everything else is in the icon's right-click menu and the full editor.
+    /// The menu bar popover: the everyday controls in one row over the EQ graph, which gives up height to a warning.
     fn popover_ui(&mut self, ui: &mut egui::Ui, st: &Status) {
         let frame = Frame::new()
-            .fill(skin().well)
+            .fill(skin().bg)
             .stroke(Stroke::new(1.0, skin().line))
-            .inner_margin(Margin::same(6));
+            .inner_margin(Margin::same(10));
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            self.popover_row(ui, st);
+            self.tcc_banner(ui);
+            if let Some(hint) = self.virtual_output_hint() {
+                ui.label(RichText::new(hint).small().color(WARN));
+            }
+            if let Some(e) = engine_error(st) {
+                ui.label(RichText::new(e).small().color(ERR));
+            }
+            self.notes(ui);
             let rate = self.active_rate(st);
             // 14 is the graph's own top and bottom margin
             let height = (ui.available_height() - 14.0).max(60.0);
             if self.curve(ui, height, rate) {
                 self.touch();
             }
+        });
+    }
+
+    /// EQ, Mute, preset, output and Full EQ, led by Start while the engine is stopped.
+    fn popover_row(&mut self, ui: &mut egui::Ui, st: &Status) {
+        ui.horizontal(|ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            if !self.running {
+                let start =
+                    egui::Button::new(RichText::new("Start").color(skin().bg)).fill(skin().accent);
+                self.start_stop(ui, st, start, egui::Button::new("Stop"));
+            }
+            if ui
+                .add(eq_button(self.s.bypass, Vec2::new(76.0, 28.0)))
+                .on_hover_text(EQ_TIP)
+                .clicked()
+            {
+                self.toggle_bypass();
+            }
+            if ui
+                .add(mute_button(self.s.mute, Vec2::new(60.0, 28.0)))
+                .on_hover_text(MUTE_TIP)
+                .clicked()
+            {
+                self.toggle_mute();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button("Full EQ ↗")
+                    .on_hover_text("Open the full editor")
+                    .clicked()
+                {
+                    let ctx = ui.ctx().clone();
+                    self.open_full(&ctx, false);
+                }
+                let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+                // a combo box grows with its text up to the room it has, so each gets its own
+                let size = Vec2::new(w, 28.0);
+                let mut output = self.s.playback.clone();
+                let tip = "Real output that plays the EQ'd audio (speakers, headphones or DAC)";
+                let devices = &st.playback_devices;
+                if ui
+                    .allocate_ui(size, |ui| {
+                        device_combo(ui, "pop_pb", &mut output, devices, w, tip)
+                    })
+                    .inner
+                {
+                    self.pick_output(output);
+                }
+                let names: Vec<String> = self.s.presets.keys().cloned().collect();
+                let mut preset = self.s.preset.clone();
+                if ui
+                    .allocate_ui(size, |ui| {
+                        device_combo(ui, "pop_preset", &mut preset, &names, w, "Load a preset")
+                    })
+                    .inner
+                {
+                    self.load_named_preset(&preset);
+                }
+            });
         });
     }
 }
@@ -3917,12 +3987,17 @@ mod tests {
         sh.show_settings = true;
         check(&mut sh, &playing(), FULL_SIZE, &behind);
         sh.show_settings = false;
+        sh.mode = ViewMode::Popover;
+        check(&mut sh, &playing(), POP_SIZE, &[]);
         // nothing to pick, undo or start yet
+        sh.mode = ViewMode::Full;
         sh.running = false;
         sh.tcc = tap::TccStatus::Unknown;
         sh.s.presets.clear();
         sh.s.preset.clear();
         check(&mut sh, &idle, FULL_SIZE, &[]);
+        sh.mode = ViewMode::Popover;
+        check(&mut sh, &idle, POP_SIZE, &[]);
     }
 
     /// The menu bar popover edits the EQ itself: a dot on its graph explains itself and can be dragged.
@@ -3933,7 +4008,7 @@ mod tests {
         let mut h = Hover::new(POP_SIZE);
         h.frame(&mut sh, &st, vec![]);
         let out = h.frame(&mut sh, &st, vec![]);
-        // the graph is drawn before the band strip, so the first "2" is the dot
+        // only the dots are numbered here, so "2" is the band's dot
         let dot = out.shapes.iter().find_map(|s| match &s.shape {
             Shape::Text(t) if t.galley.text() == "2" => {
                 Some(t.pos + t.galley.rect.center().to_vec2())
@@ -3955,6 +4030,32 @@ mod tests {
         assert_eq!(sh.selected, Some(1));
         assert!(sh.s.bands[1].gain > tuned().bands[1].gain + 1.0);
         assert!(sh.dirty_save.is_some());
+    }
+
+    /// Long names are cut short instead of pushing the popover's controls over each other.
+    #[test]
+    fn popover_controls_never_overlap() {
+        let (mut sh, st) = (shared(tuned()), playing());
+        sh.mode = ViewMode::Popover;
+        sh.s.playback = "A very long output device name".repeat(3);
+        sh.s.preset = "A very long preset name".repeat(3);
+        for running in [true, false] {
+            sh.running = running;
+            let mut h = Hover::new(POP_SIZE);
+            h.frame(&mut sh, &st, vec![]);
+            let out = h.frame(&mut sh, &st, vec![]).platform_output;
+            let mut x: Vec<(f64, f64)> = out
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .iter()
+                .filter(|(_, n)| matches!(n.role(), egui::Role::Button | egui::Role::ComboBox))
+                .map(|(_, n)| n.bounds().map(|b| (b.x0, b.x1)).unwrap())
+                .collect();
+            x.sort_by(|a, b| a.0.total_cmp(&b.0));
+            assert_eq!(x.len(), if running { 5 } else { 6 });
+            assert!(x.windows(2).all(|w| w[0].1 <= w[1].0), "{x:?}");
+        }
     }
 
     #[test]

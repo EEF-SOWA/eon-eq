@@ -38,7 +38,7 @@ The DSP signal path runs directly inside the audio callback with zero heap alloc
 
 ### Menu bar graph and settings
 
-Left-click the menu bar icon for the EQ graph alone: drag a dot to set frequency and gain, scroll to change Q. Right-click it for presets, bypass, mute, the full editor and Quit.
+Left-click the menu bar icon for the EQ graph under one row of controls: EQ, Mute, preset, output and **Full EQ**. Drag a dot to set frequency and gain, scroll to change Q. Right-click it for Start/Stop, Troubleshooting and Quit.
 
 <img src="assets/screenshots/settings.png" alt="Settings window: output, sample rate, buffer, routing and startup options">
 
@@ -100,7 +100,7 @@ EON EQ runs as a menu bar app only (`LSUIElement`).
 
 - **Icon state**: Amber while running, grey when bypassed, red dot when Audio Capture permission is missing, processing is stopped, or the engine reports an error.
 - **Micro gauges**: Three bars next to the icon show system CPU, system memory, and EQ DSP load (turns red around 90%). Hover for numbers or right-click for EON EQ's own resource usage.
-- **Left-click**: The EQ graph alone, editable in place. `B` toggles bypass, `M` mutes, `Esc` closes it.
+- **Left-click**: EQ/Bypass, Mute, preset, output and Full EQ over the editable EQ graph. `B` toggles bypass, `M` mutes, `Esc` closes it.
 - **Right-click**: Native menu with status, presets, EQ, Mute, Start/Stop, Open EQ Window, Troubleshooting and Quit.
 - **Window behavior**: Closing the window, `Cmd+W`, and `Cmd+Q` hide it to the menu bar (releasing GPU drawables). Use **Quit EON EQ** in the menu bar to exit and restore direct output.
 - **Skins**: Settings › **Skin** recolours the window: Graphite (default), Slate, Pine, Plum or Mono.
