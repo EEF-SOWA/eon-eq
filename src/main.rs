@@ -764,13 +764,13 @@ type PlotKey = ([u32; 4], u32, u64, bool, Option<usize>, bool);
 /// A pre-tessellated graph mesh, rebuilt only when its key changes, so steady frames paint it without
 /// tessellating or allocating.
 #[derive(Default)]
-struct PlotCache<K> {
-    key: Option<K>,
+struct PlotCache {
+    key: Option<PlotKey>,
     mesh: Arc<egui::Mesh>,
 }
 
-impl<K: PartialEq> PlotCache<K> {
-    fn get(&mut self, key: K, build: impl FnOnce() -> egui::Mesh) -> Arc<egui::Mesh> {
+impl PlotCache {
+    fn get(&mut self, key: PlotKey, build: impl FnOnce() -> egui::Mesh) -> Arc<egui::Mesh> {
         if self.key.as_ref() != Some(&key) {
             self.mesh = Arc::new(build());
             self.key = Some(key);
@@ -842,7 +842,7 @@ struct Shared {
     readout: [(f32, f32); 2],
     readout_at: Instant,
     curves: CurveCache,
-    plot: PlotCache<PlotKey>,
+    plot: PlotCache,
     /// Set by the menu bar Quit; every other close only hides the window.
     allow_quit: bool,
     /// The menu bar icon exists; without it closing the window quits, since a hidden window couldn't come back.
@@ -3596,15 +3596,7 @@ mod tests {
     #[test]
     fn views_draw_and_band_fields_have_names() {
         let frame = |sh: &mut Shared, st: &Status, size: [f32; 2]| {
-            let ctx = egui::Context::default();
-            theme(&ctx);
-            ctx.enable_accesskit();
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size.into())),
-                ..Default::default()
-            };
-            let mut out = ctx.run_ui(input, |ui| sh.draw(ui, st));
-            out.textures_delta.clear();
+            let out = Hover::new(size).frame(sh, st, vec![]);
             out.platform_output.accesskit_update.unwrap().nodes
         };
         let mut sh = shared(tuned());
@@ -3637,22 +3629,14 @@ mod tests {
     /// Tab reaches a band's gain, which selects the band, and an arrow key moves it one 0.1 dB step.
     #[test]
     fn arrow_keys_step_a_band_gain_and_select_the_band() {
-        let ctx = egui::Context::default();
-        theme(&ctx);
-        ctx.enable_accesskit();
+        let mut h = Hover::new(FULL_SIZE);
         let (mut sh, st) = (shared(tuned()), playing());
         sh.selected = None;
         // the focused widget's name after a press and release of `k`
-        let press = |sh: &mut Shared, k: Key| {
+        let mut press = |sh: &mut Shared, k: Key| {
             let mut focused = None;
             for pressed in [true, false] {
-                let input = egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, FULL_SIZE.into())),
-                    events: vec![key(k, pressed, false, Modifiers::NONE)],
-                    ..Default::default()
-                };
-                let mut out = ctx.run_ui(input, |ui| sh.draw(ui, &st));
-                out.textures_delta.clear();
+                let out = h.frame(sh, &st, vec![key(k, pressed, false, Modifiers::NONE)]);
                 let update = out.platform_output.accesskit_update.unwrap();
                 let node = update.nodes.iter().find(|(id, _)| *id == update.focus);
                 focused = node.and_then(|(_, n)| n.label().map(String::from));
@@ -3675,22 +3659,15 @@ mod tests {
     /// The numbers are shown rounded, and a lower sample rate shrinks the frequency's range.
     #[test]
     fn tabbing_through_the_bands_changes_nothing() {
-        let ctx = egui::Context::default();
-        theme(&ctx);
+        let mut h = Hover::new(FULL_SIZE);
         let (mut sh, st) = (shared(tuned()), playing());
         sh.s.samplerate = 44100;
         (sh.s.bands[5].freq, sh.s.bands[5].q) = (1722.4, 1.234);
         (sh.s.bands[6].freq, sh.s.bands[6].gain) = (23000.0, -0.84);
         let before = sh.s.bands.clone();
         let mut visited = std::collections::BTreeSet::new();
-        let press = |sh: &mut Shared, events: Vec<Event>| {
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, FULL_SIZE.into())),
-                events,
-                ..Default::default()
-            };
-            let mut out = ctx.run_ui(input, |ui| sh.draw(ui, &st));
-            out.textures_delta.clear();
+        let mut press = |sh: &mut Shared, events| {
+            h.frame(sh, &st, events);
         };
         let tab = |pressed| vec![key(Key::Tab, pressed, false, Modifiers::NONE)];
         for _ in 0..80 {
@@ -4302,10 +4279,10 @@ mod tests {
 
     #[test]
     fn plot_cache_rebuilds_only_for_a_new_key() {
-        let mut cache = PlotCache::<u32>::default();
+        let mut cache = PlotCache::default();
         let mut builds = 0;
-        let mut get = |k| {
-            cache.get(k, || {
+        let mut get = |version| {
+            cache.get(([0; 4], 0, version, false, None, false), || {
                 builds += 1;
                 egui::Mesh::default()
             })
