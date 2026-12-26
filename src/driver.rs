@@ -30,6 +30,9 @@ const HEADROOM: u32 = fourcc(b"hdrm");
 const ADVANCE: u32 = fourcc(b"advn");
 const VOLUME: u32 = fourcc(b"vmvc");
 const MUTE: u32 = fourcc(b"mute");
+pub const LATENCY: u32 = fourcc(b"ltnc");
+/// How long a requested latency may take to show up before it's asked for again.
+const LATENCY_RETRY: Duration = Duration::from_millis(500);
 const APPEAR: Duration = Duration::from_secs(2);
 /// How long after we set the real volume its notifications are only echoes of that.
 const ECHO: Duration = Duration::from_millis(300);
@@ -365,47 +368,65 @@ unsafe extern "C" fn on_volume(
     0
 }
 
-/// How far the advance guard got in turning the advance off and restoring the reported latency.
+/// Turns the advance off after an underrun, and asks for the latency to report until the output has it: the audio
+/// server may drop a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AdvanceGuard {
-    Off,
-    Active,
-    RestoreLatency,
+struct AdvanceGuard {
+    /// What the output reports without an advance.
+    base_latency: u32,
+    /// How far ahead the loopback reads, 0 once it was turned off.
+    advance: u32,
+    /// The output may not report `target` yet.
+    pending: bool,
+    /// The last request that went through, and when.
+    sent: Option<(u32, Instant)>,
 }
 
 impl AdvanceGuard {
-    fn start(advance: u32) -> Self {
-        if advance > 0 { Self::Active } else { Self::Off }
+    fn new(base_latency: u32, advance: u32) -> Self {
+        AdvanceGuard {
+            base_latency,
+            advance,
+            pending: false,
+            sent: None,
+        }
+    }
+
+    fn target(&self) -> u32 {
+        self.base_latency.saturating_sub(self.advance)
+    }
+
+    fn set_base_latency(&mut self, frames: u32) {
+        self.pending |= self.base_latency != frames;
+        self.base_latency = frames;
     }
 
     fn step(
-        self,
+        &mut self,
+        now: Instant,
         underran: impl FnOnce() -> bool,
         clear_advance: impl FnOnce() -> Result<(), String>,
-        restore_latency: impl FnOnce() -> Result<(), String>,
-    ) -> Self {
-        match self {
-            Self::Off => Self::Off,
-            Self::Active => {
-                if !underran() {
-                    return Self::Active;
-                }
-                if clear_advance().is_err() {
-                    return Self::Active;
-                }
-                if restore_latency().is_ok() {
-                    Self::Off
-                } else {
-                    Self::RestoreLatency
-                }
-            }
-            Self::RestoreLatency => {
-                if restore_latency().is_ok() {
-                    Self::Off
-                } else {
-                    Self::RestoreLatency
-                }
-            }
+        reported: impl FnOnce() -> Option<u32>,
+        request: impl FnOnce(u32) -> Result<(), String>,
+    ) {
+        if self.advance > 0 && underran() && clear_advance().is_ok() {
+            self.advance = 0;
+            self.pending = true;
+        }
+        if !self.pending {
+            return;
+        }
+        let target = self.target();
+        // the request that may still be on its way
+        let settling = self
+            .sent
+            .filter(|&(_, at)| now.duration_since(at) < LATENCY_RETRY)
+            .map(|(frames, _)| frames);
+        if reported() == Some(target) {
+            // one for another latency could still replace it
+            self.pending = settling.is_some_and(|frames| frames != target);
+        } else if settling != Some(target) && request(target).is_ok() {
+            self.sent = Some((target, now));
         }
     }
 }
@@ -421,8 +442,6 @@ pub struct Route {
     /// When `sync` first found a device at another rate.
     off_since: Cell<Option<Instant>>,
     plugin: ObjectId,
-    /// What the output reports without an advance.
-    base_latency: u32,
     advance: Cell<AdvanceGuard>,
 }
 
@@ -463,8 +482,7 @@ impl Route {
             rate,
             off_since: Cell::new(None),
             plugin: devices.plugin,
-            base_latency,
-            advance: Cell::new(AdvanceGuard::start(advance)),
+            advance: Cell::new(AdvanceGuard::new(base_latency, advance)),
         };
         route.take_over()?;
         Ok(route)
@@ -477,16 +495,32 @@ impl Route {
         Ok(())
     }
 
-    /// Gives up the advance once a read came before its sound, and retries restoring the latency it changed.
+    /// Gives up the advance once a read came before its sound, and sees to it that the output reports its latency.
     fn guard_advance(&self) {
-        let base_latency = self.base_latency;
-        let next = self.advance.get().step(
+        let mut guard = self.advance.get();
+        guard.step(
+            Instant::now(),
             // `set_advance` started the count over, so any underrun came with the advance
             || underran(headroom(self.plugin)),
             || tap::set_text(self.plugin, ADVANCE, "0"),
-            || tap::set_text(self.plugin, ACTIVE, &base_latency.to_string()),
+            || self.reported_latency(),
+            |frames| tap::set_text(self.plugin, ACTIVE, &frames.to_string()),
         );
-        self.advance.set(next);
+        self.advance.set(guard);
+    }
+
+    /// Changes what the output reports without an advance; `sync` asks again until it does. Returns what
+    /// `reported_latency` will then be.
+    pub fn set_base_latency(&self, frames: u32) -> u32 {
+        let mut guard = self.advance.get();
+        guard.set_base_latency(frames);
+        self.advance.set(guard);
+        self.guard_advance();
+        self.advance.get().target()
+    }
+
+    pub fn reported_latency(&self) -> Option<u32> {
+        get(self.virt, LATENCY, SCOPE_OUTPUT).ok()
     }
 
     /// Takes over the default output whenever it's the real one, and undoes a rate someone set on the virtual one.
@@ -645,119 +679,141 @@ mod tests {
         assert!(underran(Some((u32::MAX, 2, 132))));
     }
 
-    #[test]
-    fn off_advance_calls_nothing() {
-        let (mut checked, mut cleared, mut restored) = (0, 0, 0);
-        let next = AdvanceGuard::Off.step(
-            || {
-                checked += 1;
-                true
-            },
-            || {
-                cleared += 1;
-                Ok(())
-            },
-            || {
-                restored += 1;
-                Ok(())
-            },
+    /// One `step` of a guard, with what the output reports and whether calls go through. Returns what it called.
+    fn step(
+        guard: &mut AdvanceGuard,
+        now: Instant,
+        underran: bool,
+        reported: u32,
+        works: bool,
+    ) -> Vec<String> {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let call = |name: String| {
+            calls.borrow_mut().push(name);
+            if works { Ok(()) } else { Err("no".into()) }
+        };
+        guard.step(
+            now,
+            || underran,
+            || call("clear".into()),
+            || Some(reported),
+            |frames| call(format!("request {frames}")),
         );
-        assert_eq!(next, AdvanceGuard::Off);
-        assert_eq!((checked, cleared, restored), (0, 0, 0));
+        calls.into_inner()
     }
 
+    const NONE: [&str; 0] = [];
+
     #[test]
-    fn a_quiet_advance_stays_active() {
-        let (mut cleared, mut restored) = (0, 0);
-        let next = AdvanceGuard::Active.step(
-            || false,
-            || {
-                cleared += 1;
-                Ok(())
-            },
-            || {
-                restored += 1;
-                Ok(())
-            },
+    fn a_guard_with_nothing_to_do_calls_nothing() {
+        let now = Instant::now();
+        let mut off = AdvanceGuard::new(500, 0);
+        off.step(
+            now,
+            || panic!("no advance to check"),
+            || panic!("no advance to clear"),
+            || panic!("nothing pending"),
+            |_| panic!("nothing pending"),
         );
-        assert_eq!(next, AdvanceGuard::Active);
-        assert_eq!((cleared, restored), (0, 0));
+        assert_eq!(off, AdvanceGuard::new(500, 0));
+        let mut quiet = AdvanceGuard::new(500, 132);
+        assert_eq!(step(&mut quiet, now, false, 0, true), NONE);
+        assert_eq!(quiet, AdvanceGuard::new(500, 132));
     }
 
     #[test]
     fn a_failed_advance_clear_retries_before_restoring_latency() {
-        let mut restored = 0;
-        let next = AdvanceGuard::Active.step(
-            || true,
-            || Err("no".to_string()),
-            || {
-                restored += 1;
-                Ok(())
-            },
+        let now = Instant::now();
+        let mut guard = AdvanceGuard::new(500, 132);
+        for _ in 0..2 {
+            assert_eq!(step(&mut guard, now, true, 368, false), ["clear"]);
+            assert_eq!(guard, AdvanceGuard::new(500, 132));
+        }
+        assert_eq!(
+            step(&mut guard, now, true, 368, true),
+            ["clear", "request 500"]
         );
-        assert_eq!(next, AdvanceGuard::Active);
-        assert_eq!(restored, 0);
     }
 
     #[test]
-    fn a_failed_latency_restore_retries_alone() {
-        let next = AdvanceGuard::Active.step(|| true, || Ok(()), || Err("no".to_string()));
-        assert_eq!(next, AdvanceGuard::RestoreLatency);
-
-        let (mut checked, mut cleared, mut restored) = (0, 0, 0);
-        let still = next.step(
-            || {
-                checked += 1;
-                true
-            },
-            || {
-                cleared += 1;
-                Ok(())
-            },
-            || {
-                restored += 1;
-                Err("no".to_string())
-            },
+    fn a_latency_is_pending_until_the_output_reports_it() {
+        let t = Instant::now();
+        let mut guard = AdvanceGuard::new(500, 132);
+        assert_eq!(
+            step(&mut guard, t, true, 368, true),
+            ["clear", "request 500"]
         );
-        assert_eq!(still, AdvanceGuard::RestoreLatency);
-        assert_eq!((checked, cleared, restored), (0, 0, 1));
-
-        let done = still.step(
-            || {
-                checked += 1;
-                true
-            },
-            || {
-                cleared += 1;
-                Ok(())
-            },
-            || {
-                restored += 1;
-                Ok(())
-            },
-        );
-        assert_eq!(done, AdvanceGuard::Off);
-        assert_eq!((checked, cleared, restored), (0, 0, 2));
+        // accepted, but not there yet
+        let just_before = t + LATENCY_RETRY - Duration::from_millis(1);
+        assert_eq!(step(&mut guard, just_before, true, 368, true), NONE);
+        assert!(guard.pending);
+        // the audio server dropped it
+        let later = t + LATENCY_RETRY;
+        assert_eq!(step(&mut guard, later, true, 368, true), ["request 500"]);
+        assert_eq!(step(&mut guard, later, true, 368, true), NONE);
+        assert!(guard.pending);
+        assert_eq!(step(&mut guard, later, true, 500, true), NONE);
+        assert!(!guard.pending);
     }
 
     #[test]
-    fn an_advance_turns_off_once_cleared_and_latency_restored() {
-        let (mut cleared, mut restored) = (0, 0);
-        let next = AdvanceGuard::Active.step(
-            || true,
-            || {
-                cleared += 1;
-                Ok(())
-            },
-            || {
-                restored += 1;
-                Ok(())
-            },
+    fn a_failed_latency_request_retries_at_once() {
+        let t = Instant::now();
+        let mut guard = AdvanceGuard::new(500, 0);
+        guard.set_base_latency(524);
+        for works in [false, false, true] {
+            assert_eq!(step(&mut guard, t, false, 500, works), ["request 524"]);
+            assert!(guard.pending);
+        }
+        // also after one that went through but was dropped
+        let later = t + LATENCY_RETRY;
+        for works in [false, true] {
+            assert_eq!(step(&mut guard, later, false, 500, works), ["request 524"]);
+        }
+        assert_eq!(step(&mut guard, later, false, 500, true), NONE);
+    }
+
+    #[test]
+    fn a_new_base_latency_keeps_the_advance() {
+        let t = Instant::now();
+        // with an advance, which goes on being watched
+        let mut guard = AdvanceGuard::new(500, 132);
+        guard.set_base_latency(500);
+        assert!(!guard.pending);
+        guard.set_base_latency(524);
+        assert_eq!(step(&mut guard, t, false, 368, true), ["request 392"]);
+        // an underrun before that one arrived
+        assert_eq!(
+            step(&mut guard, t, true, 368, true),
+            ["clear", "request 524"]
         );
-        assert_eq!(next, AdvanceGuard::Off);
-        assert_eq!((cleared, restored), (1, 1));
-        assert_eq!(AdvanceGuard::start(0), AdvanceGuard::Off);
-        assert_eq!(AdvanceGuard::start(132), AdvanceGuard::Active);
+        // while that is being restored
+        guard.set_base_latency(500);
+        assert_eq!(step(&mut guard, t, true, 368, true), ["request 500"]);
+        assert_eq!(step(&mut guard, t, true, 500, true), NONE);
+        assert!(!guard.pending);
+        // and without one
+        guard.set_base_latency(524);
+        assert_eq!(step(&mut guard, t, true, 500, true), ["request 524"]);
+        assert_eq!(step(&mut guard, t, true, 524, true), NONE);
+        assert!(!guard.pending);
+    }
+
+    #[test]
+    fn a_latency_taken_back_waits_for_the_request_on_its_way() {
+        let t = Instant::now();
+        let mut guard = AdvanceGuard::new(500, 0);
+        guard.set_base_latency(524);
+        assert_eq!(step(&mut guard, t, false, 500, true), ["request 524"]);
+        guard.set_base_latency(500);
+        assert_eq!(step(&mut guard, t, false, 500, true), NONE);
+        assert!(guard.pending);
+        // it arrives
+        let mut arrived = guard;
+        assert_eq!(step(&mut arrived, t, false, 524, true), ["request 500"]);
+        // or never does
+        step(&mut guard, t + LATENCY_RETRY, false, 500, true);
+        assert!(!guard.pending);
     }
 
     #[test]

@@ -1,12 +1,14 @@
 //! What apps play into the output device, for the input device to read back at the same sample times.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 pub const FRAMES: u64 = 65536;
 
 /// Stereo f32 frames, each packed in one word. One writer, any readers, no locks.
 pub struct Ring {
     frames: [AtomicU64; FRAMES as usize],
+    /// Odd while a write that doesn't follow the last one is under way: `floor`, `end` and the slots don't match then.
+    seq: AtomicU64,
     /// Sample time after the last frame written.
     end: AtomicU64,
     /// Earliest sample time whose slot holds valid data in this stretch.
@@ -17,21 +19,34 @@ pub struct Ring {
     min_headroom: AtomicU32,
     /// Writes that came after their frames were read.
     underruns: AtomicU64,
-    /// How far reads went past the `end` they saw. Only a write into that makes it an underrun: a writer that paused
-    /// comes back later than that.
+    /// What reads wanted past the `end` they saw, from the first missing frame on; `u64::MAX` and 0 for nothing. Only
+    /// a write into that makes it an underrun: a writer that paused comes back later than that.
+    missed_start: AtomicU64,
     missed_end: AtomicU64,
+    /// The stretch the last `clear` ended, for a miss in it that is noted only after that. Its end is 0 once checked.
+    cleared_start: AtomicU64,
+    cleared_end: AtomicU64,
+}
+
+/// Whether frames of the stretch were missed, both as start and end.
+fn overlap(miss: (u64, u64), stretch: (u64, u64)) -> bool {
+    miss.0 < stretch.1 && miss.1 > stretch.0
 }
 
 impl Ring {
     pub const fn new() -> Ring {
         Ring {
             frames: [const { AtomicU64::new(0) }; FRAMES as usize],
+            seq: AtomicU64::new(0),
             end: AtomicU64::new(0),
             floor: AtomicU64::new(0),
             run_start: AtomicU64::new(0),
             min_headroom: AtomicU32::new(u32::MAX),
             underruns: AtomicU64::new(0),
+            missed_start: AtomicU64::new(u64::MAX),
             missed_end: AtomicU64::new(0),
+            cleared_start: AtomicU64::new(0),
+            cleared_end: AtomicU64::new(0),
         }
     }
 
@@ -40,53 +55,58 @@ impl Ring {
     }
 
     pub fn write(&self, start: u64, samples: &[f32]) {
+        let finish = start + (samples.len() / 2) as u64;
         let end = self.end.load(Ordering::Relaxed);
         let run_start = self.run_start.load(Ordering::Relaxed);
-        let missed = self.missed_end.swap(0, Ordering::Relaxed);
-        // a read during an earlier write may note its miss only after that write looked
-        let written_since = missed > run_start && missed <= end;
-        if written_since || missed > start && missed - start < FRAMES {
-            self.min_headroom.store(0, Ordering::Relaxed);
-            self.underruns.fetch_add(1, Ordering::Relaxed);
+        let forward = end > 0 && start >= end && start < end.saturating_add(FRAMES);
+        let cleared = self.take_cleared();
+        if let Some(miss) = self.take_miss() {
+            let (lo, hi) = miss;
+            // a read during an earlier write may note its miss only after that write looked
+            let late = overlap(miss, (run_start, end));
+            // a writer that goes on also gets to what was missed past this write
+            let now = hi > start && hi - start < FRAMES && (forward || lo < finish);
+            if late || now {
+                self.min_headroom.store(0, Ordering::Relaxed);
+            }
+            if late || now || overlap(miss, cleared) {
+                self.underruns.fetch_add(1, Ordering::Relaxed);
+            }
         }
-        if start > end || start < run_start {
-            self.run_start.store(start, Ordering::Relaxed);
-        }
-        if end == 0 || start >= end.saturating_add(FRAMES) {
-            // every slot before this is a lap old, so reading skips it instead of zeroing it
-            self.floor.store(start, Ordering::Release);
-        } else {
+        if forward {
             // nothing played in between, so what the ring holds there is a lap old
-            for at in end.max(start.saturating_sub(FRAMES))..start {
+            for at in end..start {
                 self.slot(at).store(0, Ordering::Relaxed);
             }
-            if start < self.floor.load(Ordering::Relaxed) {
-                self.floor.store(start, Ordering::Release);
-            }
+        } else {
+            self.seq.fetch_add(1, Ordering::Relaxed);
+            fence(Ordering::Release);
+            self.end.store(0, Ordering::Relaxed);
+            // every slot outside this write is of another stretch, so reading skips it instead of zeroing it
+            self.floor.store(start, Ordering::Relaxed);
         }
-        let mut at = start;
-        for frame in samples.as_chunks::<2>().0 {
+        if !forward || start > end {
+            self.run_start.store(start, Ordering::Relaxed);
+        }
+        for (at, frame) in (start..).zip(samples.as_chunks::<2>().0) {
             let word = u64::from(frame[0].to_bits()) | u64::from(frame[1].to_bits()) << 32;
             self.slot(at).store(word, Ordering::Relaxed);
-            at += 1;
         }
-        self.end.store(at, Ordering::Release);
+        self.end.store(finish, Ordering::Release);
+        if !forward {
+            self.seq.fetch_add(1, Ordering::Release);
+        }
     }
 
-    /// Silence where nothing was played.
+    /// Silence where nothing was played, and all of it when the time jumps meanwhile.
     pub fn read(&self, start: u64, samples: &mut [f32], writer_running: bool) {
+        let seq = self.seq.load(Ordering::Acquire);
+        if seq % 2 == 1 {
+            samples.fill(0.0);
+            return;
+        }
         let end = self.end.load(Ordering::Acquire);
         let floor = self.floor.load(Ordering::Acquire);
-        let frames = (samples.len() / 2) as u64;
-        if writer_running && end > 0 && frames > 0 {
-            let read_end = start.saturating_add(frames);
-            if read_end <= end {
-                let head = (end - read_end).min(u64::from(u32::MAX)) as u32;
-                self.min_headroom.fetch_min(head, Ordering::Relaxed);
-            } else {
-                self.missed_end.fetch_max(read_end, Ordering::Relaxed);
-            }
-        }
         for (at, frame) in (start..).zip(samples.as_chunks_mut::<2>().0) {
             let held = at >= floor && at < end && at + FRAMES >= end;
             let word = if held {
@@ -97,6 +117,45 @@ impl Ring {
             frame[0] = f32::from_bits(word as u32);
             frame[1] = f32::from_bits((word >> 32) as u32);
         }
+        fence(Ordering::Acquire);
+        if self.seq.load(Ordering::Relaxed) != seq {
+            samples.fill(0.0);
+            return;
+        }
+        let frames = (samples.len() / 2) as u64;
+        if writer_running && end > 0 && frames > 0 {
+            let read_end = start.saturating_add(frames);
+            if read_end <= end {
+                let head = (end - read_end).min(u64::from(u32::MAX)) as u32;
+                self.min_headroom.fetch_min(head, Ordering::Relaxed);
+            } else {
+                self.note_miss(start.max(end), read_end);
+            }
+        }
+    }
+
+    fn note_miss(&self, start: u64, end: u64) {
+        self.missed_start.fetch_min(start, Ordering::Relaxed);
+        self.missed_end.fetch_max(end, Ordering::Release);
+    }
+
+    /// The frames missed since the last call, as start and end.
+    fn take_miss(&self) -> Option<(u64, u64)> {
+        let hi = self.missed_end.swap(0, Ordering::Acquire);
+        if hi == 0 {
+            return None;
+        }
+        // the last call may have taken the start of a miss whose end came after it: its last frame is still sure
+        let lo = self.missed_start.swap(u64::MAX, Ordering::Relaxed);
+        Some((lo.min(hi - 1), hi))
+    }
+
+    /// The stretch the last `clear` ended, once.
+    fn take_cleared(&self) -> (u64, u64) {
+        (
+            self.cleared_start.load(Ordering::Relaxed),
+            self.cleared_end.swap(0, Ordering::Relaxed),
+        )
     }
 
     /// Forgets what was played and its headroom, but not the underruns, which nobody may have seen yet.
@@ -104,10 +163,14 @@ impl Ring {
         let end = self.end.load(Ordering::Relaxed);
         let run_start = self.run_start.load(Ordering::Relaxed);
         self.end.store(0, Ordering::Release);
-        let missed = self.missed_end.swap(0, Ordering::Relaxed);
-        if missed > run_start && missed <= end {
+        let cleared = self.take_cleared();
+        if let Some(miss) = self.take_miss()
+            && (overlap(miss, (run_start, end)) || overlap(miss, cleared))
+        {
             self.underruns.fetch_add(1, Ordering::Relaxed);
         }
+        self.cleared_start.store(run_start, Ordering::Relaxed);
+        self.cleared_end.store(end, Ordering::Relaxed);
         self.min_headroom.store(u32::MAX, Ordering::Relaxed);
     }
 
@@ -122,7 +185,8 @@ impl Ring {
     pub fn reset_stats(&self) {
         self.min_headroom.store(u32::MAX, Ordering::Relaxed);
         self.underruns.store(0, Ordering::Relaxed);
-        self.missed_end.store(0, Ordering::Relaxed);
+        self.take_miss();
+        self.take_cleared();
     }
 }
 
@@ -301,6 +365,194 @@ mod tests {
         ring.write(200_000, &[0.7; 20]);
         ring.write(150_000, &[0.9; 20]);
         assert_eq!(read(&ring, 150_000, 10), [0.9; 20]);
+        assert_eq!(read(&ring, 200_000, 10), [0.0; 20]);
+    }
+
+    #[test]
+    fn a_write_back_in_time_hides_the_newer_frames() {
+        let ring = Ring::new();
+        ring.write(0, &[0.5; 64]);
+        ring.write(65_568, &[0.7; 64]);
+        ring.write(65_536, &[0.9; 20]);
+        assert_eq!(read(&ring, 65_536, 10), [0.9; 20]);
+        assert_eq!(read(&ring, 65_546, 54), [0.0; 108]);
+    }
+
+    #[test]
+    fn a_rewind_after_a_full_lap_hides_the_old_frames() {
+        let ring = Ring::new();
+        ring.write(1000, &vec![0.5; 2 * FRAMES as usize]);
+        ring.write(5000, &[0.9; 20]);
+        assert_eq!(read(&ring, 4900, 100), [0.0; 200]);
+        assert_eq!(read(&ring, 5000, 10), [0.9; 20]);
+        assert_eq!(read(&ring, 5010, 100), [0.0; 200]);
+        assert_eq!(read(&ring, 1000 + FRAMES - 10, 10), [0.0; 20]);
+    }
+
+    #[test]
+    fn a_read_while_the_time_jumps_is_silent_and_not_measured() {
+        let ring = Ring::new();
+        ring.write(0, &[0.5; 200]);
+        ring.write(100, &[0.5; 200]);
+        assert_eq!(ring.seq.load(Ordering::Relaxed), 2, "only the first jumped");
+        ring.seq.fetch_add(1, Ordering::Relaxed);
+        for start in [150, 195] {
+            let mut out = [9.0; 20];
+            ring.read(start, &mut out, true);
+            assert_eq!(out, [0.0; 20]);
+        }
+        assert_eq!(ring.stats(), (u32::MAX, 0));
+        assert_eq!(ring.take_miss(), None);
+    }
+
+    #[test]
+    fn a_read_never_mixes_stretches() {
+        use std::time::{Duration, Instant};
+        const BLOCK: u64 = 16;
+        const BLOCKS: u64 = 16;
+        // in the same slots, so each jump, a lap on or back, overwrites what the last stretch left
+        let start_of = |tag: u64| tag % 2 * 2 * FRAMES;
+        let ring = Ring::new();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for tag in 1.. {
+                    if done.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    for block in 0..BLOCKS {
+                        let samples = [tag as f32; 2 * BLOCK as usize];
+                        ring.write(start_of(tag) + block * BLOCK, &samples);
+                    }
+                }
+            });
+            let t = Instant::now();
+            let (mut heard, mut mixed) = (0, None);
+            while mixed.is_none()
+                && (t.elapsed() < Duration::from_millis(50)
+                    || heard == 0 && t.elapsed() < Duration::from_secs(5))
+            {
+                for side in [0, 1] {
+                    let out = read(&ring, start_of(side), (BLOCK * BLOCKS) as usize);
+                    let mut tags = out.iter().filter(|&&v| v != 0.0);
+                    if let Some(&first) = tags.next() {
+                        heard += 1;
+                        if first as u64 % 2 != side || tags.any(|&v| v != first) {
+                            mixed = Some(out);
+                        }
+                    }
+                }
+            }
+            // before the asserts, or a failed one would wait for the writer forever
+            done.store(true, Ordering::Relaxed);
+            assert_eq!(mixed, None);
+            assert!(heard > 0);
+        });
+    }
+
+    #[test]
+    fn a_miss_next_to_what_was_written_is_no_underrun() {
+        // it ends where the stretch starts
+        let ring = Ring::new();
+        ring.write(2000, &[0.5; 256]);
+        ring.note_miss(1990, 2000);
+        ring.clear();
+        assert_eq!(ring.stats(), (u32::MAX, 0));
+        // it starts where a write after a jump ends, or goes a lap past its start
+        for (lo, hi) in [(100, 110), (10, FRAMES)] {
+            let ring = Ring::new();
+            ring.note_miss(lo, hi);
+            ring.write(0, &[0.5; 200]);
+            assert_eq!(ring.stats(), (u32::MAX, 0), "{lo}..{hi}");
+        }
+    }
+
+    #[test]
+    fn a_miss_noted_between_two_clears_is_an_underrun() {
+        let ring = Ring::new();
+        ring.write(1000, &[0.5; 256]);
+        ring.clear();
+        ring.note_miss(1000, 1064);
+        ring.clear();
+        assert_eq!(ring.stats(), (u32::MAX, 1));
+    }
+
+    #[test]
+    fn a_reset_forgets_the_cleared_stretch() {
+        let ring = Ring::new();
+        ring.write(1000, &[0.5; 256]);
+        ring.clear();
+        ring.reset_stats();
+        ring.note_miss(1000, 1064);
+        ring.write(5000, &[0.5; 256]);
+        assert_eq!(ring.stats(), (u32::MAX, 0));
+    }
+
+    #[test]
+    fn a_miss_only_partly_written_is_an_underrun_when_cleared() {
+        let ring = Ring::new();
+        ring.write(0, &[0.5; 2000]);
+        ring.write(1000, &[0.5; 64]);
+        ring.note_miss(1000, 1064);
+        ring.clear();
+        assert_eq!(ring.stats(), (u32::MAX, 1));
+    }
+
+    #[test]
+    fn a_late_miss_across_a_gap_is_an_underrun() {
+        let ring = Ring::new();
+        ring.write(1000, &[0.5; 256]);
+        ring.note_miss(1000, 1206);
+        ring.write(1256, &[0.5; 256]);
+        assert_eq!(ring.stats(), (0, 1));
+    }
+
+    #[test]
+    fn misses_in_a_row_count_from_the_first_frame() {
+        let ring = Ring::new();
+        ring.write(0, &[0.5; 2000]);
+        ring.write(1000, &[0.5; 64]);
+        ring.note_miss(1000, 1032);
+        ring.note_miss(1032, 1096);
+        ring.clear();
+        assert_eq!(ring.stats(), (u32::MAX, 1));
+    }
+
+    #[test]
+    fn a_miss_noted_after_the_clear_is_an_underrun() {
+        let ring = Ring::new();
+        ring.write(1000, &[0.5; 256]);
+        ring.clear();
+        ring.note_miss(1000, 1064);
+        ring.write(5000, &[0.5; 256]);
+        assert_eq!(ring.stats(), (u32::MAX, 1));
+        // the stretch before the clear is checked once
+        ring.note_miss(1000, 1064);
+        ring.write(5128, &[0.5; 256]);
+        assert_eq!(ring.stats(), (u32::MAX, 1));
+        // what was past its end was never written, also when the time starts over
+        ring.clear();
+        ring.note_miss(5256, 5300);
+        ring.write(0, &[0.5; 256]);
+        assert_eq!(ring.stats(), (u32::MAX, 1));
+    }
+
+    #[test]
+    fn a_reader_ahead_of_the_next_write_is_an_underrun() {
+        let ring = Ring::new();
+        ring.write(0, &[0.5; 64]);
+        ring.read(64, &mut [0.0; 128], true);
+        ring.write(32, &[0.5; 64]);
+        assert_eq!(ring.stats(), (0, 1));
+    }
+
+    #[test]
+    fn a_pause_right_after_the_end_is_no_underrun() {
+        let ring = Ring::new();
+        ring.write(0, &[0.5; 2000]);
+        ring.read(1000, &mut [0.0; 128], true);
+        ring.write(2000, &[0.5; 256]);
+        assert_eq!(ring.stats(), (u32::MAX, 0));
     }
 
     #[test]

@@ -172,9 +172,12 @@ fn flush(x: f64) -> f64 {
     if x.abs() < 1e-30 { 0.0 } else { x }
 }
 
-/// Stereo-linked peak limiter. The queues are sized in `new` and never outgrow that, so `run` doesn't allocate.
+/// Stereo-linked peak limiter. The queues are sized in `new` and never outgrow that, so neither `run` nor
+/// `set_lookahead` allocates.
 struct Limiter {
+    /// 0 while the limiter is off.
     lookahead: u64,
+    max_lookahead: usize,
     release: f64,
     frame: u64,
     delay: VecDeque<[f64; 2]>,
@@ -205,11 +208,9 @@ impl Ramp {
         }
     }
 
-    fn empty() -> Ramp {
-        Ramp {
-            gains: VecDeque::new(),
-            sum: 0.0,
-        }
+    fn reset(&mut self) {
+        self.gains.iter_mut().for_each(|g| *g = GAIN_ONE);
+        self.sum = self.gains.len() as f64 * GAIN_ONE;
     }
 
     #[inline(always)]
@@ -223,34 +224,38 @@ impl Ramp {
 
 impl Limiter {
     fn new(rate: f64, enabled: bool) -> Limiter {
-        let lookahead = lookahead_frames(rate, enabled);
-        let release = 1.0 - (-1000.0 / (RELEASE_MS * rate)).exp();
-        if lookahead == 0 {
-            return Limiter {
-                lookahead: 0,
-                release,
-                frame: 0,
-                delay: VecDeque::new(),
-                peaks: VecDeque::new(),
-                held: 1.0,
-                ramp1: Ramp::empty(),
-                ramp2: Ramp::empty(),
-            };
-        }
-        // a peak counts from the frame it enters the delay to the one it leaves
-        let window = lookahead + 1;
-        let m1 = lookahead / 2;
-        let m2 = lookahead - m1;
-        Limiter {
-            lookahead: lookahead as u64,
-            release,
+        let max_lookahead = lookahead_frames(rate, true);
+        let m1 = max_lookahead / 2;
+        let m2 = max_lookahead - m1;
+        let mut limiter = Limiter {
+            lookahead: 0,
+            max_lookahead,
+            release: 1.0 - (-1000.0 / (RELEASE_MS * rate)).exp(),
             frame: 0,
-            delay: VecDeque::from(vec![[0.0; 2]; lookahead]),
-            peaks: VecDeque::with_capacity(window),
+            delay: VecDeque::with_capacity(max_lookahead),
+            // a peak counts from the frame it enters the delay to the one it leaves
+            peaks: VecDeque::with_capacity(max_lookahead + 1),
             held: 1.0,
             ramp1: Ramp::new(m1 + 1),
             ramp2: Ramp::new(m2 + 1),
+        };
+        limiter.set_lookahead(enabled);
+        limiter
+    }
+
+    /// Switches the delay and starts it over with silence.
+    fn set_lookahead(&mut self, enabled: bool) {
+        let lookahead = if enabled { self.max_lookahead } else { 0 };
+        if self.lookahead == lookahead as u64 {
+            return;
         }
+        self.lookahead = lookahead as u64;
+        self.delay.clear();
+        self.delay.resize(lookahead, [0.0; 2]);
+        self.peaks.clear();
+        self.held = 1.0;
+        self.ramp1.reset();
+        self.ramp2.reset();
     }
 
     /// Delays `x` by the lookahead and turns it down; `amount` 0 only delays.
@@ -339,6 +344,11 @@ impl Dsp {
             (1.0, FADE_IN_MS)
         };
         self.fade.to([gain], frames(ms));
+    }
+
+    /// Switches the limiter's lookahead delay, which `set` leaves alone. Only clean while the output is faded out.
+    pub fn set_limiter_delay(&mut self, enabled: bool) {
+        self.limiter.set_lookahead(enabled);
     }
 
     /// Processes stereo frames in place.
@@ -666,14 +676,41 @@ mod tests {
         assert_eq!(limiter.peaks.len(), frames_in(LOOKAHEAD_MS, RATE) + 1);
         assert_eq!(sizes(&limiter), before);
 
-        let mut off = Limiter::new(RATE, false);
-        assert_eq!(sizes(&off), (0, 0, 0, 0));
-        for i in 0..1000 {
-            let x = [1000.0 - f64::from(i); 2];
-            off.run(x, 0.0);
-            off.run(x, 1.0);
+        // nor when it's switched, whatever it started with
+        for start in [true, false] {
+            let mut limiter = Limiter::new(RATE, start);
+            let before = sizes(&limiter);
+            for enabled in [false, true, false, true] {
+                limiter.set_lookahead(enabled);
+                assert_eq!(limiter.delay.len(), lookahead_frames(RATE, enabled));
+                for i in 0..1000 {
+                    limiter.run([1000.0 - f64::from(i); 2], 1.0);
+                }
+                assert_eq!(sizes(&limiter), before);
+            }
         }
-        assert_eq!(sizes(&off), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn a_switched_limiter_is_like_a_new_one() {
+        for enabled in [true, false] {
+            let mut switched = Limiter::new(RATE, enabled);
+            // much louder than what comes after, so anything left of it shows
+            for next in [!enabled, enabled] {
+                for x in noise(80.0, 500) {
+                    switched.run(x.map(f64::from), 1.0);
+                }
+                switched.set_lookahead(next);
+            }
+            let mut new = Limiter::new(RATE, enabled);
+            // the delay's silence would hide what is left in these
+            let ramps = |l: &Limiter| [&l.ramp1, &l.ramp2].map(|r| (r.gains.clone(), r.sum));
+            assert_eq!(ramps(&switched), ramps(&new));
+            for x in noise(2.0, 500) {
+                let x = x.map(f64::from);
+                assert_eq!(switched.run(x, 1.0), new.run(x, 1.0));
+            }
+        }
     }
 
     #[test]

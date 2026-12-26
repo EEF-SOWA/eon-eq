@@ -2,7 +2,7 @@
 //! tap or the driver's loopback, and one IOProc that reads the source, runs `Dsp` and writes the output.
 
 use crate::audio::{AudioBuffer, BUFFER_FRAME_SIZE_RANGE, SCOPE_OUTPUT, find_output, rate_of};
-use crate::driver::{self, Devices, LOOPBACK_UID, Route};
+use crate::driver::{self, Devices, LATENCY, LOOPBACK_UID, Route};
 use crate::dsp::{BlockStats, Dsp, Params, frames_in, lookahead_frames};
 use crate::eq::N_BANDS;
 use crate::spectrum::Ring;
@@ -26,7 +26,6 @@ const BUFFER_FRAME_SIZE: u32 = fourcc(b"fsiz");
 const STREAMS: u32 = fourcc(b"stm#");
 const STREAM_FORMAT: u32 = fourcc(b"sfmt");
 const STREAM_TERMINAL: u32 = fourcc(b"term");
-const LATENCY: u32 = fourcc(b"ltnc");
 const SAFETY_OFFSET: u32 = fourcc(b"saft");
 const LINEAR_PCM: u32 = fourcc(b"lpcm");
 const FLAG_IS_FLOAT: u32 = 1;
@@ -356,17 +355,31 @@ struct Callback {
     others_delay: VecDeque<f32>,
 }
 
-/// Silence for `Callback::others_delay`. Full from the start, so the callback never grows it.
+/// Silence for `Callback::others_delay`, with room for the limiter's delay even when it's off, so the callback never
+/// grows it.
 fn others_delay(others: usize, rate: f64, limiter: bool) -> VecDeque<f32> {
-    VecDeque::from(vec![0.0; others * lookahead_frames(rate, limiter)])
+    let mut delay = VecDeque::with_capacity(others * lookahead_frames(rate, true));
+    delay.resize(others * lookahead_frames(rate, limiter), 0.0);
+    delay
 }
 
 impl Callback {
+    /// Switches the limiter's delay on all channels together, so they stay aligned.
+    fn set_limiter_delay(&mut self, enabled: bool) {
+        self.dsp.set_limiter_delay(enabled);
+        let len = self.others * lookahead_frames(self.rate, enabled);
+        if self.others_delay.len() != len {
+            self.others_delay.clear();
+            self.others_delay.resize(len, 0.0);
+        }
+    }
+
     /// # Safety
     /// As for `samples`, for each buffer of both.
     unsafe fn run(&mut self, input: &[AudioBuffer], output: &[AudioBuffer]) {
         let start = self.shared.now();
         if let Some(p) = self.shared.params.read(&mut self.seen) {
+            self.set_limiter_delay(p.limiter);
             self.dsp.set(&p);
         }
         let analyze = self.shared.analyze.load(Ordering::Relaxed);
@@ -529,6 +542,33 @@ fn safe_advance(extra_input: u32, min_headroom: u32, margin: u32) -> u32 {
         .min(MAX_ADVANCE)
 }
 
+/// `want` within what the output takes and then the aggregate, which can have a higher minimum than the output it
+/// follows. Both are an AudioValueRange: minimum, maximum.
+fn clamp_buffer(want: u32, output: [f64; 2], aggregate: Option<[f64; 2]>) -> u32 {
+    [Some(output), aggregate]
+        .into_iter()
+        .flatten()
+        .fold(want, |buffer, [min, max]| {
+            buffer.min(max as u32).max(min as u32)
+        })
+}
+
+/// The buffer the callback got, or the one asked for when it hasn't run.
+fn effective_buffer(actual: u32, asked: u32) -> u32 {
+    if actual == 0 { asked } else { actual }
+}
+
+/// `fixed` is what the devices add.
+fn total_latency(buffer: u32, fixed: u32, rate: u32, limiter: bool) -> u32 {
+    2 * buffer + fixed + lookahead_frames(rate.into(), limiter) as u32
+}
+
+/// `latency` with the limiter's delay as `from` switched to `to`.
+fn switched_latency(latency: u32, rate: u32, from: bool, to: bool) -> u32 {
+    let lookahead = |limiter| lookahead_frames(rate.into(), limiter) as u32;
+    latency - lookahead(from) + lookahead(to)
+}
+
 /// Frames from playing into the driver to the speaker: the output's own latency, two buffers, the aggregate's
 /// offsets and the limiter's lookahead. Within 1 ms of what was measured.
 fn reported_latency(
@@ -541,11 +581,11 @@ fn reported_latency(
     let stream = get_ids(output, STREAMS, SCOPE_OUTPUT)
         .first()
         .map_or(0, |&s| property_frames(s, LATENCY, SCOPE_GLOBAL));
-    let ours = 2 * buffer
-        + aggregate_input_offset(aggregate)
+    let fixed = aggregate_input_offset(aggregate)
         + property_frames(aggregate, SAFETY_OFFSET, SCOPE_OUTPUT)
-        + lookahead_frames(rate.into(), limiter) as u32;
-    ours + stream + property_frames(output, LATENCY, SCOPE_OUTPUT)
+        + stream
+        + property_frames(output, LATENCY, SCOPE_OUTPUT);
+    total_latency(buffer, fixed, rate, limiter)
 }
 
 /// Where the sound comes from, with the aggregate that reads it.
@@ -592,6 +632,8 @@ impl Drop for GiveBack {
 /// goes last.
 pub struct NativeIo {
     route: Option<Route>,
+    /// What `route` reports without an advance and the limiter's delay.
+    dry_latency: u32,
     _io: IoProcGuard,
     _overloads: ListenerGuard,
     source: Source,
@@ -662,11 +704,8 @@ impl NativeIo {
             }
         }
         let uid = get_string(output, DEVICE_UID).ok_or("The output device has no UID")?;
-        // AudioValueRange: minimum, maximum
-        let [min, max] = get::<[f64; 2]>(output, BUFFER_FRAME_SIZE_RANGE, SCOPE_OUTPUT)
-            .map_err(|_| "Couldn't read the output device's buffer sizes")?
-            .map(|frames| frames as u32);
-        let mut buffer = buffer.min(max).max(min);
+        let output_range = get::<[f64; 2]>(output, BUFFER_FRAME_SIZE_RANGE, SCOPE_OUTPUT)
+            .map_err(|_| "Couldn't read the output device's buffer sizes")?;
         let own_inputs =
             streams(output, SCOPE_INPUT).ok_or("Couldn't read the output's streams")?;
 
@@ -709,11 +748,8 @@ impl NativeIo {
         {
             return Err("The output device needs two Float32 channels".into());
         }
-        // the aggregate can have a higher minimum than the output it follows
-        if let Ok([min, max]) = get::<[f64; 2]>(device, BUFFER_FRAME_SIZE_RANGE, SCOPE_OUTPUT) {
-            let [min, max] = [min as u32, max as u32];
-            buffer = buffer.min(max).max(min);
-        }
+        let aggregate_range = get(device, BUFFER_FRAME_SIZE_RANGE, SCOPE_OUTPUT).ok();
+        let buffer = clamp_buffer(buffer, output_range, aggregate_range);
         set(device, BUFFER_FRAME_SIZE, &buffer, "set the buffer size")?;
 
         ring.set_rate(rate);
@@ -726,7 +762,7 @@ impl NativeIo {
             seen: 0,
             tap_index,
             rate: rate.into(),
-            scratch: vec![[0.0; 2]; max.max(buffer).max(1) as usize],
+            scratch: vec![[0.0; 2]; (output_range[1] as u32).max(buffer).max(1) as usize],
             others,
             others_delay: others_delay(others, rate.into(), params.limiter),
         })));
@@ -741,7 +777,7 @@ impl NativeIo {
         io.start()?;
         // a slow start isn't a stall
         shared.last.fetch_max(shared.now(), Ordering::Relaxed);
-        let mut route = None;
+        let (mut route, mut dry_latency) = (None, 0);
         if let Source::Loopback { devices, .. } = &source {
             // devices taken again keep the last advance, which would spoil the measurement; an old driver has none
             let _ = devices.set_advance(0);
@@ -779,12 +815,10 @@ impl NativeIo {
             thread::sleep(MEASURE);
             let headroom = devices.headroom();
             drop(probe);
-            let actual_buffer = match shared.buffer.load(Ordering::Relaxed) {
-                0 => buffer,
-                actual => actual,
-            };
+            let actual_buffer = effective_buffer(shared.buffer.load(Ordering::Relaxed), buffer);
             let base_latency =
                 reported_latency(device, output, actual_buffer, rate, params.limiter);
+            dry_latency = switched_latency(base_latency, rate, params.limiter, false);
             let margin = frames_in(ADVANCE_MARGIN_MS, rate.into()) as u32;
             let mut advance = 0;
             if std::env::var_os("EONEQ_NO_ADVANCE").is_none()
@@ -807,6 +841,7 @@ impl NativeIo {
         }
         Ok(NativeIo {
             route,
+            dry_latency,
             _io: io,
             _overloads: overloads,
             source,
@@ -819,6 +854,18 @@ impl NativeIo {
         })
     }
 
+    /// Has the virtual output report the limiter's delay or no longer, for `set_params` that switch it. That stops
+    /// the output's IO for a moment, so this waits for it: the sound must not fade in again before.
+    pub fn report_limiter_delay(&self, enabled: bool) {
+        if let Some(route) = &self.route {
+            let base_latency = switched_latency(self.dry_latency, self.rate, false, enabled);
+            let target = route.set_base_latency(base_latency);
+            // `sync_route` goes on asking when it takes longer
+            settles(|| route.reported_latency() == Some(target));
+        }
+    }
+
+    /// Switching the limiter also switches its delay, which only stays unheard once the output has faded out.
     pub fn set_params(&self, params: &Params) {
         // the only writer: IoProcGuard's raw pointer keeps NativeIo from being Sync
         self.shared.params.write(params);
@@ -1109,6 +1156,75 @@ mod tests {
                 assert_eq!(heard, [AT + delay], "channel {ch}, limiter {limiter}");
             }
             assert_eq!(cb.others_delay.capacity(), capacity);
+        }
+    }
+
+    #[test]
+    fn native_callback_switches_the_limiter_unheard_while_muted() {
+        const AT: usize = 100;
+        let set = |limiter, mute| Params::new(&[], 0.0, limiter, mute, 48000.0);
+        for last in [true, false] {
+            let mut cb = callback(0, 7);
+            cb.dsp = Dsp::new(48000.0, &set(true, true));
+            (cb.others, cb.others_delay) = (2, others_delay(2, 48000.0, true));
+            let capacity = cb.others_delay.capacity();
+            for limiter in [true, false, true, last] {
+                cb.shared.params.write(&set(limiter, true));
+                let (mut tap, mut out) = ([0.5f32; 4 * 128], [9.0f32; 4 * 128]);
+                // SAFETY: the buffers point at the live arrays, here and below
+                unsafe { cb.run(&[buffer(4, &mut tap)], &[buffer(4, &mut out)]) };
+                assert_eq!(out, [0.0; 4 * 128]);
+                assert_eq!(cb.others_delay.len(), if limiter { 48 } else { 0 });
+                assert_eq!(cb.others_delay.capacity(), capacity);
+            }
+            // what the delay held is gone or silent, then all channels come together
+            unsafe {
+                let (mut tap, mut out) = ([0.0f32; 4 * 128], [9.0f32; 4 * 128]);
+                cb.run(&[buffer(4, &mut tap)], &[buffer(4, &mut out)]);
+            }
+            cb.shared.params.write(&set(last, false));
+            let (mut tap, mut out) = ([0.0f32; 4 * 256], [9.0f32; 4 * 256]);
+            tap[4 * AT..][..4].fill(0.5);
+            unsafe { cb.run(&[buffer(4, &mut tap)], &[buffer(4, &mut out)]) };
+            let delay = if last { 24 } else { 0 };
+            for ch in 0..4 {
+                let heard: Vec<usize> = (0..256).filter(|f| out[4 * f + ch] != 0.0).collect();
+                assert_eq!(heard, [AT + delay], "channel {ch}, limiter {last}");
+            }
+        }
+    }
+
+    #[test]
+    fn native_buffer_fits_the_output_and_the_aggregate() {
+        let output = [15.0, 4096.0];
+        assert_eq!(clamp_buffer(16, output, None), 16);
+        assert_eq!(clamp_buffer(16, output, Some([32.0, 4096.0])), 32);
+        assert_eq!(clamp_buffer(16, output, Some([64.0, 4096.0])), 64);
+        assert_eq!(clamp_buffer(16, [32.0, 4096.0], None), 32);
+        assert_eq!(clamp_buffer(16, [32.0, 4096.0], Some([64.0, 4096.0])), 64);
+        assert_eq!(clamp_buffer(8192, output, Some([32.0, 2048.0])), 2048);
+    }
+
+    #[test]
+    fn native_latency_counts_the_real_buffer_and_the_limiter() {
+        assert_eq!(effective_buffer(64, 16), 64);
+        assert_eq!(effective_buffer(0, 16), 16);
+        let latency =
+            |actual, limiter| total_latency(effective_buffer(actual, 16), 300, 48000, limiter);
+        assert_eq!(latency(64, false), 428);
+        assert_eq!(latency(0, false), 332);
+        assert_eq!(latency(64, true) - latency(64, false), 24);
+    }
+
+    #[test]
+    fn native_latency_follows_the_limiter_without_drift() {
+        for (start, base) in [(true, 452), (false, 428)] {
+            let dry = switched_latency(base, 48000, start, false);
+            assert_eq!(dry, 428);
+            for (limiter, want) in [(true, 452), (false, 428), (true, 452), (true, 452)] {
+                assert_eq!(switched_latency(dry, 48000, false, limiter), want);
+                assert_eq!(total_latency(64, 300, 48000, limiter), want);
+            }
         }
     }
 

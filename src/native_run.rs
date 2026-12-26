@@ -50,6 +50,8 @@ struct Live {
 struct Runner {
     sh: Shared,
     mute: bool,
+    /// When `mute` was last switched on.
+    muted_at: Instant,
     exclude_call_apps: bool,
     /// What should be playing; None after Stop.
     wanted: Option<NativeConfig>,
@@ -81,8 +83,7 @@ fn dbfs(v: f32) -> f32 {
 /// Whether `new` needs other devices or buffers than `old`, which runs at `rate`; anything else only changes
 /// parameters.
 fn needs_restart(old: &NativeConfig, new: &NativeConfig, rate: u32) -> bool {
-    (&old.output, old.buffer, old.low_latency, old.limiter)
-        != (&new.output, new.buffer, new.low_latency, new.limiter)
+    (&old.output, old.buffer, old.low_latency) != (&new.output, new.buffer, new.low_latency)
         || (new.rate != old.rate && new.rate != rate)
 }
 
@@ -128,24 +129,37 @@ impl Runner {
         }
     }
 
+    /// Returns once the live engine is silent, which it may already be. It stays open and `wanted`'s next parameters
+    /// fade it in again.
+    fn fade_out(&self) {
+        let (Some(c), Some(l)) = (&self.wanted, &self.live) else {
+            return;
+        };
+        if !self.mute {
+            l.io.set_params(&Params {
+                mute: true,
+                ..self.params(c, l.rate)
+            });
+        }
+        // the callback only sees it at its next buffer, and that one still has to play
+        let buffers = 2 * u64::from(l.io.buffer()) * 1000 / u64::from(l.rate.max(1));
+        let fade = FADE + Duration::from_millis(buffers);
+        thread::sleep(fade_left(fade, self.mute.then(|| self.muted_at.elapsed())));
+    }
+
     /// Fades out and lets the tapped apps play straight to the output again.
     fn close(&mut self) {
+        let restarted = tap::COREAUDIO_RESTARTED.load(Ordering::SeqCst);
+        let healthy = |l: &Live| !restarted && l.io.health() == Health::Running;
+        let fades = self.live.as_ref().is_some_and(healthy);
+        if fades && !self.mute {
+            self.fade_out();
+        }
         if let Some(l) = self.live.take() {
-            if tap::COREAUDIO_RESTARTED.load(Ordering::SeqCst) {
+            if restarted {
                 l.io.forget();
-            } else if l.io.health() != Health::Running {
+            } else if !fades {
                 l.io.abandon();
-            } else if let Some(c) = &self.wanted
-                && !self.mute
-            {
-                let muted = Params {
-                    mute: true,
-                    ..self.params(c, l.rate)
-                };
-                l.io.set_params(&muted);
-                // the callback only sees it at its next buffer, and that one still has to play
-                let buffers = 2 * u64::from(l.io.buffer()) * 1000 / u64::from(l.rate.max(1));
-                thread::sleep(FADE + Duration::from_millis(buffers));
             }
         }
         self.sh.status.lock().unwrap().low_latency = "";
@@ -307,11 +321,20 @@ impl Runner {
             (Some(l), Some(old)) => !needs_restart(old, &c, l.rate),
             _ => false,
         };
+        let limiter = c.limiter;
+        let switched = keep
+            && self
+                .wanted
+                .as_ref()
+                .is_some_and(|old| old.limiter != limiter);
         let live = self.live.as_ref().map(|l| l.rate);
         let kept = kept_rate(self.wanted.as_ref().zip(live), &c);
         let rate = kept.unwrap_or(c.rate);
         if !keep {
             self.close();
+        } else if switched {
+            // reopening it instead would let the sound out while muted
+            self.fade_out();
         }
         self.retry = RETRY;
         self.wanted = Some(c);
@@ -320,6 +343,9 @@ impl Runner {
             (self.asleep_before, self.force_rate) = (false, kept.is_none());
         }
         if keep {
+            if switched && let Some(l) = &self.live {
+                l.io.report_limiter_delay(limiter);
+            }
             self.push_params();
             return Ok(());
         }
@@ -439,6 +465,11 @@ impl Runner {
     }
 }
 
+/// What is left of a `fade` that began `ago`; all of it when it begins now.
+fn fade_left(fade: Duration, ago: Option<Duration>) -> Duration {
+    fade.saturating_sub(ago.unwrap_or_default())
+}
+
 /// The wait after a driver that ran for `ran` failed; `next` is what the last failure left.
 fn driver_wait(next: Duration, ran: Duration) -> Duration {
     if ran >= DRIVER_PROVEN {
@@ -473,6 +504,7 @@ pub fn run(rx: Receiver<Cmd>, sh: Shared, mute: bool, exclude_call_apps: bool) {
     let mut r = Runner {
         sh,
         mute,
+        muted_at: Instant::now(),
         exclude_call_apps,
         wanted: None,
         live: None,
@@ -517,6 +549,9 @@ pub fn run(rx: Receiver<Cmd>, sh: Shared, mute: bool, exclude_call_apps: bool) {
                     Ok(())
                 }
                 Cmd::Mute(m) => {
+                    if m && !r.mute {
+                        r.muted_at = Instant::now();
+                    }
                     r.mute = m;
                     r.push_params();
                     Ok(())
@@ -606,7 +641,8 @@ mod tests {
             needs_restart(&a, &b, 96000)
         };
         assert!(!edit(|c| c.preamp = -6.0));
-        assert!(edit(|c| c.limiter = true));
+        // or the sound would get out while muted
+        assert!(!edit(|c| c.limiter = true));
         assert!(!edit(|c| c.bands = crate::eq::default_bands()));
         assert!(edit(|c| c.output = "Other".into()));
         assert!(edit(|c| c.rate = 44100));
@@ -614,6 +650,14 @@ mod tests {
         assert!(!edit(|c| c.rate = 96000));
         assert!(edit(|c| c.buffer = 64));
         assert!(edit(|c| c.low_latency = true));
+    }
+
+    #[test]
+    fn a_mute_that_is_over_needs_no_wait() {
+        assert_eq!(fade_left(FADE, None), FADE);
+        let part = Duration::from_millis(100);
+        assert_eq!(fade_left(FADE, Some(part)), FADE - part);
+        assert_eq!(fade_left(FADE, Some(FADE * 2)), Duration::ZERO);
     }
 
     #[test]
@@ -695,6 +739,7 @@ mod tests {
                 wake_ui: Default::default(),
             },
             mute: false,
+            muted_at: Instant::now(),
             exclude_call_apps: false,
             wanted: None,
             live: None,
