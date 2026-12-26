@@ -11,6 +11,8 @@ pub struct Ring {
     seq: AtomicU64,
     /// Sample time after the last frame written.
     end: AtomicU64,
+    /// Sample time after the last frame whose slot write has begun; published before slots.
+    begin: AtomicU64,
     /// Earliest sample time whose slot holds valid data in this stretch.
     floor: AtomicU64,
     /// Everything from here to `end` was written without a gap. Only the writer uses it.
@@ -39,6 +41,7 @@ impl Ring {
             frames: [const { AtomicU64::new(0) }; FRAMES as usize],
             seq: AtomicU64::new(0),
             end: AtomicU64::new(0),
+            begin: AtomicU64::new(0),
             floor: AtomicU64::new(0),
             run_start: AtomicU64::new(0),
             min_headroom: AtomicU32::new(u32::MAX),
@@ -74,6 +77,10 @@ impl Ring {
             }
         }
         if forward {
+            // publish the range before any slot it writes, so a reader that sees one of
+            // these slots also sees that its interval was reached and can drop the read
+            self.begin.store(finish, Ordering::Relaxed);
+            fence(Ordering::Release);
             // nothing played in between, so what the ring holds there is a lap old
             for at in end..start {
                 self.slot(at).store(0, Ordering::Relaxed);
@@ -84,6 +91,7 @@ impl Ring {
             self.end.store(0, Ordering::Relaxed);
             // every slot outside this write is of another stretch, so reading skips it instead of zeroing it
             self.floor.store(start, Ordering::Relaxed);
+            self.begin.store(finish, Ordering::Relaxed);
         }
         if !forward || start > end {
             self.run_start.store(start, Ordering::Relaxed);
@@ -118,7 +126,11 @@ impl Ring {
             frame[1] = f32::from_bits((word >> 32) as u32);
         }
         fence(Ordering::Acquire);
-        if self.seq.load(Ordering::Relaxed) != seq {
+        let end_after = self.end.load(Ordering::Acquire);
+        let begin_after = self.begin.load(Ordering::Acquire);
+        let seq_after = self.seq.load(Ordering::Acquire);
+        let limit = start.saturating_add(FRAMES);
+        if seq_after != seq || end_after > limit || begin_after > limit {
             samples.fill(0.0);
             return;
         }
@@ -162,7 +174,10 @@ impl Ring {
     pub fn clear(&self) {
         let end = self.end.load(Ordering::Relaxed);
         let run_start = self.run_start.load(Ordering::Relaxed);
-        self.end.store(0, Ordering::Release);
+        self.seq.fetch_add(1, Ordering::Relaxed);
+        fence(Ordering::Release);
+        self.end.store(0, Ordering::Relaxed);
+        self.begin.store(0, Ordering::Relaxed);
         let cleared = self.take_cleared();
         if let Some(miss) = self.take_miss()
             && (overlap(miss, (run_start, end)) || overlap(miss, cleared))
@@ -172,6 +187,7 @@ impl Ring {
         self.cleared_start.store(run_start, Ordering::Relaxed);
         self.cleared_end.store(end, Ordering::Relaxed);
         self.min_headroom.store(u32::MAX, Ordering::Relaxed);
+        self.seq.fetch_add(1, Ordering::Release);
     }
 
     /// The fewest frames of headroom, `u32::MAX` when unobserved, and the underruns.
@@ -193,6 +209,15 @@ impl Ring {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    struct Stop<'a>(&'a AtomicBool);
+
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
 
     fn read(ring: &Ring, start: u64, frames: usize) -> Vec<f32> {
         let mut out = vec![9.0; frames * 2];
@@ -553,6 +578,58 @@ mod tests {
         ring.read(1000, &mut [0.0; 128], true);
         ring.write(2000, &[0.5; 256]);
         assert_eq!(ring.stats(), (u32::MAX, 0));
+    }
+
+    #[test]
+    fn a_continuous_lap_during_a_read_is_silence_not_the_next_lap() {
+        use std::time::{Duration, Instant};
+        const BLOCK: u64 = 256;
+        const WINDOW: usize = 8_192;
+        let ring = Ring::new();
+        // lap 0 is 1.0, lap 1 is 2.0, and so on
+        ring.write(0, &vec![1.0; 2 * FRAMES as usize]);
+        assert_eq!(read(&ring, 0, 4), [1.0; 8]);
+        let done = AtomicBool::new(false);
+        let (mut bad, mut reads) = (None, 0);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut at = FRAMES;
+                while !done.load(Ordering::Relaxed) {
+                    let value = ((at / FRAMES) + 1) as f32;
+                    let block = [value; 2 * BLOCK as usize];
+                    for _ in 0..FRAMES / BLOCK {
+                        if done.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        ring.write(at, &block);
+                        at += BLOCK;
+                    }
+                }
+            });
+            let _stop = Stop(&done);
+            let mut out = vec![9.0; WINDOW * 2];
+            let t = Instant::now();
+            while (t.elapsed() < Duration::from_millis(100) || reads == 0)
+                && t.elapsed() < Duration::from_secs(5)
+                && bad.is_none()
+            {
+                // read just behind the writer's lagging edge so its lap overwrites recur during the read
+                let pos = ring.end.load(Ordering::Acquire);
+                let lap = pos / FRAMES;
+                if lap == 0 {
+                    continue;
+                }
+                let start = (lap - 1) * FRAMES;
+                out.fill(9.0);
+                ring.read(start, &mut out, false);
+                reads += 1;
+                if let Some(&v) = out.iter().find(|&&v| v != 0.0 && v != lap as f32) {
+                    bad = Some(v);
+                }
+            }
+        });
+        assert_eq!(bad, None);
+        assert!(reads > 0);
     }
 
     #[test]

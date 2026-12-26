@@ -35,6 +35,23 @@ fn switch_off() {
     wait_until_gone();
 }
 
+/// Installs a stack host for a test and keeps workers from using it once it is gone.
+struct HostGuard;
+
+impl HostGuard {
+    fn install(host: *mut Host) -> HostGuard {
+        HOST.store(host, Ordering::Release);
+        HostGuard
+    }
+}
+
+impl Drop for HostGuard {
+    fn drop(&mut self) {
+        HOST.store(null_mut(), Ordering::Release);
+        wait_for_workers();
+    }
+}
+
 /// `object` is a kind or an id from a list.
 fn get(object: Id, selector: &[u8; 4], scope: u32) -> Vec<u8> {
     let object = if object < 8 { id(object) } else { object };
@@ -57,6 +74,43 @@ fn get(object: Id, selector: &[u8; 4], scope: u32) -> Vec<u8> {
 fn list(object: Id, selector: &[u8; 4], scope: u32) -> Vec<u32> {
     let bytes = get(object, selector, scope);
     bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_ne_bytes(*b))
+        .collect()
+}
+
+fn get_with_qualifier(object: Id, selector: &[u8; 4], scope: u32, qualifier: &[u8]) -> Vec<u8> {
+    let object = if object < 8 { id(object) } else { object };
+    let a = at(selector, scope);
+    let q = qualifier.as_ptr().cast();
+    let qsize = qualifier.len() as u32;
+    let mut size = 0;
+    let expected = unsafe {
+        assert_eq!(get_size(null_mut(), object, 1, &a, qsize, q, &mut size), OK);
+        size
+    };
+    let mut data = vec![0u8; expected as usize];
+    let got = unsafe {
+        get_data(
+            null_mut(),
+            object,
+            1,
+            &a,
+            qsize,
+            q,
+            expected,
+            &mut size,
+            data.as_mut_ptr().cast(),
+        )
+    };
+    assert_eq!((got, size), (OK, expected));
+    data
+}
+
+fn list_with_qualifier(object: Id, selector: &[u8; 4], scope: u32, qualifier: &[u8]) -> Vec<u32> {
+    get_with_qualifier(object, selector, scope, qualifier)
         .as_chunks::<4>()
         .0
         .iter()
@@ -299,7 +353,7 @@ fn a_lost_request_can_be_repeated() {
         storage: [null(); 3],
         request_change: note,
     };
-    HOST.store(&mut host, Ordering::Release);
+    let _host = HostGuard::install(&mut host);
     let next = || rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
     for _ in 0..2 {
         assert_eq!(request_rate(96_000.0), OK);
@@ -316,7 +370,53 @@ fn a_lost_request_can_be_repeated() {
     assert_eq!(request_rate(48_000.0), OK);
     std::thread::sleep(std::time::Duration::from_millis(50));
     assert!(rx.try_recv().is_err(), "already there");
-    HOST.store(null_mut(), Ordering::Release);
+}
+
+#[test]
+fn a_delayed_change_does_not_touch_a_new_generation() {
+    static CALLS: Mutex<Vec<(Id, u64)>> = Mutex::new(Vec::new());
+    unsafe extern "C" fn record(_: *const Host, device: Id, action: u64, _: *mut c_void) -> i32 {
+        CALLS.lock().unwrap().push((device, action));
+        OK
+    }
+    unsafe extern "C" fn quiet(_: *const Host, _: Id, _: u32, _: *const Address) -> i32 {
+        OK
+    }
+    let _turn = turn();
+    let generation = GENERATION.load(Ordering::Acquire);
+    let old_generation = generation.wrapping_sub(1);
+    let mut host = Host {
+        properties_changed: quiet,
+        storage: [null(); 3],
+        request_change: record,
+    };
+    let _host = HostGuard::install(&mut host);
+    CALLS.lock().unwrap().clear();
+    deliver_change(ChangeRequest {
+        devices: &[OUT_DEVICE],
+        action: 48_000,
+        generation: old_generation,
+    });
+    assert!(CALLS.lock().unwrap().is_empty());
+    deliver_change(ChangeRequest {
+        devices: &[OUT_DEVICE],
+        action: 48_000,
+        generation,
+    });
+    assert_eq!(*CALLS.lock().unwrap(), [(id(OUT_DEVICE), 48_000)]);
+    let before = list(OUT_DEVICE, b"ltnc", SCOPE_OUTPUT);
+    assert_eq!(
+        unsafe {
+            perform_change(
+                null_mut(),
+                id_at(old_generation, OUT_DEVICE),
+                LATENCY_CHANGE | 1024,
+                null_mut(),
+            )
+        },
+        BAD_OBJECT
+    );
+    assert_eq!(list(OUT_DEVICE, b"ltnc", SCOPE_OUTPUT), before);
 }
 
 #[test]
@@ -349,6 +449,96 @@ fn every_object_answers_what_the_host_asks() {
             0
         );
     }
+    switch_off();
+}
+
+#[test]
+fn owned_objects_can_be_filtered_by_class() {
+    let _turn = turn();
+    set_active(me(), "0");
+    // unaligned qualifier bytes
+    let classes = |ids: &[u32]| {
+        let mut bytes = vec![0u8];
+        for id in ids {
+            bytes.extend(id.to_ne_bytes());
+        }
+        bytes
+    };
+    let query = |object, scope, ids: &[u32]| {
+        let bytes = classes(ids);
+        list_with_qualifier(object, b"ownd", scope, &bytes[1..])
+    };
+    let all = [id(OUT_STREAM), id(VOLUME), id(MUTE)];
+    assert_eq!(
+        list_with_qualifier(OUT_DEVICE, b"ownd", SCOPE_OUTPUT, b""),
+        all
+    );
+    assert_eq!(query(OUT_DEVICE, SCOPE_OUTPUT, &[cc(b"aobj")]), all);
+    assert_eq!(
+        query(OUT_DEVICE, SCOPE_OUTPUT, &[cc(b"astr")]),
+        [id(OUT_STREAM)]
+    );
+    assert_eq!(
+        query(OUT_DEVICE, SCOPE_OUTPUT, &[cc(b"actl")]),
+        [id(VOLUME), id(MUTE)]
+    );
+    assert_eq!(
+        query(OUT_DEVICE, SCOPE_OUTPUT, &[cc(b"levl")]),
+        [id(VOLUME)]
+    );
+    assert_eq!(query(OUT_DEVICE, SCOPE_OUTPUT, &[cc(b"togl")]), [id(MUTE)]);
+    // 8-byte qualifier of two class IDs must not be read as a pointer
+    assert_eq!(
+        query(OUT_DEVICE, SCOPE_OUTPUT, &[cc(b"astr"), cc(b"actl")]),
+        all
+    );
+    assert_eq!(query(OUT_DEVICE, SCOPE_OUTPUT, &[cc(b"nsrt")]), []);
+    assert_eq!(
+        query(PLUGIN, SCOPE_GLOBAL, &[cc(b"adev")]),
+        [id(OUT_DEVICE), id(IN_DEVICE)]
+    );
+    assert_eq!(
+        query(PLUGIN, SCOPE_GLOBAL, &[cc(b"aobj")]),
+        [id(OUT_DEVICE), id(IN_DEVICE)]
+    );
+    assert_eq!(query(PLUGIN, SCOPE_GLOBAL, &[cc(b"astr")]), []);
+    assert_eq!(
+        query(IN_DEVICE, SCOPE_INPUT, &[cc(b"astr")]),
+        [id(IN_STREAM)]
+    );
+    assert_eq!(query(IN_DEVICE, SCOPE_INPUT, &[cc(b"actl")]), []);
+    // both size and data queries agree on the filtered list
+    let bytes = classes(&[cc(b"actl")]);
+    let data = get_with_qualifier(OUT_DEVICE, b"ownd", SCOPE_OUTPUT, &bytes[1..]);
+    assert_eq!(data.len(), 8);
+    switch_off();
+}
+
+#[test]
+fn a_stale_input_call_is_silenced() {
+    let _turn = turn();
+    set_active(me(), "0");
+    let old = list(PLUGIN, b"dev#", SCOPE_GLOBAL);
+    switch_off();
+    set_active(me(), "0");
+    let mut cycle = [0f64; 28];
+    cycle[INPUT_TIME / 8] = 5000.0;
+    let mut out = [9.0f32; 128];
+    let got = unsafe {
+        do_io(
+            null_mut(),
+            old[1],
+            id(IN_STREAM),
+            1,
+            READ_INPUT,
+            64,
+            cycle.as_ptr().cast(),
+            out.as_mut_ptr().cast(),
+            null_mut(),
+        )
+    };
+    assert_eq!(got, OK);
+    assert_eq!(out, [0.0; 128]);
     switch_off();
 }
 
@@ -461,12 +651,17 @@ fn only_the_owner_advances_the_loopback() {
     cycle(OUT_DEVICE, 5000.0, &mut played);
     cycle(IN_DEVICE, 5000.0, &mut read);
     assert_eq!(read, played[200..264]);
-    // the next owner starts without it
+    // the next owner starts without it, and without the last owner's samples
     switch_off();
     set_active(me(), "0");
     assert_eq!(text(b"advn"), "0");
     cycle(IN_DEVICE, 5000.0, &mut read);
-    assert_eq!(read, played[..64]);
+    assert_eq!(read, [0.0; 64]);
+    // only once it plays its own samples are they readable
+    let mut fresh: Vec<f32> = (0..512).map(|i| i as f32 * 0.5).collect();
+    cycle(OUT_DEVICE, 5000.0, &mut fresh);
+    cycle(IN_DEVICE, 5000.0, &mut read);
+    assert_eq!(read, fresh[..64]);
     switch_off();
 }
 

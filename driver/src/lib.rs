@@ -5,10 +5,11 @@
 mod ring;
 
 use ring::Ring;
+use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 type Id = u32;
 type CfRef = *const c_void;
@@ -186,11 +187,15 @@ impl Clock {
 /// the last ones, and gives those, silent forever, to a device with the same id.
 static GENERATION: AtomicU32 = AtomicU32::new(0);
 
-fn id(kind: Id) -> Id {
+fn id_at(generation: u32, kind: Id) -> Id {
     match kind {
         PLUGIN => PLUGIN,
-        _ => GENERATION.load(Ordering::Acquire) << 3 | kind,
+        _ => generation << 3 | kind,
     }
+}
+
+fn id(kind: Id) -> Id {
+    id_at(GENERATION.load(Ordering::Acquire), kind)
 }
 
 /// 0 when there is no such object, or no longer.
@@ -235,12 +240,96 @@ fn changed(object: Id, selector: u32, scope: u32) {
     unsafe { ((*host).properties_changed)(host, id(object), 1, &address) };
 }
 
+/// Background property workers that may still call the host.
+static WORKERS: Mutex<usize> = Mutex::new(0);
+static WORKERS_DONE: Condvar = Condvar::new();
+
+fn worker_done() {
+    let mut workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+    *workers -= 1;
+    if *workers == 0 {
+        WORKERS_DONE.notify_all();
+    }
+}
+
+/// Runs `job` on one background thread, without panicking if the OS refuses a thread.
+fn spawn_worker(job: impl FnOnce() + Send + 'static) -> bool {
+    *WORKERS.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            worker_done();
+        }
+    }
+    match std::thread::Builder::new().spawn(move || {
+        let _done = Done;
+        job();
+    }) {
+        Ok(_) => true,
+        Err(_) => {
+            worker_done();
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+fn wait_for_workers() {
+    let mut workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+    while *workers > 0 {
+        workers = WORKERS_DONE
+            .wait(workers)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+static NOTIFY: Mutex<Notify> = Mutex::new(Notify {
+    pending: false,
+    active: false,
+});
+
+struct Notify {
+    pending: bool,
+    active: bool,
+}
+
 fn owner_changed() {
+    let spawn = {
+        let mut notify = NOTIFY.lock().unwrap_or_else(|e| e.into_inner());
+        notify.pending = true;
+        if notify.active {
+            false
+        } else {
+            notify.active = true;
+            true
+        }
+    };
+    if spawn && !spawn_worker(notify_owner_changed) {
+        let mut notify = NOTIFY.lock().unwrap_or_else(|e| e.into_inner());
+        notify.active = false;
+        notify.pending = false;
+    }
+}
+
+fn notify_owner_changed() {
     // the host may ask for the new list from inside the notification, which must not be inside its own call
-    std::thread::spawn(|| {
+    loop {
+        let run = {
+            let mut notify = NOTIFY.lock().unwrap_or_else(|e| e.into_inner());
+            if notify.pending {
+                notify.pending = false;
+                true
+            } else {
+                notify.active = false;
+                false
+            }
+        };
+        if !run {
+            return;
+        }
         changed(PLUGIN, cc(b"dev#"), SCOPE_GLOBAL);
         changed(PLUGIN, cc(b"ownd"), SCOPE_GLOBAL);
-    });
+    }
 }
 
 /// How long the devices stay after they were given up. The app's aggregate device goes at the same moment, and the
@@ -252,22 +341,79 @@ static LEASE: Mutex<u64> = Mutex::new(0);
 /// Process whose exit a thread waits for.
 static WATCHED: AtomicI32 = AtomicI32::new(0);
 
+#[derive(Clone, Copy)]
+struct Disown {
+    active: bool,
+    pid: i32,
+    lease: u64,
+    due: Option<Instant>,
+}
+
+static DISOWN: Mutex<Disown> = Mutex::new(Disown {
+    active: false,
+    pid: 0,
+    lease: 0,
+    due: None,
+});
+
 fn disown(pid: i32) {
-    let mut lease = LEASE.lock().unwrap();
+    let mut lease = LEASE.lock().unwrap_or_else(|e| e.into_inner());
     if STATE.owner.load(Ordering::Acquire) != pid {
         return;
     }
     *lease += 1;
     let mine = *lease;
-    std::thread::spawn(move || {
-        std::thread::sleep(LINGER);
-        let lease = LEASE.lock().unwrap();
-        if *lease == mine {
-            STATE.owner.store(0, Ordering::Release);
+    let spawn = {
+        let mut disown = DISOWN.lock().unwrap_or_else(|e| e.into_inner());
+        disown.pid = pid;
+        disown.lease = mine;
+        disown.due = Some(Instant::now() + LINGER);
+        if disown.active {
+            false
+        } else {
+            disown.active = true;
+            true
+        }
+    };
+    drop(lease);
+    if spawn && !spawn_worker(disown_worker) {
+        let mut disown = DISOWN.lock().unwrap_or_else(|e| e.into_inner());
+        disown.active = false;
+        disown.due = None;
+    }
+}
+
+fn disown_worker() {
+    loop {
+        let (pid, mine) = {
+            let mut disown = DISOWN.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(due) = disown.due else {
+                disown.active = false;
+                return;
+            };
+            let now = Instant::now();
+            if now < due {
+                let wait = due - now;
+                drop(disown);
+                std::thread::sleep(wait);
+                continue;
+            }
+            disown.due = None;
+            (disown.pid, disown.lease)
+        };
+        let gone = {
+            let lease = LEASE.lock().unwrap_or_else(|e| e.into_inner());
+            let gone = *lease == mine && STATE.owner.load(Ordering::Acquire) == pid;
+            if gone {
+                STATE.owner.store(0, Ordering::Release);
+            }
+            gone
+        };
+        if gone {
             log(c"EON EQ driver: devices gone, owner was %d (%d)", pid, 0);
             owner_changed();
         }
-    });
+    }
 }
 
 /// Starts over with devices nobody has seen yet; only while none exist.
@@ -280,8 +426,10 @@ fn new_generation() {
         running.store(0, Ordering::Relaxed);
     }
     STATE.advance.store(0, Ordering::Relaxed);
-    RING.reset_stats();
+    // a new owner must not read what the last one played, and old-generation IO is stale already
     GENERATION.fetch_add(1, Ordering::AcqRel);
+    RING.clear();
+    RING.reset_stats();
 }
 
 /// Publishes the devices, reporting a latency of `frames`, for as long as process `pid` lives. A process that can't be watched gets none, because its
@@ -344,7 +492,7 @@ fn watch(pid: i32) -> bool {
         return false;
     }
     WATCHED.store(pid, Ordering::Release);
-    std::thread::spawn(move || {
+    match std::thread::Builder::new().spawn(move || {
         let mut event = exit;
         // SAFETY: waits for the one event registered above, on a queue only this thread uses now
         unsafe {
@@ -355,22 +503,100 @@ fn watch(pid: i32) -> bool {
         }
         let _ = WATCHED.compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire);
         disown(pid);
-    });
-    true
+    }) {
+        Ok(_) => true,
+        Err(_) => {
+            let _ = WATCHED.compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire);
+            // SAFETY: the thread never took the queue
+            unsafe { close(queue) };
+            log(c"EON EQ driver: can't watch process %d (%d)", pid, queue);
+            false
+        }
+    }
 }
+
+#[derive(Clone, Copy, PartialEq)]
+struct ChangeRequest {
+    devices: &'static [Id],
+    action: u64,
+    generation: u32,
+}
+
+struct ChangeState {
+    pending: VecDeque<ChangeRequest>,
+    active: bool,
+}
+
+static CHANGES: Mutex<ChangeState> = Mutex::new(ChangeState {
+    pending: VecDeque::new(),
+    active: false,
+});
 
 /// Asks the host to stop each device and call `perform_change` with `action`.
 fn request_change(devices: &'static [Id], action: u64) {
-    // the host may answer from inside the request, which must not be inside this property call
-    std::thread::spawn(move || {
-        let host = HOST.load(Ordering::Acquire);
-        for &device in devices {
-            if !host.is_null() {
-                // SAFETY: the host interface lives as long as the plug-in
-                unsafe { ((*host).request_change)(host, id(device), action, std::ptr::null_mut()) };
-            }
+    let request = ChangeRequest {
+        devices,
+        action,
+        generation: GENERATION.load(Ordering::Acquire),
+    };
+    let spawn = {
+        let mut state = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.pending.contains(&request) {
+            state.pending.push_back(request);
         }
-    });
+        if state.active {
+            false
+        } else {
+            state.active = true;
+            true
+        }
+    };
+    if spawn && !spawn_worker(change_worker) {
+        let mut state = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+        state.active = false;
+        state.pending.clear();
+    }
+}
+
+fn change_worker() {
+    // the host may answer from inside the request, which must not be inside its own property call
+    loop {
+        let request = {
+            let mut state = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+            match state.pending.pop_front() {
+                Some(request) => request,
+                None => {
+                    state.active = false;
+                    return;
+                }
+            }
+        };
+        deliver_change(request);
+    }
+}
+
+fn deliver_change(request: ChangeRequest) {
+    if GENERATION.load(Ordering::Acquire) != request.generation {
+        return;
+    }
+    let host = HOST.load(Ordering::Acquire);
+    if host.is_null() {
+        return;
+    }
+    for &device in request.devices {
+        if GENERATION.load(Ordering::Acquire) != request.generation {
+            return;
+        }
+        // SAFETY: the host interface lives as long as the plug-in
+        unsafe {
+            ((*host).request_change)(
+                host,
+                id_at(request.generation, device),
+                request.action,
+                std::ptr::null_mut(),
+            )
+        };
+    }
 }
 
 /// Set in the action of a latency change, whose low half is the latency; other actions are a rate.
@@ -446,7 +672,71 @@ fn to_scalar(db: f32) -> f32 {
     1.0 - db.clamp(MIN_DB, 0.0) / MIN_DB
 }
 
-fn plugin_value(selector: u32, qualifier: CfRef) -> Option<Value> {
+enum Qualifier {
+    None,
+    Text(CfRef),
+    Classes(Vec<u32>),
+}
+
+/// Decodes a host qualifier by selector with alignment-safe reads.
+unsafe fn decode_qualifier(selector: u32, size: u32, qualifier: *const c_void) -> Qualifier {
+    if size == 0 || qualifier.is_null() {
+        return Qualifier::None;
+    }
+    match &selector.to_be_bytes() {
+        b"uidd" if size as usize == size_of::<CfRef>() => {
+            // SAFETY: the qualifier points to a CFStringRef
+            Qualifier::Text(unsafe { qualifier.cast::<CfRef>().read_unaligned() })
+        }
+        b"ownd" => {
+            // SAFETY: the host passes `size` readable bytes
+            let bytes =
+                unsafe { std::slice::from_raw_parts(qualifier.cast::<u8>(), size as usize) };
+            let classes: Vec<u32> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_ne_bytes(*c))
+                .collect();
+            if classes.is_empty() {
+                Qualifier::None
+            } else {
+                Qualifier::Classes(classes)
+            }
+        }
+        _ => Qualifier::None,
+    }
+}
+
+/// Whether `object` is an instance of `wanted` through its class hierarchy.
+fn class_matches(object: Id, wanted: u32) -> bool {
+    let classes: &[u32] = match object {
+        PLUGIN => &[cc(b"aplg"), cc(b"aobj")],
+        OUT_DEVICE | IN_DEVICE => &[cc(b"adev"), cc(b"aobj")],
+        OUT_STREAM | IN_STREAM => &[cc(b"astr"), cc(b"aobj")],
+        VOLUME => &[cc(b"vlme"), cc(b"levl"), cc(b"actl"), cc(b"aobj")],
+        MUTE => &[cc(b"mute"), cc(b"togl"), cc(b"actl"), cc(b"aobj")],
+        _ => &[],
+    };
+    classes.contains(&wanted)
+}
+
+fn owned_list(owned: &[Id], qualifier: &Qualifier) -> Value {
+    let filter = match qualifier {
+        Qualifier::Classes(classes) if !classes.is_empty() => Some(classes.as_slice()),
+        _ => None,
+    };
+    let bytes: Vec<u8> = owned
+        .iter()
+        .filter(|&&object| {
+            filter.is_none_or(|classes| classes.iter().any(|&wanted| class_matches(object, wanted)))
+        })
+        .flat_map(|&object| id(object).to_ne_bytes())
+        .collect();
+    Value::Bytes(bytes)
+}
+
+fn plugin_value(selector: u32, qualifier: Qualifier) -> Option<Value> {
     let devices: &[Id] = match STATE.owner.load(Ordering::Acquire) {
         0 => &[],
         _ => &[OUT_DEVICE, IN_DEVICE],
@@ -456,10 +746,15 @@ fn plugin_value(selector: u32, qualifier: CfRef) -> Option<Value> {
         b"clas" => u32s(&[cc(b"aplg")]),
         b"stdv" => u32s(&[0]),
         b"lmak" => Some(Value::Text("EON EQ")),
-        b"ownd" | b"dev#" => ids(devices),
+        b"ownd" => Some(owned_list(devices, &qualifier)),
+        b"dev#" => ids(devices),
         b"box#" | b"clk#" => u32s(&[]),
         b"uidb" => u32s(&[0]),
         b"uidd" => {
+            let qualifier = match qualifier {
+                Qualifier::Text(q) => q,
+                _ => std::ptr::null(),
+            };
             let is = |uid: &str| {
                 let s = cf_string(uid);
                 // SAFETY: two live CF objects; `s` is ours to release
@@ -506,7 +801,7 @@ fn plugin_value(selector: u32, qualifier: CfRef) -> Option<Value> {
     }
 }
 
-fn device_value(device: Id, selector: u32, scope: u32) -> Option<Value> {
+fn device_value(device: Id, selector: u32, scope: u32, qualifier: &Qualifier) -> Option<Value> {
     let i = index(device)?;
     let out = device == OUT_DEVICE;
     let stream = if out { OUT_STREAM } else { IN_STREAM };
@@ -520,11 +815,14 @@ fn device_value(device: Id, selector: u32, scope: u32) -> Option<Value> {
         b"lmak" => Some(Value::Text("EON EQ")),
         b"uid " => Some(Value::Text(if out { OUT_UID } else { IN_UID })),
         b"muid" => Some(Value::Text("dev.local.eoneq.driver")),
-        b"ownd" => match (here, out) {
-            (false, _) => u32s(&[]),
-            (true, true) => ids(&[OUT_STREAM, VOLUME, MUTE]),
-            (true, false) => ids(&[IN_STREAM]),
-        },
+        b"ownd" => Some(owned_list(
+            match (here, out) {
+                (false, _) => &[],
+                (true, true) => &[OUT_STREAM, VOLUME, MUTE],
+                (true, false) => &[IN_STREAM],
+            },
+            qualifier,
+        )),
         b"ctrl" => ids(if out { &[VOLUME, MUTE] } else { &[] }),
         b"stm#" => ids(if here {
             std::slice::from_ref(&stream)
@@ -588,10 +886,10 @@ fn control_value(control: Id, selector: u32) -> Option<Value> {
     }
 }
 
-fn value(object: Id, address: &Address, qualifier: CfRef) -> Result<Value, i32> {
+fn value(object: Id, address: &Address, qualifier: Qualifier) -> Result<Value, i32> {
     match object {
         PLUGIN => plugin_value(address.selector, qualifier),
-        OUT_DEVICE | IN_DEVICE => device_value(object, address.selector, address.scope),
+        OUT_DEVICE | IN_DEVICE => device_value(object, address.selector, address.scope, &qualifier),
         OUT_STREAM | IN_STREAM => stream_value(object, address.selector),
         VOLUME | MUTE => control_value(object, address.selector),
         _ => return Err(BAD_OBJECT),
@@ -613,7 +911,7 @@ fn settable(object: Id, selector: u32) -> bool {
 unsafe extern "C" fn has_property(_: DriverRef, object: Id, _: i32, address: *const Address) -> u8 {
     let object = kind(object);
     // SAFETY: the host passes a valid address, here and in every call below
-    value(object, unsafe { &*address }, std::ptr::null())
+    value(object, unsafe { &*address }, Qualifier::None)
         .is_ok()
         .into()
 }
@@ -627,7 +925,7 @@ unsafe extern "C" fn is_settable(
 ) -> i32 {
     let object = kind(object);
     unsafe {
-        if let Err(e) = value(object, &*address, std::ptr::null()) {
+        if let Err(e) = value(object, &*address, Qualifier::None) {
             return e;
         }
         *out = settable(object, (*address).selector).into();
@@ -640,12 +938,20 @@ unsafe extern "C" fn get_size(
     object: Id,
     _: i32,
     address: *const Address,
-    _: u32,
-    _: *const c_void,
+    qualifier_size: u32,
+    qualifier: *const c_void,
     size: *mut u32,
 ) -> i32 {
     let object = kind(object);
-    match value(object, unsafe { &*address }, std::ptr::null()) {
+    // SAFETY: the host passes a valid address and `qualifier_size` qualifier bytes
+    let (address, qualifier) = unsafe {
+        let address = &*address;
+        (
+            address,
+            decode_qualifier(address.selector, qualifier_size, qualifier),
+        )
+    };
+    match value(object, address, qualifier) {
         Ok(v) => {
             unsafe {
                 *size = match v {
@@ -671,15 +977,10 @@ unsafe extern "C" fn get_data(
     data: *mut c_void,
 ) -> i32 {
     let object = kind(object);
-    // SAFETY: `data` holds `capacity` bytes, and a CFString qualifier is passed by pointer
+    // SAFETY: `data` holds `capacity` bytes, and the host passes `qualifier_size` qualifier bytes
     unsafe {
         let selector = (*address).selector;
-        let text = qualifier_size as usize == size_of::<CfRef>() && !qualifier.is_null();
-        let q = if text {
-            *qualifier.cast::<CfRef>()
-        } else {
-            std::ptr::null()
-        };
+        let q = decode_qualifier(selector, qualifier_size, qualifier);
         if object == VOLUME && capacity >= 4 && [cc(b"lcsd"), cc(b"lcds")].contains(&selector) {
             // converted in place
             let v = data.cast::<f32>();
@@ -751,7 +1052,7 @@ unsafe extern "C" fn set_data(
     unsafe {
         let selector = (*address).selector;
         if !settable(object, selector) {
-            return value(object, &*address, std::ptr::null())
+            return value(object, &*address, Qualifier::None)
                 .err()
                 .unwrap_or(UNSUPPORTED);
         }
@@ -963,7 +1264,12 @@ unsafe extern "C" fn do_io(
 ) -> i32 {
     let device = kind(device);
     if device == 0 {
-        // the last calls for a device that is gone
+        // the last calls for a device that is gone must not replay a stale host buffer
+        if operation == READ_INPUT && !main.is_null() {
+            let len = frames as usize * 2;
+            // SAFETY: an input call's `main` holds `frames` frames of Float32 stereo
+            unsafe { std::slice::from_raw_parts_mut(main.cast::<f32>(), len).fill(0.0) };
+        }
         return OK;
     }
     if main.is_null() || !does(device, operation) {
