@@ -25,7 +25,7 @@ pub struct Usage {
     /// Host CPU ticks at the last sample.
     ticks: Option<[u32; 4]>,
     // Pre-formatted outputs updated only once per EVERY, avoiding per-frame allocations.
-    gauges: [(&'static str, String, f32); 3],
+    fills: [f32; 3],
     line: String,
     app_line: String,
 }
@@ -42,11 +42,7 @@ impl Default for Usage {
             mem_used: 0,
             mem_total: 0,
             ticks: None,
-            gauges: [
-                ("CPU", String::new(), 0.0),
-                ("RAM", String::new(), 0.0),
-                ("DSP", String::new(), 0.0),
-            ],
+            fills: [0.0; 3],
             line: String::new(),
             app_line: String::new(),
         };
@@ -107,24 +103,16 @@ impl Usage {
         let dsp_s = self.dsp.map_or_else(|| "–".into(), |d| format!("{d:.1}%"));
         self.line = format!("CPU {cpu_s} · RAM {ram_s} · DSP {dsp_s}");
         self.app_line = format!("EON EQ CPU {:.1}% · {} MB", self.cpu, self.ram >> 20);
-        self.gauges = [
-            ("CPU", cpu_s, fill(self.sys_cpu / 100.0)),
-            (
-                "RAM",
-                ram_s,
-                fill((self.mem_used as f64 / self.mem_total as f64) as f32),
-            ),
-            ("DSP", dsp_s, fill(self.dsp.unwrap_or(0.0) / 100.0)),
+        self.fills = [
+            fill(self.sys_cpu / 100.0),
+            fill((self.mem_used as f64 / self.mem_total as f64) as f32),
+            fill(self.dsp.unwrap_or(0.0) / 100.0),
         ];
     }
 
-    /// (label, text, fill 0..=1) for the whole Mac's CPU and RAM and the DSP load.
-    pub fn gauges(&self) -> &[(&'static str, String, f32); 3] {
-        &self.gauges
-    }
-
+    /// 0..=1 for the whole Mac's CPU and RAM and the DSP load.
     pub fn fills(&self) -> [f32; 3] {
-        [self.gauges[0].2, self.gauges[1].2, self.gauges[2].2]
+        self.fills
     }
 
     pub fn line(&self) -> &str {
@@ -348,10 +336,11 @@ mod tests {
         u.refresh_cache();
         assert_eq!(u.line(), "CPU 23% · RAM 11.0/16 GB · DSP 1.3%");
         assert_eq!(u.app_line(), "EON EQ CPU 2.8% · 92 MB");
-        assert_eq!(u.gauges()[1].2, 0.6875);
+        assert_eq!(u.fills()[1], 0.6875);
         u.dsp = None;
         u.refresh_cache();
-        assert_eq!(u.gauges()[2], ("DSP", "–".into(), 0.0));
-        assert_eq!(Usage::default().gauges()[1].2, 0.0);
+        assert_eq!(u.line(), "CPU 23% · RAM 11.0/16 GB · DSP –");
+        assert_eq!(u.fills()[2], 0.0);
+        assert_eq!(Usage::default().fills()[1], 0.0);
     }
 }

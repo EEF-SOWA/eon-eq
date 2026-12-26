@@ -172,20 +172,12 @@ const METER_SCALE: [(f32, &str); 8] = [
 // OUT colours: amber above -6 dBFS, red above -2 dBFS
 const ZONES: [(f32, f32, Color32); 3] = [(-60.0, -6.0, OK), (-6.0, -2.0, WARN), (-2.0, 0.0, ERR)];
 
-/// Wide enough for the band strip (EDITOR_MIN_W) inside the popover's frame.
-const POP_W: f32 = 520.0;
+/// The menu bar popover, in egui points: the EQ graph and nothing else.
+const POP_SIZE: [f32; 2] = [520.0, 240.0];
 /// Full editor size on first open, also its minimum, in screen points.
 const FULL_SIZE: [f32; 2] = [860.0, 560.0];
 /// Side of the hidden window: Metal keeps drawables of the window's size, about 15 MB for the full editor.
 const HIDDEN_SIDE: f32 = 64.0;
-/// Taller content scrolls between the status row and the footer, so the footer stays on even small screens.
-const POP_MAX_H: f32 = 680.0;
-
-/// `POP_MAX_H` screen points in egui points, so a zoomed-in popover still fits the screen.
-fn pop_max_h(zoom: f32) -> f32 {
-    (POP_MAX_H / zoom.max(0.1)).max(200.0)
-}
-
 /// The full editor's size to restore later, in screen points: `inner` (egui points) while it's `showing`, else `saved`.
 /// Smaller than `FULL_SIZE` means the window is still growing back from the hidden or popover size; the 1 pt slack is
 /// for pixel rounding.
@@ -961,8 +953,6 @@ struct Shared {
     /// Another window covers ours or it's minimized, so eframe draws nothing; read in `App::logic`.
     covered: bool,
     popover_opened_at: Option<Instant>,
-    /// Popover height that fits its content, measured every frame.
-    pop_h: f32,
     /// Where the full editor goes when it replaces the popover: centered on the popover's screen, in screen
     /// points (egui points times the zoom factor).
     full_at: Option<Rect>,
@@ -1032,7 +1022,6 @@ impl Shared {
             window_visible: true,
             covered: false,
             popover_opened_at: None,
-            pop_h: 600.0,
             full_at: None,
             saved_full_size: FULL_SIZE.into(),
         }
@@ -1377,14 +1366,14 @@ impl Shared {
                 let sc = tray::screen_of(r);
                 // egui-winit scales window positions and sizes by zoom × backing scale, so screen points are divided by zoom
                 let zoom = ctx.zoom_factor().max(0.1);
-                let (x, y) = tray::popover_at(r, sc, POP_W * zoom);
+                let (x, y) = tray::popover_at(r, sc, POP_SIZE[0] * zoom);
                 self.full_at = Some(full_rect_on(sc, self.saved_full_size));
                 for c in [
-                    V::MinInnerSize(Vec2::new(300.0, 260.0)),
+                    V::MinInnerSize(POP_SIZE.into()),
                     V::Decorations(false),
                     V::WindowLevel(egui::WindowLevel::AlwaysOnTop),
                     V::Resizable(false),
-                    V::InnerSize(Vec2::new(POP_W, self.pop_h)),
+                    V::InnerSize(POP_SIZE.into()),
                     V::OuterPosition(egui::pos2(x, y) / zoom),
                     V::Visible(true),
                     V::Minimized(false),
@@ -1396,8 +1385,6 @@ impl Shared {
                 self.window_visible = true;
                 self.ui_awake.store(true, Ordering::Relaxed);
                 self.popover_opened_at = Some(Instant::now());
-                // lists earbuds connected since the last scan in the popover's output picker
-                self.send(Cmd::RefreshDevices);
                 tray::activate_app();
             }
         }
@@ -1408,6 +1395,8 @@ impl Shared {
     fn open_full(&mut self, ctx: &egui::Context, help: bool) {
         use egui::ViewportCommand as V;
         self.show_help |= help;
+        // lists earbuds connected since the last scan in the output picker
+        self.send(Cmd::RefreshDevices);
         let zoom = ctx.zoom_factor().max(0.1);
         let min = Vec2::from(FULL_SIZE) / zoom;
         // only a popover needs the window rebuilt; an open editor keeps the size the user gave it
@@ -3152,331 +3141,21 @@ impl Shared {
         repaint(&ctx, animate, self.idle_repaint_delay());
     }
 
-    /// The compact menu bar popover: status, quick fixes, the EQ editor, meters, presets and the main toggles.
+    /// The menu bar popover: only the EQ graph. Everything else is in the icon's right-click menu and the full editor.
     fn popover_ui(&mut self, ui: &mut egui::Ui, st: &Status) {
-        let ctx = ui.ctx().clone();
         let frame = Frame::new()
-            .fill(skin().bg)
+            .fill(skin().well)
             .stroke(Stroke::new(1.0, skin().line))
-            .inner_margin(Margin::same(12));
-        let margin = frame.total_margin().sum().y;
-        let (body_h, footer_h) = egui::CentralPanel::default()
-            .frame(frame)
-            .show(ui, |ui| {
-                let footer_h = egui::Panel::bottom("pop_footer")
-                    .frame(Frame::new())
-                    .resizable(false)
-                    .show_separator_line(false)
-                    .show(ui, |ui| self.popover_footer(ui, st, &ctx))
-                    .response
-                    .rect
-                    .height();
-                let body_h = egui::CentralPanel::default()
-                    .frame(Frame::new())
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 8.0;
-                                self.popover_rows(ui, st, &ctx);
-                            })
-                            .content_size
-                            .y
-                    })
-                    .inner;
-                (body_h, footer_h)
-            })
-            .inner;
-        // the window follows the content, so warnings never push rows out of view; skipped once a button switched to Full
-        // or the popover was hidden, which must stay small
-        let want = (body_h + footer_h + margin)
-            .ceil()
-            .min(pop_max_h(ctx.zoom_factor()));
-        if self.mode == ViewMode::Popover
-            && self.window_visible
-            && (want - ctx.content_rect().height()).abs() > 1.0
-        {
-            self.pop_h = want;
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(POP_W, want)));
-        }
-    }
-
-    fn popover_rows(&mut self, ui: &mut egui::Ui, st: &Status, ctx: &egui::Context) {
-        ui.horizontal_wrapped(|ui| {
-            let (lamp, state) = engine_state(st, self.running);
-            let (r, lamp_resp) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-            lamp_resp.on_hover_text(STATE_TIP);
-            ui.painter().circle_filled(r.center(), 4.0, lamp);
-            ui.label(RichText::new(state).font(strong(14.5)).color(skin().ink))
-                .on_hover_text(STATE_TIP);
-            let mut parts: Vec<(String, Color32, &str)> = Vec::new();
-            if st.connected {
-                if let Some(rate) = st.capture_rate {
-                    let c = if rate_mismatch(rate, self.s.samplerate) {
-                        WARN
-                    } else {
-                        skin().ink_dim
-                    };
-                    parts.push((format!("{rate} Hz"), c, RATE_TIP));
-                }
-                parts.extend(latency(st).map(|(text, tip)| (text, skin().ink_dim, tip)));
-                if st.underruns > 0 {
-                    parts.push((
-                        format!("underruns {}", st.underruns),
-                        skin().ink_dim,
-                        UNDERRUN_TIP,
-                    ));
-                }
-            }
-            let mut job = egui::text::LayoutJob::default();
-            for (i, (text, color, _)) in parts.iter().enumerate() {
-                let fmt = |c| egui::TextFormat::simple(mono(11.5), c);
-                if i > 0 {
-                    job.append(" · ", 0.0, fmt(skin().ink_dim));
-                }
-                job.append(text, 0.0, fmt(*color));
-            }
-            if !job.is_empty() {
-                ui.label(job).on_hover_ui(|ui| {
-                    for (text, _, tip) in &parts {
-                        ui.label(format!("{text}: {tip}"));
-                    }
-                });
+            .inner_margin(Margin::same(6));
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            let rate = self.active_rate(st);
+            // 14 is the graph's own top and bottom margin
+            let height = (ui.available_height() - 14.0).max(60.0);
+            if self.curve(ui, height, rate) {
+                self.touch();
             }
         });
-        self.tcc_banner(ui);
-        if let Some(hint) = self.virtual_output_hint() {
-            ui.label(RichText::new(hint).small().color(WARN));
-        }
-        if let Some(e) = engine_error(st) {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(e).small().color(ERR));
-                if ui
-                    .small_button("Help")
-                    .on_hover_text("Open the quick-fix guide")
-                    .clicked()
-                {
-                    self.open_full(ctx, true);
-                }
-            });
-        }
-        self.notes(ui);
-
-        let (mut bypass, mut mute) = (false, false);
-        ui.columns(2, |c| {
-            let size = Vec2::new(c[0].available_width(), 34.0);
-            bypass = c[0]
-                .vertical_centered_justified(|ui| ui.add(eq_button(self.s.bypass, size)))
-                .inner
-                .on_hover_text(EQ_TIP)
-                .clicked();
-            let m = mute_button(self.s.mute, size);
-            mute = c[1]
-                .vertical_centered_justified(|ui| ui.add(m))
-                .inner
-                .on_hover_text(MUTE_TIP)
-                .clicked();
-        });
-        if bypass {
-            self.toggle_bypass();
-        }
-        if mute {
-            self.toggle_mute();
-        }
-
-        let names: Vec<String> = self.s.presets.keys().cloned().collect();
-        if names.is_empty() {
-            ui.label(
-                RichText::new("No presets yet — save one in Full EQ")
-                    .small()
-                    .weak(),
-            );
-        } else {
-            let modified = self.s.preset_modified();
-            let mut pick = None;
-            ui.horizontal_wrapped(|ui| {
-                for n in &names {
-                    let active = *n == self.s.preset;
-                    let text = if active && modified {
-                        format!("{n} *")
-                    } else {
-                        n.clone()
-                    };
-                    let mut b = egui::Button::new(RichText::new(text).color(if active {
-                        skin().accent
-                    } else {
-                        skin().ink
-                    }))
-                    .truncate();
-                    if active {
-                        b = b
-                            .fill(skin().accent_dim)
-                            .stroke(Stroke::new(1.0, skin().accent));
-                    }
-                    if ui.add(b).on_hover_text("Load this preset").clicked() {
-                        pick = Some(n.clone());
-                    }
-                }
-            });
-            if let Some(n) = pick {
-                self.load_named_preset(&n);
-            }
-        }
-
-        let rate = self.active_rate(st);
-        let curve_changed = self.curve(ui, 150.0, rate);
-        if self.band_strip(ui, rate) || curve_changed {
-            self.touch();
-        }
-
-        hmeter(
-            ui,
-            "IN",
-            &self.bars[0].0,
-            &self.bars[0].1,
-            &self.hold[0],
-            self.readout[0].0,
-        );
-        hmeter(
-            ui,
-            "OUT",
-            &self.bars[1].0,
-            &self.bars[1].1,
-            &self.hold[1],
-            self.readout[1].0,
-        );
-        self.clip_counter(ui, st);
-
-        let tip = format!("{USAGE_TIP}\n{}", self.usage.app_line());
-        ui.columns(3, |c| {
-            for (ui, (name, value, fill)) in c.iter_mut().zip(self.usage.gauges()) {
-                let fill = *fill;
-                ui.scope(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(cap(name));
-                    ui.label(
-                        RichText::new(value.as_str())
-                            .font(mono(12.5))
-                            .color(skin().ink),
-                    );
-                    let (bar, _) = ui
-                        .allocate_exact_size(Vec2::new(ui.available_width(), 2.0), Sense::hover());
-                    let lit = Rect::from_min_size(bar.min, Vec2::new(bar.width() * fill, 2.0));
-                    ui.painter().rect_filled(bar, 0.0, skin().well);
-                    ui.painter().rect_filled(
-                        lit,
-                        0.0,
-                        if fill >= 0.9 { ERR } else { skin().ink_dim },
-                    );
-                })
-                .response
-                .on_hover_text(&tip);
-            }
-        });
-
-        let current = self.s.playback.clone();
-        let (picked, choice) = ui
-            .horizontal(|ui| {
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                ui.label("Output");
-                let w = ui.available_width();
-                let mut choice = current;
-                let picked = device_combo(
-                    ui,
-                    "pop_pb",
-                    &mut choice,
-                    &st.playback_devices,
-                    w,
-                    "Real output that plays the EQ'd audio (speakers, headphones or DAC)",
-                );
-                (picked, choice)
-            })
-            .inner;
-        if picked {
-            self.pick_output(choice);
-        }
     }
-
-    /// Start/Stop, Full EQ, Troubleshooting and Quit, pinned under the scrolling rows.
-    fn popover_footer(&mut self, ui: &mut egui::Ui, st: &Status, ctx: &egui::Context) {
-        ui.separator();
-        ui.horizontal(|ui| {
-            let start =
-                egui::Button::new(RichText::new("Start").color(skin().bg)).fill(skin().accent);
-            self.start_stop(ui, st, start, egui::Button::new("Stop"));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .button("Quit")
-                    .on_hover_text("Save, stop the engine and remove the tap")
-                    .clicked()
-                {
-                    self.request_quit(ctx);
-                }
-                if ui.button("?").on_hover_text("Troubleshooting").clicked() {
-                    self.open_full(ctx, true);
-                }
-                if ui
-                    .button("Full EQ ↗")
-                    .on_hover_text("Open the full editor")
-                    .clicked()
-                {
-                    self.open_full(ctx, false);
-                }
-            });
-        });
-    }
-}
-
-/// One horizontal -60..0 dBFS bar: dim RMS, bright peak, 2 px peak-hold tick and `peak_readout`, each the max across L/R.
-fn hmeter(
-    ui: &mut egui::Ui,
-    label: &str,
-    peaks: &[f32],
-    rms: &[f32],
-    hold: &PeakHold,
-    peak_readout: f32,
-) {
-    // L/R only, like the hold tick and the readout
-    let max = |v: &[f32]| v.iter().take(2).copied().fold(-1000.0f32, f32::max);
-    let peak = max(peaks);
-    let level = max(rms).min(peak);
-    let held = hold.get(0).max(hold.get(1));
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 14.0), Sense::hover());
-    resp.on_hover_text(
-        "Max across L/R, each value on its own: dim bar RMS, bright bar Peak, tick 2 s Peak Hold, \
-         number Peak dBFS.",
-    );
-    let p = ui.painter_at(rect);
-    let bar = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 32.0, rect.top() + 2.0),
-        egui::pos2(rect.right() - 46.0, rect.bottom() - 2.0),
-    );
-    let x_of = |db: f32| bar.left() + (db.clamp(-60.0, 0.0) + 60.0) / 60.0 * bar.width();
-    p.text(
-        egui::pos2(rect.left(), rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        strong(10.5),
-        skin().ink_dim,
-    );
-    p.rect_filled(bar, 1.0, skin().well);
-    let span = |lo: f32, hi: f32| egui::Rect::from_x_y_ranges(x_of(lo)..=x_of(hi), bar.y_range());
-    fill_zones(&p, span, -60.0, level, 0.4);
-    fill_zones(&p, span, level.max(-60.0), peak, 0.9);
-    if held > -60.0 {
-        p.vline(x_of(held), bar.y_range(), Stroke::new(2.0, zone(held)));
-    }
-    // cut at the same marks as the full editor's meters
-    for (db, _) in &METER_SCALE[1..7] {
-        p.vline(x_of(*db), bar.y_range(), Stroke::new(1.0, skin().bg));
-    }
-    p.text(
-        egui::pos2(rect.right(), rect.center().y),
-        Align2::RIGHT_CENTER,
-        db_text(peak_readout),
-        mono(11.0),
-        skin().ink,
-    );
 }
 
 /// Whether a popover should be dismissed for losing focus; never within the grace period, where macOS
@@ -3794,7 +3473,7 @@ mod tests {
         };
         assert!(shows(&frame(&mut sh, &tap, FULL_SIZE), "via tap"));
         sh.mode = ViewMode::Popover;
-        frame(&mut sh, &Status::default(), [POP_W, 400.0]);
+        frame(&mut sh, &Status::default(), POP_SIZE);
     }
 
     /// Tab reaches a band's gain, which selects the band, and an arrow key moves it one 0.1 dB step.
@@ -3906,10 +3585,7 @@ mod tests {
             full_size(big, rect(Vec2::splat(HIDDEN_SIDE)), 1.0, true),
             big
         );
-        assert_eq!(
-            full_size(big, rect(Vec2::new(POP_W, 900.0)), 1.0, true),
-            big
-        );
+        assert_eq!(full_size(big, rect(POP_SIZE.into()), 1.0, true), big);
         // zoom shrinks the egui points, not the window
         for zoom in [1.5, 2.0] {
             assert_eq!(full_size(big, rect(min / zoom), zoom, true), min);
@@ -4096,14 +3772,6 @@ mod tests {
     }
 
     #[test]
-    fn popover_cap_stays_within_screen_points() {
-        assert_eq!(pop_max_h(1.0), POP_MAX_H);
-        assert!(pop_max_h(1.5) * 1.5 <= POP_MAX_H + 0.01);
-        assert_eq!(pop_max_h(4.0), 200.0);
-        assert_eq!(pop_max_h(0.0), POP_MAX_H / 0.1);
-    }
-
-    #[test]
     fn cmd_w_and_cmd_q_hide_the_window() {
         assert!(hide_shortcut(&[key(
             Key::W,
@@ -4249,10 +3917,7 @@ mod tests {
         sh.show_settings = true;
         check(&mut sh, &playing(), FULL_SIZE, &behind);
         sh.show_settings = false;
-        sh.mode = ViewMode::Popover;
-        check(&mut sh, &playing(), [POP_W, POP_MAX_H], &[]);
         // nothing to pick, undo or start yet
-        sh.mode = ViewMode::Full;
         sh.running = false;
         sh.tcc = tap::TccStatus::Unknown;
         sh.s.presets.clear();
@@ -4265,7 +3930,7 @@ mod tests {
     fn popover_graph_edits_a_band() {
         let (mut sh, st) = (shared(tuned()), playing());
         sh.mode = ViewMode::Popover;
-        let mut h = Hover::new([POP_W, POP_MAX_H]);
+        let mut h = Hover::new(POP_SIZE);
         h.frame(&mut sh, &st, vec![]);
         let out = h.frame(&mut sh, &st, vec![]);
         // the graph is drawn before the band strip, so the first "2" is the dot
