@@ -34,6 +34,12 @@ const FLAG_IS_FLOAT: u32 = 1;
 const SETTLE: Duration = Duration::from_millis(500);
 const SETTLE_POLL: Duration = Duration::from_millis(10);
 const STALL: Duration = Duration::from_secs(2);
+/// What the loopback's read-ahead leaves of the driver's headroom.
+const ADVANCE_MARGIN_MS: f64 = 1.5;
+/// Several of the driver's write cycles, to see its headroom at the lowest.
+const MEASURE: Duration = Duration::from_millis(50);
+/// The driver's own limit.
+const MAX_ADVANCE: u32 = 512;
 /// The error for an output no engine can play to, e.g. a headset in call mode.
 pub const MONO: &str = "The output device needs two channels";
 /// Errors of `start_low_latency`: the output never asked for sound, and the driver didn't deliver any.
@@ -497,19 +503,38 @@ fn tap_description(
     Ok(desc)
 }
 
+fn property_frames(id: ObjectId, selector: u32, scope: u32) -> u32 {
+    get(id, selector, scope).unwrap_or(0)
+}
+
+/// Frames the aggregate reads its input behind the time it was played.
+fn aggregate_input_offset(aggregate: ObjectId) -> u32 {
+    property_frames(aggregate, SAFETY_OFFSET, SCOPE_INPUT)
+        + 2 * property_frames(aggregate, LATENCY, SCOPE_INPUT)
+}
+
+/// How far ahead the loopback can read: no more than the aggregate lags, with `margin` frames of headroom left.
+fn safe_advance(extra_input: u32, min_headroom: u32, margin: u32) -> u32 {
+    if min_headroom == u32::MAX {
+        // nothing was observed
+        return 0;
+    }
+    extra_input
+        .min(min_headroom.saturating_sub(margin))
+        .min(MAX_ADVANCE)
+}
+
 /// Frames from playing into the driver to the speaker: the output's own latency, two buffers, the aggregate's
 /// offsets and the limiter's lookahead. Within 1 ms of what was measured.
 fn reported_latency(aggregate: ObjectId, output: ObjectId, buffer: u32, rate: u32) -> u32 {
-    let frames = |id, selector, scope| get::<u32>(id, selector, scope).unwrap_or(0);
     let stream = get_ids(output, STREAMS, SCOPE_OUTPUT)
         .first()
-        .map_or(0, |&s| frames(s, LATENCY, SCOPE_GLOBAL));
+        .map_or(0, |&s| property_frames(s, LATENCY, SCOPE_GLOBAL));
     let ours = 2 * buffer
-        + frames(aggregate, SAFETY_OFFSET, SCOPE_INPUT)
-        + frames(aggregate, SAFETY_OFFSET, SCOPE_OUTPUT)
-        + 2 * frames(aggregate, LATENCY, SCOPE_INPUT)
+        + aggregate_input_offset(aggregate)
+        + property_frames(aggregate, SAFETY_OFFSET, SCOPE_OUTPUT)
         + frames_in(LOOKAHEAD_MS, rate.into()) as u32;
-    ours + stream + frames(output, LATENCY, SCOPE_OUTPUT)
+    ours + stream + property_frames(output, LATENCY, SCOPE_OUTPUT)
 }
 
 /// Where the sound comes from, with the aggregate that reads it.
@@ -702,11 +727,8 @@ impl NativeIo {
         shared.last.fetch_max(shared.now(), Ordering::Relaxed);
         let mut route = None;
         if let Source::Loopback { devices, .. } = &source {
-            // no picture sync is worse than no EQ, so this may fail
-            let latency = reported_latency(device, output, buffer, rate);
-            let _ = devices.set_latency(latency);
-            // it stops the output's IO for a moment, which must not come after the check below
-            settles(|| get(devices.output, LATENCY, SCOPE_OUTPUT) == Ok(latency));
+            // devices taken again keep the last advance, which would spoil the measurement; an old driver has none
+            let _ = devices.set_advance(0);
             // a silent loopback would silence the Mac once apps play into it
             let mut probe = IoProcGuard::create(devices.output, probe_proc, std::ptr::null_mut())?;
             probe.start()?;
@@ -737,9 +759,28 @@ impl NativeIo {
                 std::mem::forget(callback);
                 return Err(if runs() { NO_SOUND } else { ASLEEP }.into());
             }
+            // while the probe plays: without a writer there is no headroom
+            thread::sleep(MEASURE);
+            let headroom = devices.headroom();
             drop(probe);
+            let base_latency = reported_latency(device, output, buffer, rate);
+            let margin = frames_in(ADVANCE_MARGIN_MS, rate.into()) as u32;
+            let mut advance = 0;
+            if std::env::var_os("EONEQ_NO_ADVANCE").is_none()
+                && let Some((min_headroom, ..)) = headroom
+            {
+                let want = safe_advance(aggregate_input_offset(device), min_headroom, margin);
+                if want > 0 && devices.set_advance(want).is_ok() {
+                    advance = want;
+                }
+            }
+            // no picture sync is worse than no EQ, so this may fail
+            let latency = base_latency.saturating_sub(advance);
+            let _ = devices.set_latency(latency);
+            // it stops the virtual output's IO for a moment, so it comes after the probe and before apps play
+            settles(|| get(devices.output, LATENCY, SCOPE_OUTPUT) == Ok(latency));
             // only now that it plays, so nothing is lost
-            route = Some(Route::new(devices, output, rate)?);
+            route = Some(Route::new(devices, output, rate, base_latency, advance)?);
             // `route` does it from here on
             std::mem::forget(give_back);
         }
@@ -892,6 +933,17 @@ mod tests {
         fn send<T: Send>() {}
         send::<NativeIo>();
         assert_eq!(size_of::<StreamFormat>(), 40);
+    }
+
+    #[test]
+    fn native_advance_stays_within_the_headroom() {
+        assert_eq!(safe_advance(204, u32::MAX, 72), 0);
+        assert_eq!(safe_advance(0, 204, 72), 0);
+        assert_eq!(safe_advance(204, 71, 72), 0);
+        // the BOOM
+        assert_eq!(safe_advance(204, 204, 72), 132);
+        assert_eq!(safe_advance(204, 5000, 72), 204);
+        assert_eq!(safe_advance(5000, 5000, 72), 512);
     }
 
     #[test]

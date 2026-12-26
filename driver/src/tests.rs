@@ -438,3 +438,106 @@ fn volume_converts_both_ways() {
         assert!((to_scalar(to_db(v)) - v).abs() < 1e-6);
     }
 }
+
+fn text(selector: &[u8; 4]) -> String {
+    let bytes = get(PLUGIN, selector, SCOPE_GLOBAL);
+    let s = usize::from_ne_bytes(bytes.try_into().unwrap()) as CfRef;
+    let mut out = [0u8; 64];
+    unsafe extern "C" {
+        fn CFStringGetCString(s: CfRef, to: *mut u8, size: isize, encoding: u32) -> u8;
+    }
+    unsafe {
+        assert_ne!(CFStringGetCString(s, out.as_mut_ptr(), 64, 0x0800_0100), 0);
+        CFRelease(s);
+    }
+    let text = CStr::from_bytes_until_nul(&out).unwrap();
+    text.to_str().unwrap().to_owned()
+}
+
+fn advance(pid: i32, text: &str) -> i32 {
+    let s = cf_string(text);
+    let a = at(b"advn", SCOPE_GLOBAL);
+    unsafe {
+        let data = (&raw const s).cast();
+        let got = set_data(null_mut(), PLUGIN, pid, &a, 0, null(), 8, data);
+        CFRelease(s);
+        got
+    }
+}
+
+/// One cycle of `data` at `sample` on the output or the loopback.
+fn cycle(device: Id, sample: f64, data: &mut [f32]) {
+    let (stream, operation, time) = match device {
+        OUT_DEVICE => (OUT_STREAM, WRITE_MIX, OUTPUT_TIME),
+        _ => (IN_STREAM, READ_INPUT, INPUT_TIME),
+    };
+    let mut cycle = [0f64; 28];
+    cycle[time / 8] = sample;
+    let got = unsafe {
+        do_io(
+            null_mut(),
+            id(device),
+            stream,
+            1,
+            operation,
+            data.len() as u32 / 2,
+            cycle.as_ptr().cast(),
+            data.as_mut_ptr().cast(),
+            null_mut(),
+        )
+    };
+    assert_eq!(got, OK);
+}
+
+#[test]
+fn only_the_owner_advances_the_loopback() {
+    let _turn = turn();
+    assert_eq!(advance(0, "10"), ILLEGAL);
+    assert_eq!(advance(me(), "10"), ILLEGAL);
+    set_active(me(), "0");
+    assert_eq!(advance(me() + 1, "10"), ILLEGAL);
+    assert_eq!(text(b"advn"), "0");
+    for (set, got) in [("9999", "512"), ("-5", "0"), ("100", "100")] {
+        assert_eq!(advance(me(), set), OK);
+        assert_eq!(text(b"advn"), got);
+    }
+    let mut played: Vec<f32> = (0..512).map(|i| i as f32).collect();
+    let mut read = [9.0; 64];
+    cycle(OUT_DEVICE, 5000.0, &mut played);
+    cycle(IN_DEVICE, 5000.0, &mut read);
+    assert_eq!(read, played[200..264]);
+    // the next owner starts without it
+    switch_off();
+    set_active(me(), "0");
+    assert_eq!(text(b"advn"), "0");
+    cycle(IN_DEVICE, 5000.0, &mut read);
+    assert_eq!(read, played[..64]);
+    switch_off();
+}
+
+#[test]
+fn headroom_counts_only_while_the_output_plays() {
+    let _turn = turn();
+    set_active(me(), "0");
+    assert_eq!(text(b"hdrm"), "4294967295,0,0");
+    let (mut played, mut read) = ([0.5; 512], [0.0; 64]);
+    cycle(OUT_DEVICE, 5000.0, &mut played);
+    unsafe { start_io(null_mut(), id(OUT_DEVICE), 1) };
+    // what played before the start is no measure
+    cycle(IN_DEVICE, 9000.0, &mut read);
+    assert_eq!(text(b"hdrm"), "4294967295,0,0");
+    cycle(OUT_DEVICE, 9000.0, &mut played);
+    cycle(IN_DEVICE, 9000.0, &mut read);
+    assert_eq!(text(b"hdrm"), "224,0,0");
+    assert_eq!(advance(me(), "100"), OK);
+    assert_eq!(text(b"hdrm"), "4294967295,0,100");
+    cycle(IN_DEVICE, 9000.0, &mut read);
+    assert_eq!(text(b"hdrm"), "124,0,100");
+    // past the end, which is an underrun once the output plays there after all
+    cycle(IN_DEVICE, 9200.0, &mut read);
+    assert_eq!(text(b"hdrm"), "124,0,100");
+    cycle(OUT_DEVICE, 9256.0, &mut played);
+    assert_eq!(text(b"hdrm"), "0,1,100");
+    unsafe { stop_io(null_mut(), id(OUT_DEVICE), 1) };
+    switch_off();
+}
