@@ -24,6 +24,10 @@ pub const RATES: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
 /// The driver's own property: the latency in frames to report, or empty to remove the devices.
 // 0.1.1 called it 'eqon': that driver could hang the audio server, so it must not be found
 const ACTIVE: u32 = fourcc(b"lend");
+/// Its least headroom, underruns and advance. Older drivers have neither this nor the next.
+const HEADROOM: u32 = fourcc(b"hdrm");
+/// How many frames ahead of its time the loopback reads.
+const ADVANCE: u32 = fourcc(b"advn");
 const VOLUME: u32 = fourcc(b"vmvc");
 const MUTE: u32 = fourcc(b"mute");
 const APPEAR: Duration = Duration::from_secs(2);
@@ -239,6 +243,37 @@ impl Devices {
     pub fn set_latency(&self, frames: u32) -> Result<(), String> {
         tap::set_text(self.plugin, ACTIVE, &frames.to_string())
     }
+
+    /// The fewest frames that were left after a read, `u32::MAX` when unobserved, the underruns and the advance.
+    pub fn headroom(&self) -> Option<(u32, u64, u32)> {
+        headroom(self.plugin)
+    }
+
+    /// Lets the loopback read ahead, and starts the headroom and the underruns over.
+    pub fn set_advance(&self, frames: u32) -> Result<(), String> {
+        tap::set_text(self.plugin, ADVANCE, &frames.to_string())
+    }
+}
+
+fn headroom(plugin: ObjectId) -> Option<(u32, u64, u32)> {
+    parse_headroom(&tap::get_string(plugin, HEADROOM)?)
+}
+
+/// The advance and the count of underruns to go on with, now that the driver counts `underruns`.
+fn guarded(advance: u32, last: u64, underruns: u64) -> (u32, u64) {
+    // below `last` the driver started over, as it does whenever its output starts
+    let advance = if underruns > last { 0 } else { advance };
+    (advance, underruns)
+}
+
+fn parse_headroom(text: &str) -> Option<(u32, u64, u32)> {
+    let mut parts = text.split(',');
+    let parsed = (
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    );
+    parts.next().is_none().then_some(parsed)
 }
 
 impl Drop for Devices {
@@ -342,10 +377,22 @@ pub struct Route {
     rate: u32,
     /// When `sync` first found a device at another rate.
     off_since: Cell<Option<Instant>>,
+    plugin: ObjectId,
+    /// What the output reports without an advance.
+    base_latency: u32,
+    advance: Cell<u32>,
+    last_underruns: Cell<u64>,
 }
 
 impl Route {
-    pub fn new(devices: &Devices, real: ObjectId, rate: u32) -> Result<Route, String> {
+    /// `advance` is what the loopback reads ahead, already taken off `base_latency` in what the output reports.
+    pub fn new(
+        devices: &Devices,
+        real: ObjectId,
+        rate: u32,
+        base_latency: u32,
+        advance: u32,
+    ) -> Result<Route, String> {
         let virt = devices.output;
         NO_VOLUME.store(volume(real).is_none(), Ordering::Release);
         NO_MUTE.store(mute(real).is_none(), Ordering::Release);
@@ -373,6 +420,11 @@ impl Route {
             real,
             rate,
             off_since: Cell::new(None),
+            plugin: devices.plugin,
+            base_latency,
+            advance: Cell::new(advance),
+            // `set_advance` started the count over
+            last_underruns: Cell::new(0),
         };
         route.take_over()?;
         Ok(route)
@@ -385,9 +437,30 @@ impl Route {
         Ok(())
     }
 
+    /// Gives up the advance for good once a read came before its sound.
+    fn guard_advance(&self) {
+        if self.advance.get() == 0 {
+            return;
+        }
+        let Some((_, underruns, _)) = headroom(self.plugin) else {
+            return;
+        };
+        let (advance, last) = guarded(self.advance.get(), self.last_underruns.get(), underruns);
+        if advance == 0 {
+            if tap::set_text(self.plugin, ADVANCE, "0").is_err() {
+                // tried again at the next `sync`
+                return;
+            }
+            let _ = tap::set_text(self.plugin, ACTIVE, &self.base_latency.to_string());
+        }
+        self.advance.set(advance);
+        self.last_underruns.set(last);
+    }
+
     /// Takes over the default output whenever it's the real one, and undoes a rate someone set on the virtual one.
     pub fn sync(&self) {
         let _ = self.take_over();
+        self.guard_advance();
         let echoed = {
             let mut echoes = ECHOES.lock().unwrap();
             echoes.sent.is_some() && !echoes.real_echoes(Instant::now())
@@ -518,6 +591,27 @@ mod tests {
         assert!(!echoes.real_echoes(Instant::now()));
         let level = (Some(0.5), Some(1));
         assert_eq!(echoes.without_echo(level), level);
+    }
+
+    #[test]
+    fn headroom_needs_all_three_numbers() {
+        assert_eq!(parse_headroom("204,3,132"), Some((204, 3, 132)));
+        assert_eq!(parse_headroom("4294967295,0,0"), Some((u32::MAX, 0, 0)));
+        for bad in ["", "on", "204,3", "204,3,132,1", "204,,132", "-1,0,0"] {
+            assert_eq!(parse_headroom(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_underrun_ends_the_advance() {
+        assert_eq!(guarded(132, 0, 0), (132, 0));
+        assert_eq!(guarded(132, 0, 1), (0, 1));
+        // the driver started over, and the next underrun still counts
+        assert_eq!(guarded(132, 3, 0), (132, 0));
+        assert_eq!(guarded(132, 0, 1), (0, 1));
+        // no advance to end
+        assert_eq!(guarded(0, 0, 0), (0, 0));
+        assert_eq!(guarded(0, 0, 5), (0, 5));
     }
 
     #[test]

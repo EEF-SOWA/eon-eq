@@ -1,6 +1,6 @@
 //! What apps play into the output device, for the input device to read back at the same sample times.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub const FRAMES: u64 = 65536;
 
@@ -9,6 +9,13 @@ pub struct Ring {
     frames: [AtomicU64; FRAMES as usize],
     /// Sample time after the last frame written.
     end: AtomicU64,
+    /// Fewest frames that were left after a read while the writer ran; `u32::MAX` before the first.
+    min_headroom: AtomicU32,
+    /// Writes that came after their frames were read.
+    underruns: AtomicU64,
+    /// How far reads went past `end` since the last write. Only a write into that makes it an underrun: a writer that
+    /// paused comes back later than that.
+    missed_end: AtomicU64,
 }
 
 impl Ring {
@@ -16,6 +23,9 @@ impl Ring {
         Ring {
             frames: [const { AtomicU64::new(0) }; FRAMES as usize],
             end: AtomicU64::new(0),
+            min_headroom: AtomicU32::new(u32::MAX),
+            underruns: AtomicU64::new(0),
+            missed_end: AtomicU64::new(0),
         }
     }
 
@@ -24,6 +34,11 @@ impl Ring {
     }
 
     pub fn write(&self, start: u64, samples: &[f32]) {
+        let missed = self.missed_end.swap(0, Ordering::Relaxed);
+        if missed > start && missed - start < FRAMES {
+            self.min_headroom.store(0, Ordering::Relaxed);
+            self.underruns.fetch_add(1, Ordering::Relaxed);
+        }
         // nothing played in between, so what the ring holds there is a lap old
         let end = self.end.load(Ordering::Relaxed);
         for at in end.max(start.saturating_sub(FRAMES))..start {
@@ -39,8 +54,18 @@ impl Ring {
     }
 
     /// Silence where nothing was played.
-    pub fn read(&self, start: u64, samples: &mut [f32]) {
+    pub fn read(&self, start: u64, samples: &mut [f32], writer_running: bool) {
         let end = self.end.load(Ordering::Acquire);
+        let frames = (samples.len() / 2) as u64;
+        if writer_running && end > 0 && frames > 0 {
+            let read_end = start.saturating_add(frames);
+            if read_end <= end {
+                let head = (end - read_end).min(u64::from(u32::MAX)) as u32;
+                self.min_headroom.fetch_min(head, Ordering::Relaxed);
+            } else {
+                self.missed_end.fetch_max(read_end, Ordering::Relaxed);
+            }
+        }
         for (at, frame) in (start..).zip(samples.as_chunks_mut::<2>().0) {
             let held = at < end && at + FRAMES >= end;
             let word = if held {
@@ -55,6 +80,21 @@ impl Ring {
 
     pub fn clear(&self) {
         self.end.store(0, Ordering::Release);
+        self.reset_stats();
+    }
+
+    /// The fewest frames of headroom, `u32::MAX` when unobserved, and the underruns.
+    pub fn stats(&self) -> (u32, u64) {
+        (
+            self.min_headroom.load(Ordering::Relaxed),
+            self.underruns.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn reset_stats(&self) {
+        self.min_headroom.store(u32::MAX, Ordering::Relaxed);
+        self.underruns.store(0, Ordering::Relaxed);
+        self.missed_end.store(0, Ordering::Relaxed);
     }
 }
 
@@ -64,7 +104,7 @@ mod tests {
 
     fn read(ring: &Ring, start: u64, frames: usize) -> Vec<f32> {
         let mut out = vec![9.0; frames * 2];
-        ring.read(start, &mut out);
+        ring.read(start, &mut out, false);
         out
     }
 
@@ -95,5 +135,58 @@ mod tests {
         assert_eq!(read(&ring, FRAMES + 50, 10), [0.7; 20]);
         // overwritten since
         assert_eq!(read(&ring, 40, 10), [0.0; 20]);
+    }
+
+    #[test]
+    fn headroom_is_the_least_of_all_reads() {
+        let ring = Ring::new();
+        let mut out = [0.0; 20];
+        // nothing written yet
+        ring.read(0, &mut out, true);
+        assert_eq!(ring.stats(), (u32::MAX, 0));
+        ring.write(0, &[0.5; 200]);
+        for (start, least) in [(50, 40), (70, 20), (60, 20), (90, 0)] {
+            ring.read(start, &mut out, true);
+            assert_eq!(ring.stats(), (least, 0));
+        }
+        ring.clear();
+        assert_eq!(ring.stats(), (u32::MAX, 0));
+    }
+
+    #[test]
+    fn a_write_after_its_frames_were_read_is_an_underrun() {
+        let ring = Ring::new();
+        ring.write(0, &[0.5; 2000]);
+        let mut out = [0.0; 256];
+        ring.read(950, &mut out, true);
+        assert_eq!(ring.stats(), (u32::MAX, 0));
+        ring.write(1000, &[0.5; 256]);
+        assert_eq!(ring.stats(), (0, 1));
+        // counted once
+        ring.write(1128, &[0.5; 256]);
+        assert_eq!(ring.stats(), (0, 1));
+    }
+
+    #[test]
+    fn a_pause_is_no_underrun() {
+        let ring = Ring::new();
+        let mut out = [0.0; 256];
+        ring.write(0, &[0.5; 2000]);
+        for start in [950, 1078, 1206] {
+            ring.read(start, &mut out, true);
+        }
+        assert_eq!(ring.stats(), (u32::MAX, 0));
+        // back right where the reads ended
+        ring.write(1334, &[0.5; 256]);
+        assert_eq!(ring.stats(), (u32::MAX, 0));
+        // reads after the writer stopped don't count either
+        ring.read(1400, &mut out, false);
+        ring.write(1462, &[0.5; 256]);
+        assert_eq!(ring.stats(), (u32::MAX, 0));
+        // nor does what was missed before a reset
+        ring.read(1500, &mut out, true);
+        ring.reset_stats();
+        ring.write(1590, &[0.5; 256]);
+        assert_eq!(ring.stats(), (u32::MAX, 0));
     }
 }

@@ -33,6 +33,11 @@ const IN_UID: &str = "dev.local.eoneq.loopback";
 /// On the plug-in object, a CFString: the latency in frames the output device should report, or empty to remove the
 /// devices. It was 'eqon' in 0.1.1, which could hang the audio server.
 const ACTIVE: u32 = cc(b"lend");
+/// Also there, a CFString: the ring's least headroom in frames, its underruns and the advance, with commas between.
+const HEADROOM: u32 = cc(b"hdrm");
+/// Also there, a CFString: how many frames ahead of its time the loopback reads. Only the owner sets it.
+const ADVANCE: u32 = cc(b"advn");
+const MAX_ADVANCE: u32 = 512;
 
 const SCOPE_GLOBAL: u32 = cc(b"glob");
 const SCOPE_INPUT: u32 = cc(b"inpt");
@@ -124,6 +129,7 @@ static HOST: AtomicPtr<Host> = AtomicPtr::new(std::ptr::null_mut());
 static STATE: State = State {
     owner: AtomicI32::new(0),
     latency: AtomicU32::new(0),
+    advance: AtomicU32::new(0),
     clocks: [const { Clock::new() }; 2],
     target: AtomicU32::new(48_000),
     start: AtomicU64::new(0),
@@ -136,6 +142,8 @@ struct State {
     /// Process that switched the devices on; 0 while they don't exist.
     owner: AtomicI32,
     latency: AtomicU32,
+    /// Frames the loopback reads ahead of its time.
+    advance: AtomicU32,
     /// The output's and the loopback's. Each changes only while the host has that device's IO stopped.
     clocks: [Clock; 2],
     /// The rate last asked for, which both are on their way to.
@@ -256,11 +264,7 @@ fn disown(pid: i32) {
         let lease = LEASE.lock().unwrap();
         if *lease == mine {
             STATE.owner.store(0, Ordering::Release);
-            log(
-                c"EON EQ driver: devices gone, owner was %d (%d)",
-                pid,
-                0,
-            );
+            log(c"EON EQ driver: devices gone, owner was %d (%d)", pid, 0);
             owner_changed();
         }
     });
@@ -275,6 +279,8 @@ fn new_generation() {
     for running in &STATE.running {
         running.store(0, Ordering::Relaxed);
     }
+    STATE.advance.store(0, Ordering::Relaxed);
+    RING.reset_stats();
     GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
@@ -306,6 +312,18 @@ fn own(pid: i32, frames: u32) -> i32 {
     OK
 }
 
+fn set_advance(pid: i32, frames: u32) -> i32 {
+    let _lease = LEASE.lock().unwrap();
+    if pid == 0 || STATE.owner.load(Ordering::Acquire) != pid {
+        return ILLEGAL;
+    }
+    STATE
+        .advance
+        .store(frames.min(MAX_ADVANCE), Ordering::Relaxed);
+    RING.reset_stats();
+    OK
+}
+
 /// Gives the devices up when process `pid` exits; false when that can't be known.
 fn watch(pid: i32) -> bool {
     // SAFETY: a new queue, one event in, no events out
@@ -320,11 +338,7 @@ fn watch(pid: i32) -> bool {
     };
     let none = std::ptr::null();
     if queue < 0 || unsafe { kevent(queue, &exit, 1, std::ptr::null_mut(), 0, none) } != 0 {
-        log(
-            c"EON EQ driver: can't watch process %d (%d)",
-            pid,
-            queue,
-        );
+        log(c"EON EQ driver: can't watch process %d (%d)", pid, queue);
         // SAFETY: ours or -1, which close refuses
         unsafe { close(queue) };
         return false;
@@ -384,6 +398,7 @@ fn cf_string(s: &str) -> CfRef {
 enum Value {
     Bytes(Vec<u8>),
     Text(&'static str),
+    Owned(String),
 }
 
 fn u32s(v: &[u32]) -> Option<Value> {
@@ -465,8 +480,28 @@ fn plugin_value(selector: u32, qualifier: CfRef) -> Option<Value> {
             }])
         }
         b"rsrc" => Some(Value::Text("")),
-        b"cust" => u32s(&[ACTIVE, cc(b"cfst"), 0]),
+        b"cust" => u32s(&[
+            ACTIVE,
+            cc(b"cfst"),
+            0,
+            HEADROOM,
+            cc(b"cfst"),
+            0,
+            ADVANCE,
+            cc(b"cfst"),
+            0,
+        ]),
         b"lend" => Some(Value::Text(if devices.is_empty() { "" } else { "on" })),
+        b"hdrm" => {
+            let (min_headroom, underruns) = RING.stats();
+            let advance = STATE.advance.load(Ordering::Relaxed);
+            Some(Value::Owned(format!(
+                "{min_headroom},{underruns},{advance}"
+            )))
+        }
+        b"advn" => Some(Value::Owned(
+            STATE.advance.load(Ordering::Relaxed).to_string(),
+        )),
         _ => None,
     }
 }
@@ -481,11 +516,7 @@ fn device_value(device: Id, selector: u32, scope: u32) -> Option<Value> {
         b"bcls" => u32s(&[cc(b"aobj")]),
         b"clas" => u32s(&[cc(b"adev")]),
         b"stdv" => u32s(&[PLUGIN]),
-        b"lnam" => Some(Value::Text(if out {
-            "EON EQ"
-        } else {
-            "EON EQ Loopback"
-        })),
+        b"lnam" => Some(Value::Text(if out { "EON EQ" } else { "EON EQ Loopback" })),
         b"lmak" => Some(Value::Text("EON EQ")),
         b"uid " => Some(Value::Text(if out { OUT_UID } else { IN_UID })),
         b"muid" => Some(Value::Text("dev.local.eoneq.driver")),
@@ -571,7 +602,7 @@ fn value(object: Id, address: &Address, qualifier: CfRef) -> Result<Value, i32> 
 fn settable(object: Id, selector: u32) -> bool {
     matches!(
         (object, &selector.to_be_bytes()),
-        (PLUGIN, b"lend")
+        (PLUGIN, b"lend" | b"advn")
             | (OUT_DEVICE | IN_DEVICE, b"nsrt")
             | (OUT_STREAM | IN_STREAM, b"sfmt" | b"pft ")
             | (VOLUME, b"lcsv" | b"lcdv")
@@ -619,7 +650,7 @@ unsafe extern "C" fn get_size(
             unsafe {
                 *size = match v {
                     Value::Bytes(b) => b.len() as u32,
-                    Value::Text(_) => size_of::<CfRef>() as u32,
+                    Value::Text(_) | Value::Owned(_) => size_of::<CfRef>() as u32,
                 }
             };
             OK
@@ -694,7 +725,12 @@ unsafe extern "C" fn get_data(
                 *size = size_of::<CfRef>() as u32;
                 OK
             }
-            Ok(Value::Text(_)) => BAD_SIZE,
+            Ok(Value::Owned(s)) if capacity as usize >= size_of::<CfRef>() => {
+                *data.cast::<CfRef>() = cf_string(&s);
+                *size = size_of::<CfRef>() as u32;
+                OK
+            }
+            Ok(Value::Text(_) | Value::Owned(_)) => BAD_SIZE,
             Err(e) => e,
         }
     }
@@ -730,6 +766,12 @@ unsafe extern "C" fn set_data(
         match object {
             PLUGIN => {
                 let s = *data.cast::<CfRef>();
+                if selector == ADVANCE {
+                    if s.is_null() {
+                        return ILLEGAL;
+                    }
+                    return set_advance(pid, CFStringGetIntValue(s).max(0) as u32);
+                }
                 if s.is_null() || CFStringGetLength(s) == 0 {
                     disown(pid);
                     return OK;
@@ -822,7 +864,11 @@ unsafe extern "C" fn start_io(_: DriverRef, device: Id, _: u32) -> i32 {
     let Some(i) = index(kind(device)) else {
         return BAD_OBJECT;
     };
-    STATE.running[i].fetch_add(1, Ordering::Relaxed);
+    if STATE.running[i].load(Ordering::Relaxed) == 0 && i == 0 {
+        // or reads before its first write would be measured against the end of what played last
+        RING.clear();
+    }
+    STATE.running[i].fetch_add(1, Ordering::Release);
     OK
 }
 
@@ -836,7 +882,7 @@ unsafe extern "C" fn stop_io(_: DriverRef, device: Id, _: u32) -> i32 {
         return BAD_OBJECT;
     };
     let one_less = |n: u32| n.checked_sub(1);
-    match STATE.running[i].try_update(Ordering::Relaxed, Ordering::Relaxed, one_less) {
+    match STATE.running[i].try_update(Ordering::Release, Ordering::Relaxed, one_less) {
         Ok(_) => OK,
         Err(_) => ILLEGAL,
     }
@@ -933,7 +979,13 @@ unsafe extern "C" fn do_io(
         if operation == READ_INPUT {
             let samples = std::slice::from_raw_parts_mut(main.cast(), len);
             if same_time {
-                RING.read(at(INPUT_TIME), samples);
+                let advance = u64::from(STATE.advance.load(Ordering::Relaxed));
+                let writer_running = STATE.running[0].load(Ordering::Acquire) > 0;
+                RING.read(
+                    at(INPUT_TIME).saturating_add(advance),
+                    samples,
+                    writer_running,
+                );
             } else {
                 samples.fill(0.0);
             }
