@@ -2,6 +2,8 @@
 
 **English** | [한국어](README.ko.md)
 
+<p align="center"><img src="assets/screenshots/editor.png" width="860" alt="EON EQ editor: response curve over the live spectrum, eight band columns and input/output meters"></p>
+
 A lightweight macOS 14.2+ menu bar app for system-wide 8-band parametric EQ, written in Rust. Works out of the box through macOS Core Audio Process Tap—no BlackHole or third-party loopback driver required—with an optional built-in Core Audio HAL driver (`EON EQ.driver`) for low-latency playback.
 
 ```text
@@ -22,11 +24,36 @@ The DSP signal path runs directly inside the audio callback with zero heap alloc
 - **Automatic device & sample rate tracking**: Follows macOS default output changes (checked every 2 s), adapts automatically to hardware sample rate changes, and auto-recovers after USB DAC unplugging or sleep/wake.
 - **Call app exclusion**: Automatically excludes FaceTime, Zoom, Discord, Teams, Slack, WhatsApp, Telegram, KakaoTalk, and their helper processes so echo cancellation keeps working.
 
+## A Look Around
+
+*Screenshots are rendered by the app's own UI code with sample settings and levels.*
+
+### Editor
+
+- **Header**: engine state, output sample rate, latency (low-latency mode), system CPU and RAM, and DSP load, next to **Settings**, **EQ on / Bypassed** and **Start / Stop**.
+- **Graph**: drag a numbered dot to set frequency and gain; scroll over the graph to change the selected band's Q. The amber line is the EQ curve, the dashed line is the same curve with the preamp, and the thin coloured line is the selected band alone.
+- **Analyzer**: the filled area is the sound before the EQ, the thin light line after it.
+- **Band strip**: click a number to switch the band on or off and the small curve to pick its filter type. Drag frequency, gain or Q, or double-click to type.
+- **Output section**: peak and RMS meters with a 2 s peak hold, preamp (manual or **Auto**), limiter and **Mute**. A red counter appears when samples clip.
+
+### Menu bar popover and settings
+
+<table>
+  <tr>
+    <td width="34%" valign="top"><img src="assets/screenshots/popover.png" alt="Menu bar popover: EQ and Mute buttons, presets, mini curve, meters, gauges and output picker"></td>
+    <td width="66%" valign="top"><img src="assets/screenshots/settings.png" alt="Settings window: output, sample rate, buffer, routing and startup options"></td>
+  </tr>
+  <tr>
+    <td valign="top">Left-click the menu bar icon for the everyday controls: bypass, mute, presets, levels and the output device.</td>
+    <td valign="top">Output, sample rate and buffer size, following the macOS default output, call app exclusion, low latency and startup.</td>
+  </tr>
+</table>
+
 ## Capture Modes & Latency
 
 | Mode | Driver needed | Typical added latency | Notes |
 |---|---|---|---|
-| **Low latency** (default when installed) | `EON EQ.driver` | **~4–5 ms** at 48 kHz / 64-frame buffer (~4.7 ms limiter on, ~4.2 ms off; configurable `16–4096` frames) | Virtual output with bidirectional volume/mute sync, ring headroom probing, and safe read-advance with automatic underrun fallback. |
+| **Low latency** (default when installed) | `EON EQ.driver` | **~4–6 ms** at 48 kHz / 64-frame buffer, depending on the output device (the limiter adds 0.5 ms; configurable `16–4096` frames). The header shows the current value. | Virtual output with bidirectional volume/mute sync, ring headroom probing, and safe read-advance with automatic underrun fallback. |
 | **Process Tap** (out of the box) | None | **~54 ms** at 128-frame buffer | Native macOS 14.2+ Core Audio Process Tap. Mutes source playback while reading stream 1 (channels 3+ pass through without EQ). |
 
 - In **Low latency** mode, `EON EQ` appears as the macOS output device only while processing is active. Stopping, quitting, or a crash immediately restores the physical output. Apps pinned to a specific hardware output (such as a DAW) bypass the EQ.
