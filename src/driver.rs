@@ -296,35 +296,49 @@ fn level(id: ObjectId) -> Level {
 }
 
 /// Gives an output the volume and mute in `from`, calling `before` first if they differ.
-fn set_level(from: Level, to: ObjectId, before: impl FnOnce()) {
+fn set_level(from: Level, to: ObjectId, before: impl FnOnce()) -> Result<(), String> {
     let new_volume = from.0.zip(volume(to)).filter(|&(a, b)| !same_volume(a, b));
     let new_mute = from.1.zip(mute(to)).filter(|(a, b)| a != b);
     if new_volume.is_some() || new_mute.is_some() {
         before();
     }
     if let Some((v, _)) = new_volume {
-        let _ = tap::set_in(to, VOLUME, SCOPE_OUTPUT, &v, "set the volume");
+        tap::set_in(to, VOLUME, SCOPE_OUTPUT, &v, "set the volume")?;
     }
     if let Some((m, _)) = new_mute {
-        let _ = tap::set_in(to, MUTE, SCOPE_OUTPUT, &m, "set mute");
+        tap::set_in(to, MUTE, SCOPE_OUTPUT, &m, "set mute")?;
     }
+    Ok(())
 }
 
-fn real_to_virtual(real: ObjectId, virt: ObjectId) {
+fn real_to_virtual(real: ObjectId, virt: ObjectId) -> Result<(), String> {
     let now = level(real);
     let old = level(virt);
     // first, because the echo may come before the calls below return
     ECHOES.lock().unwrap().write(now, old);
-    set_level(now, virt, || ());
+    set_level(now, virt, || ())
 }
 
 /// The real output plays at full when it has no control, so the virtual one must not show anything else.
-fn hold_full(virt: ObjectId) {
+fn hold_full(virt: ObjectId) -> Result<(), String> {
     if NO_VOLUME.load(Ordering::Acquire) && volume(virt).is_some_and(|v| v < 1.0) {
-        let _ = tap::set_in(virt, VOLUME, SCOPE_OUTPUT, &1f32, "set the volume");
+        tap::set_in(virt, VOLUME, SCOPE_OUTPUT, &1f32, "set the volume")?;
     }
     if NO_MUTE.load(Ordering::Acquire) && mute(virt) == Some(1) {
-        let _ = tap::set_in(virt, MUTE, SCOPE_OUTPUT, &0u32, "set mute");
+        tap::set_in(virt, MUTE, SCOPE_OUTPUT, &0u32, "set mute")?;
+    }
+    Ok(())
+}
+
+/// Whether the real and virtual outputs disagree on volume or mute.
+fn levels_differ(real: Level, virt: Level) -> bool {
+    real.0.zip(virt.0).is_some_and(|(a, b)| !same_volume(a, b))
+        || real.1.zip(virt.1).is_some_and(|(a, b)| a != b)
+}
+
+fn report(err: Result<(), String>) {
+    if let Err(e) = err {
+        eprintln!("EON EQ driver volume: {e}");
     }
 }
 
@@ -358,14 +372,24 @@ unsafe extern "C" fn on_volume(
             mute_changed.then(|| mute(virt)).flatten(),
         );
         let new = ECHOES.lock().unwrap().without_echo(now);
-        set_level(new, real, || {
+        report(set_level(new, real, || {
             ECHOES.lock().unwrap().sent = Some(Instant::now());
-        });
-        hold_full(virt);
+        }));
+        report(hold_full(virt));
     } else if real != 0 && id == real && !ECHOES.lock().unwrap().real_echoes(Instant::now()) {
-        real_to_virtual(real, virt);
+        report(real_to_virtual(real, virt));
     }
     0
+}
+
+/// Whether the device's rate differs from `target`; None (gone or unreadable) counts as off too.
+fn rate_off(rate: Option<u32>, target: u32) -> bool {
+    rate != Some(target)
+}
+
+/// The next `off_since`: set when `off` first turns true, kept while it stays true, cleared once fixed.
+fn off_since_next(since: Option<Instant>, off: bool, now: Instant) -> Option<Instant> {
+    off.then(|| since.unwrap_or(now))
 }
 
 /// Turns the advance off after an underrun, and asks for the latency to report until the output has it: the audio
@@ -383,11 +407,16 @@ struct AdvanceGuard {
 }
 
 impl AdvanceGuard {
+    #[cfg(test)]
     fn new(base_latency: u32, advance: u32) -> Self {
+        Self::new_pending(base_latency, advance, false)
+    }
+
+    fn new_pending(base_latency: u32, advance: u32, pending: bool) -> Self {
         AdvanceGuard {
             base_latency,
             advance,
-            pending: false,
+            pending,
             sent: None,
         }
     }
@@ -447,33 +476,44 @@ pub struct Route {
 
 impl Route {
     /// `advance` is what the loopback reads ahead, already taken off `base_latency` in what the output reports.
+    /// `latency_pending` asks the retry loop to reconcile a failed initial latency write or readback.
     pub fn new(
         devices: &Devices,
         real: ObjectId,
         rate: u32,
         base_latency: u32,
         advance: u32,
+        latency_pending: bool,
     ) -> Result<Route, String> {
         let virt = devices.output;
         NO_VOLUME.store(volume(real).is_none(), Ordering::Release);
         NO_MUTE.store(mute(real).is_none(), Ordering::Release);
         let now = level(real);
-        set_level(now, virt, || ());
+        set_level(now, virt, || ())?;
         // as if it was there already: nobody listens yet, so no echo would end the wait for it
         ECHOES.lock().unwrap().write(now, now);
-        hold_full(virt);
+        hold_full(virt)?;
         VIRTUAL.store(virt, Ordering::Release);
         REAL.store(real, Ordering::Release);
         // macOS may have picked `virt` before that, which the UI read as an output nobody hears
         tap::DEFAULT_OUTPUT_CHANGED.store(true, Ordering::Release);
-        let listeners = [virt, real]
-            .into_iter()
-            .flat_map(|id| [(id, VOLUME), (id, MUTE)])
-            // an output without the control has nothing to follow
-            .filter_map(|(id, selector)| {
-                ListenerGuard::new(id, selector, SCOPE_OUTPUT, on_volume).ok()
-            })
-            .collect();
+        let mut listeners = Vec::new();
+        for (id, selector, needed) in [
+            (virt, VOLUME, true),
+            (virt, MUTE, true),
+            (real, VOLUME, !NO_VOLUME.load(Ordering::Acquire)),
+            (real, MUTE, !NO_MUTE.load(Ordering::Acquire)),
+        ] {
+            if needed {
+                match ListenerGuard::new(id, selector, SCOPE_OUTPUT, on_volume) {
+                    Ok(guard) => listeners.push(guard),
+                    Err(e) => {
+                        forget();
+                        return Err(e);
+                    }
+                }
+            }
+        }
         let route = Route {
             _listeners: listeners,
             virt,
@@ -482,9 +522,16 @@ impl Route {
             rate,
             off_since: Cell::new(None),
             plugin: devices.plugin,
-            advance: Cell::new(AdvanceGuard::new(base_latency, advance)),
+            advance: Cell::new(AdvanceGuard::new_pending(
+                base_latency,
+                advance,
+                latency_pending,
+            )),
         };
-        route.take_over()?;
+        if let Err(e) = route.take_over() {
+            forget();
+            return Err(e);
+        }
         Ok(route)
     }
 
@@ -528,27 +575,38 @@ impl Route {
         get(self.virt, LATENCY, SCOPE_OUTPUT).ok()
     }
 
-    /// Takes over the default output whenever it's the real one, and undoes a rate someone set on the virtual one.
+    /// Takes over the default output whenever it's the real one, undoes a rate someone set on the virtual
+    /// one, and reconciles the virtual output's volume and mute with the real one.
     pub fn sync(&self) {
         let _ = self.take_over();
         self.guard_advance();
-        let echoed = {
+        let now = Instant::now();
+        let (recent_echo, echoed) = {
             let mut echoes = ECHOES.lock().unwrap();
-            echoes.sent.is_some() && !echoes.real_echoes(Instant::now())
+            let recent = echoes.sent.is_some_and(|t| now.duration_since(t) <= ECHO);
+            let expired = echoes.sent.is_some() && !echoes.real_echoes(now);
+            (recent, expired)
         };
         if echoed {
             // a change on the device itself that came during the echo
-            real_to_virtual(self.real, self.virt);
+            report(real_to_virtual(self.real, self.virt));
+        } else if !recent_echo && levels_differ(level(self.real), level(self.virt)) {
+            // a missed notification or a write that failed earlier
+            report(real_to_virtual(self.real, self.virt));
         }
+        report(hold_full(self.virt));
         let mut off = false;
         for device in [self.virt, self.loopback] {
-            if rate_of(device).is_some_and(|r| r != self.rate) {
+            let rate = rate_of(device);
+            if rate_off(rate, self.rate) {
                 off = true;
-                let _ = set_nominal_rate(device, self.rate.into());
+                if rate.is_some() {
+                    let _ = set_nominal_rate(device, self.rate.into());
+                }
             }
         }
-        let since = self.off_since.get().unwrap_or_else(Instant::now);
-        self.off_since.set(off.then_some(since));
+        self.off_since
+            .set(off_since_next(self.off_since.get(), off, now));
     }
 
     /// The two devices are silent while they run at different rates, and that didn't get fixed.
@@ -828,5 +886,44 @@ mod tests {
         assert_eq!(notified(&[at(MUTE)]), (false, true));
         assert_eq!(notified(&[at(MUTE), at(VOLUME)]), (true, true));
         assert_eq!(notified(&[]), (true, true));
+    }
+
+    #[test]
+    fn a_failed_initial_latency_write_or_readback_is_reconciled() {
+        let t = Instant::now();
+        let mut guard = AdvanceGuard::new_pending(500, 132, true);
+        assert_eq!(step(&mut guard, t, false, 500, true), ["request 368"]);
+        assert!(guard.pending);
+        assert_eq!(step(&mut guard, t, false, 368, true), NONE);
+        assert!(!guard.pending);
+        // a failed request stays pending and retries at once
+        let mut guard = AdvanceGuard::new_pending(500, 0, true);
+        for works in [false, false, true] {
+            assert_eq!(step(&mut guard, t, false, 999, works), ["request 500"]);
+            assert!(guard.pending);
+        }
+        assert_eq!(step(&mut guard, t, false, 500, true), NONE);
+        assert!(!guard.pending);
+    }
+
+    #[test]
+    fn a_missing_driver_device_counts_as_off_and_keeps_the_grace_timer() {
+        assert!(!rate_off(Some(48000), 48000));
+        assert!(rate_off(Some(44100), 48000));
+        assert!(rate_off(None, 48000));
+        let t = Instant::now();
+        let since = off_since_next(None, rate_off(None, 48000), t);
+        assert_eq!(since, Some(t));
+        let later = t + Duration::from_secs(1);
+        assert_eq!(off_since_next(since, rate_off(None, 48000), later), Some(t));
+        assert_eq!(
+            off_since_next(since, rate_off(Some(48000), 48000), later),
+            None
+        );
+        assert!(levels_differ(
+            (Some(0.5), Some(0)),
+            (Some(0.5 + SAME_VOLUME * 2.0), Some(0))
+        ));
+        assert!(!levels_differ((Some(0.5), Some(1)), (Some(0.5), Some(1))));
     }
 }

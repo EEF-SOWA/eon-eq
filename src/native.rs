@@ -9,8 +9,9 @@ use crate::spectrum::Ring;
 use crate::tap::{
     self, AggregateGuard, AggregateInput, AggregateSpec, IoProcGuard, ListenerGuard, OVERLOADS,
     ObjectId, PROCESSOR_OVERLOAD, SCOPE_GLOBAL, SCOPE_INPUT, TapDescription, TapDevice, fourcc,
-    get, get_ids, get_string, set, set_nominal_rate,
+    get, get_ids_result, get_string, set, set_nominal_rate,
 };
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -98,17 +99,42 @@ struct Stream {
     terminal: u32,
 }
 
-/// A device's streams, in the order of the IOProc's buffers.
-fn streams(device: ObjectId, scope: u32) -> Option<Vec<Stream>> {
-    get_ids(device, STREAMS, scope)
-        .into_iter()
+/// A device's streams, in the order of the IOProc's buffers; an enumeration error is returned, not
+/// mistaken for a device with no streams.
+fn streams(device: ObjectId, scope: u32) -> Result<Vec<Stream>, i32> {
+    let ids = get_ids_result(device, STREAMS, scope)?;
+    ids.into_iter()
         .map(|s| {
-            Some(Stream {
-                format: get(s, STREAM_FORMAT, SCOPE_GLOBAL).ok()?,
+            Ok(Stream {
+                format: get(s, STREAM_FORMAT, SCOPE_GLOBAL)?,
                 terminal: get(s, STREAM_TERMINAL, SCOPE_GLOBAL).unwrap_or(0),
             })
         })
         .collect()
+}
+
+fn stream_error(what: &str, status: i32) -> String {
+    format!(
+        "Couldn't read the {what} (OSStatus {})",
+        tap::status_text(status)
+    )
+}
+
+/// Whether the output's first stream has both channels, so a device tap can be used; an enumeration
+/// failure is propagated instead of silently falling back to a global tap.
+fn tap_uses_device(streams: Result<Vec<Stream>, i32>) -> Result<bool, String> {
+    let streams = streams.map_err(|e| stream_error("output device's streams", e))?;
+    Ok(streams.first().is_some_and(|s| s.format.channels >= 2))
+}
+
+/// `tap_index` after checking both stream enumerations; an error never becomes an empty stream list.
+fn tap_index_from(
+    own: Result<Vec<Stream>, i32>,
+    inputs: Result<Vec<Stream>, i32>,
+) -> Result<usize, String> {
+    let own = own.map_err(|e| stream_error("output device's input streams", e))?;
+    let inputs = inputs.map_err(|e| stream_error("aggregate device's input streams", e))?;
+    tap_index(&own, &inputs)
 }
 
 /// Index of the tap's buffer in the aggregate's input: right after the output device's `own` input streams, which
@@ -306,6 +332,18 @@ unsafe fn samples<'a>(b: &AudioBuffer) -> &'a mut [f32] {
     unsafe { std::slice::from_raw_parts_mut(b.data.cast::<f32>(), b.size as usize / 4) }
 }
 
+/// A read-only buffer's samples, without inventing a mutable alias to CoreAudio's input pages.
+///
+/// # Safety
+/// `b` describes live Float32 memory that isn't written while the slice lives.
+unsafe fn samples_ref<'a>(b: &AudioBuffer) -> &'a [f32] {
+    if b.data.is_null() {
+        return &[];
+    }
+    // SAFETY: see above
+    unsafe { std::slice::from_raw_parts(b.data.cast::<f32>(), b.size as usize / 4) }
+}
+
 fn frames_of(b: &AudioBuffer) -> usize {
     b.size as usize / 4 / (b.channels as usize).max(1)
 }
@@ -385,7 +423,7 @@ impl Callback {
         let analyze = self.shared.analyze.load(Ordering::Relaxed);
         let (tap, channels): (&[f32], _) = match input.get(self.tap_index) {
             // SAFETY: see above
-            Some(b) if b.channels >= 2 => (unsafe { samples(b) }, b.channels as usize),
+            Some(b) if b.channels >= 2 => (unsafe { samples_ref(b) }, b.channels as usize),
             _ => (&[], 2),
         };
         for b in output {
@@ -420,7 +458,9 @@ impl Callback {
                 let gain = from + step * (i + 1) as f32;
                 let (mut dst, src) = (out.next(), tap.next());
                 for ch in 2..2 + self.others {
-                    let x = src.and_then(|f| f.get(ch)).map_or(0.0, |x| *x);
+                    let x = src
+                        .and_then(|f| f.get(ch))
+                        .map_or(0.0, |&x| if x.is_finite() { x } else { 0.0 });
                     let delayed = if self.others_delay.is_empty() {
                         x
                     } else {
@@ -488,15 +528,22 @@ unsafe extern "C" fn probe_proc(
 }
 
 /// The heap `Callback` CoreAudio holds a pointer to. A raw pointer because a Box would claim it isn't aliased.
-struct CallbackPtr(*mut Callback);
+/// It is freed only when the IOProc teardown confirmed it stopped and was destroyed; otherwise it is leaked so
+/// a still-running callback can never touch freed memory.
+struct CallbackPtr {
+    ptr: *mut Callback,
+    reclaimed: Arc<AtomicBool>,
+}
 
 // SAFETY: an owning pointer
 unsafe impl Send for CallbackPtr where Callback: Send {}
 
 impl Drop for CallbackPtr {
     fn drop(&mut self) {
-        // SAFETY: from Box::into_raw in `open`; whoever holds this drops the IOProc first
-        drop(unsafe { Box::from_raw(self.0) });
+        if self.reclaimed.load(Ordering::Acquire) {
+            // SAFETY: from Box::into_raw in `open`, after the IOProc was stopped and destroyed
+            drop(unsafe { Box::from_raw(self.ptr) });
+        }
     }
 }
 
@@ -506,10 +553,18 @@ fn tap_description(
     own: ObjectId,
     call_apps: &[ObjectId],
 ) -> Result<TapDescription, String> {
+    tap_description_with(output, own, call_apps, streams(output, SCOPE_OUTPUT))
+}
+
+fn tap_description_with(
+    output: ObjectId,
+    own: ObjectId,
+    call_apps: &[ObjectId],
+    output_streams: Result<Vec<Stream>, i32>,
+) -> Result<TapDescription, String> {
     let mut exclude = vec![own];
     exclude.extend(call_apps);
-    let first = streams(output, SCOPE_OUTPUT).and_then(|s| s.first().copied());
-    let desc = if first.is_some_and(|s| s.format.channels >= 2) {
+    let desc = if tap_uses_device(output_streams)? {
         let uid = get_string(output, DEVICE_UID).ok_or("The output device has no UID")?;
         TapDescription::device_excluding_muted(&exclude, &uid)?
     } else {
@@ -578,9 +633,10 @@ fn reported_latency(
     rate: u32,
     limiter: bool,
 ) -> u32 {
-    let stream = get_ids(output, STREAMS, SCOPE_OUTPUT)
-        .first()
-        .map_or(0, |&s| property_frames(s, LATENCY, SCOPE_GLOBAL));
+    let stream = get_ids_result(output, STREAMS, SCOPE_OUTPUT)
+        .ok()
+        .and_then(|ids| ids.first().copied())
+        .map_or(0, |s| property_frames(s, LATENCY, SCOPE_GLOBAL));
     let fixed = aggregate_input_offset(aggregate)
         + property_frames(aggregate, SAFETY_OFFSET, SCOPE_OUTPUT)
         + stream
@@ -628,12 +684,58 @@ impl Drop for GiveBack {
     }
 }
 
+/// How long a new callback buffer size must persist before the reported latency follows it.
+const BUFFER_SETTLE: Duration = Duration::from_millis(500);
+
+/// Tracks the callback buffer the reported latency was computed for and promotes a different one once it
+/// has stayed for `BUFFER_SETTLE`, ignoring transient sizes during reconfiguration.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BufferWatch {
+    reported: u32,
+    candidate: Option<(u32, Instant)>,
+}
+
+impl BufferWatch {
+    fn new(buffer: u32) -> Self {
+        BufferWatch {
+            reported: buffer,
+            candidate: None,
+        }
+    }
+
+    fn observe(&mut self, buffer: u32, now: Instant) -> Option<u32> {
+        if buffer == 0 || buffer == self.reported {
+            self.candidate = None;
+            return None;
+        }
+        match self.candidate {
+            Some((b, since)) if b == buffer => {
+                if now.duration_since(since) >= BUFFER_SETTLE {
+                    self.reported = buffer;
+                    self.candidate = None;
+                    return Some(buffer);
+                }
+            }
+            _ => self.candidate = Some((buffer, now)),
+        }
+        None
+    }
+
+    fn dry_latency(&self, fixed: u32) -> u32 {
+        2u32.saturating_mul(self.reported).saturating_add(fixed)
+    }
+}
+
 /// Fields drop in order: apps go back to the real output, the IOProc stops before its device goes, and the Callback
 /// goes last.
 pub struct NativeIo {
     route: Option<Route>,
-    /// What `route` reports without an advance and the limiter's delay.
-    dry_latency: u32,
+    /// Frames the devices and aggregate add, independent of buffer size and limiter lookahead.
+    latency_fixed: u32,
+    /// The callback buffer the reported latency was computed for, watched for runtime changes.
+    buffer_watch: Cell<BufferWatch>,
+    /// Whether the limiter's delay is part of `route`'s reported latency.
+    limiter: Cell<bool>,
     _io: IoProcGuard,
     _overloads: ListenerGuard,
     source: Source,
@@ -691,10 +793,12 @@ impl NativeIo {
         ring: Arc<Ring>,
     ) -> Result<NativeIo, String> {
         // before anything is made: this is tried again every 2 s
-        if streams(output, SCOPE_OUTPUT)
-            .is_some_and(|s| s.iter().map(|s| s.format.channels).sum::<u32>() < 2)
-        {
-            return Err(MONO.into());
+        match streams(output, SCOPE_OUTPUT) {
+            Ok(s) if s.iter().map(|s| s.format.channels).sum::<u32>() < 2 => {
+                return Err(MONO.into());
+            }
+            Ok(_) => {}
+            Err(e) => return Err(stream_error("output device's streams", e)),
         }
         tap::destroy_leftovers(AGGREGATE_UID, AGGREGATE_NAME);
         if rate_of(output) != Some(rate) {
@@ -706,8 +810,11 @@ impl NativeIo {
         let uid = get_string(output, DEVICE_UID).ok_or("The output device has no UID")?;
         let output_range = get::<[f64; 2]>(output, BUFFER_FRAME_SIZE_RANGE, SCOPE_OUTPUT)
             .map_err(|_| "Couldn't read the output device's buffer sizes")?;
-        let own_inputs =
-            streams(output, SCOPE_INPUT).ok_or("Couldn't read the output's streams")?;
+        let own_inputs = streams(output, SCOPE_INPUT);
+        let own_len = match &own_inputs {
+            Ok(s) => s.len(),
+            Err(e) => return Err(stream_error("output device's input streams", *e)),
+        };
 
         let spec = AggregateSpec {
             uid: AGGREGATE_UID,
@@ -734,15 +841,22 @@ impl NativeIo {
             }
         };
         let device = source.aggregate();
-        let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
+        let mut tap_inputs: Result<Vec<Stream>, i32> = Ok(Vec::new());
+        let mut tap_outputs: Result<Vec<Stream>, i32> = Ok(Vec::new());
         if !settles(|| {
-            inputs = streams(device, SCOPE_INPUT).unwrap_or_default();
-            outputs = streams(device, SCOPE_OUTPUT).unwrap_or_default();
-            inputs.len() > own_inputs.len() && !outputs.is_empty() && rate_of(device) == Some(rate)
+            tap_inputs = streams(device, SCOPE_INPUT);
+            tap_outputs = streams(device, SCOPE_OUTPUT);
+            let (Ok(inputs), Ok(outputs)) = (&tap_inputs, &tap_outputs) else {
+                return false;
+            };
+            inputs.len() > own_len && !outputs.is_empty() && rate_of(device) == Some(rate)
         }) {
             return Err("The aggregate device didn't come up".into());
         }
-        let tap_index = tap_index(&own_inputs, &inputs)?;
+        let tap_index = tap_index_from(own_inputs, tap_inputs.clone())?;
+        let inputs = tap_inputs.map_err(|e| stream_error("aggregate device's input streams", e))?;
+        let outputs =
+            tap_outputs.map_err(|e| stream_error("aggregate device's output streams", e))?;
         if !outputs.iter().all(|s| s.format.is_f32())
             || outputs.iter().map(|s| s.format.channels).sum::<u32>() < 2
         {
@@ -755,28 +869,42 @@ impl NativeIo {
         ring.set_rate(rate);
         let shared = Arc::new(Shared::new(buffer));
         let others = inputs[tap_index].format.channels.saturating_sub(2) as usize;
-        let callback = CallbackPtr(Box::into_raw(Box::new(Callback {
-            shared: shared.clone(),
-            ring,
-            dsp: Dsp::new(rate.into(), params),
-            seen: 0,
-            tap_index,
-            rate: rate.into(),
-            scratch: vec![[0.0; 2]; (output_range[1] as u32).max(buffer).max(1) as usize],
-            others,
-            others_delay: others_delay(others, rate.into(), params.limiter),
-        })));
+        // before the callback, which an error here would leak
         let overloads =
             ListenerGuard::new(device, PROCESSOR_OVERLOAD, SCOPE_GLOBAL, tap::on_overload)?;
+        let reclaimed = Arc::new(AtomicBool::new(false));
+        let callback = CallbackPtr {
+            ptr: Box::into_raw(Box::new(Callback {
+                shared: shared.clone(),
+                ring,
+                dsp: Dsp::new(rate.into(), params),
+                seen: 0,
+                tap_index,
+                rate: rate.into(),
+                scratch: vec![[0.0; 2]; (output_range[1] as u32).max(buffer).max(1) as usize],
+                others,
+                others_delay: others_delay(others, rate.into(), params.limiter),
+            })),
+            reclaimed: reclaimed.clone(),
+        };
         // the last local, so an error below stops it before anything it uses goes away
-        let mut io = IoProcGuard::create(device, io_proc, callback.0.cast())?;
+        let mut io =
+            match IoProcGuard::create_with_reclaim(device, io_proc, callback.ptr.cast(), reclaimed)
+            {
+                Ok(io) => io,
+                Err(e) => {
+                    // no IOProc exists to touch the callback
+                    callback.reclaimed.store(true, Ordering::Release);
+                    return Err(e);
+                }
+            };
         // reading the output's own inputs would open the microphone
         let used: Vec<bool> = (0..inputs.len()).map(|i| i == tap_index).collect();
         io.set_input_usage(&used)?;
         io.start()?;
         // a slow start isn't a stall
         shared.last.fetch_max(shared.now(), Ordering::Relaxed);
-        let (mut route, mut dry_latency) = (None, 0);
+        let (mut route, mut dry_latency, mut reported_buffer) = (None, 0, 0);
         if let Source::Loopback { devices, .. } = &source {
             // devices taken again keep the last advance, which would spoil the measurement; an old driver has none
             let _ = devices.set_advance(0);
@@ -815,6 +943,7 @@ impl NativeIo {
             let headroom = devices.headroom();
             drop(probe);
             let actual_buffer = effective_buffer(shared.buffer.load(Ordering::Relaxed), buffer);
+            reported_buffer = actual_buffer;
             let base_latency =
                 reported_latency(device, output, actual_buffer, rate, params.limiter);
             dry_latency = switched_latency(base_latency, rate, params.limiter, false);
@@ -826,19 +955,29 @@ impl NativeIo {
                     advance = want;
                 }
             }
-            // no picture sync is worse than no EQ, so this may fail
+            // no picture sync is worse than no EQ, so this may fail, and the guard retries it
             let latency = base_latency.saturating_sub(advance);
-            let _ = devices.set_latency(latency);
+            let latency_set = devices.set_latency(latency).is_ok();
             // it stops the virtual output's IO for a moment, so it comes after the probe and before apps play
-            settles(|| get(devices.output, LATENCY, SCOPE_OUTPUT) == Ok(latency));
+            let latency_reported =
+                settles(|| get(devices.output, LATENCY, SCOPE_OUTPUT) == Ok(latency));
             // only now that it plays, so nothing is lost
-            route = Some(Route::new(devices, output, rate, base_latency, advance)?);
+            route = Some(Route::new(
+                devices,
+                output,
+                rate,
+                base_latency,
+                advance,
+                !(latency_set && latency_reported),
+            )?);
             // `route` does it from here on
             std::mem::forget(give_back);
         }
         Ok(NativeIo {
             route,
-            dry_latency,
+            latency_fixed: dry_latency.saturating_sub(2u32.saturating_mul(reported_buffer)),
+            buffer_watch: Cell::new(BufferWatch::new(reported_buffer)),
+            limiter: Cell::new(params.limiter),
             _io: io,
             _overloads: overloads,
             source,
@@ -855,8 +994,10 @@ impl NativeIo {
     /// Has the virtual output report the limiter's delay or no longer, for `set_params` that switch it. That stops
     /// the output's IO for a moment, so this waits for it: the sound must not fade in again before.
     pub fn report_limiter_delay(&self, enabled: bool) {
+        self.limiter.set(enabled);
         if let Some(route) = &self.route {
-            let base_latency = switched_latency(self.dry_latency, self.rate, false, enabled);
+            let dry = self.buffer_watch.get().dry_latency(self.latency_fixed);
+            let base_latency = switched_latency(dry, self.rate, false, enabled);
             let target = route.set_base_latency(base_latency);
             // `sync_route` goes on asking when it takes longer
             settles(|| route.reported_latency() == Some(target));
@@ -865,6 +1006,7 @@ impl NativeIo {
 
     /// Switching the limiter also switches its delay, which only stays unheard once the output has faded out.
     pub fn set_params(&self, params: &Params) {
+        self.limiter.set(params.limiter);
         // the only writer: IoProcGuard's raw pointer keeps NativeIo from being Sync
         self.shared.params.write(params);
     }
@@ -890,9 +1032,20 @@ impl NativeIo {
         matches!(self.source, Source::Loopback { .. })
     }
 
-    /// Keeps macOS playing into the driver when the output it stands for gets picked.
+    /// Keeps macOS playing into the driver when the output it stands for gets picked, and moves the
+    /// reported latency when the callback buffer size changes for real.
     pub fn sync_route(&self) {
         if let Some(route) = &self.route {
+            let mut watch = self.buffer_watch.get();
+            if watch
+                .observe(self.shared.buffer.load(Ordering::Relaxed), Instant::now())
+                .is_some()
+            {
+                let dry = watch.dry_latency(self.latency_fixed);
+                let base_latency = switched_latency(dry, self.rate, false, self.limiter.get());
+                route.set_base_latency(base_latency);
+            }
+            self.buffer_watch.set(watch);
             route.sync();
         }
     }
@@ -933,10 +1086,9 @@ impl NativeIo {
         self.shared.buffer.load(Ordering::Relaxed)
     }
 
-    /// Closes a broken one. CoreAudio may fail to stop its callback, so what that points to is never freed.
-    pub fn abandon(self) {
-        std::mem::forget(self._callback);
-    }
+    /// Closes a broken one; the callback is freed only if CoreAudio confirms the IOProc stopped and was
+    /// destroyed, otherwise it is left leaked so a still-running callback can't touch freed memory.
+    pub fn abandon(self) {}
 
     /// Drops it without touching CoreAudio objects, whose ids are stale after coreaudiod restarted.
     pub fn forget(self) {
@@ -1310,6 +1462,71 @@ mod tests {
             }
         });
         assert_eq!(h.read(&mut seen), None);
+    }
+
+    #[test]
+    fn native_stream_errors_do_not_fall_back_to_a_global_tap() {
+        assert!(tap_description_with(0, 0, &[], Err(-50)).is_err());
+        assert!(tap_uses_device(Err(-50)).is_err());
+        assert_eq!(tap_uses_device(Ok(Vec::new())), Ok(false));
+        let line = u32::from_be_bytes(*b"line");
+        assert_eq!(tap_uses_device(Ok(vec![stream(1, line)])), Ok(false));
+        assert_eq!(tap_uses_device(Ok(vec![stream(2, 0)])), Ok(true));
+    }
+
+    #[test]
+    fn native_tap_index_rejects_stream_enumeration_failures() {
+        let tap = stream(2, 0);
+        let line = u32::from_be_bytes(*b"line");
+        assert!(tap_index_from(Err(-50), Ok(vec![tap])).is_err());
+        assert!(tap_index_from(Ok(vec![stream(1, line)]), Err(-50)).is_err());
+        assert_eq!(tap_index_from(Ok(Vec::new()), Ok(vec![tap])), Ok(0));
+        assert!(tap_index_from(Ok(Vec::new()), Ok(vec![stream(1, line), tap])).is_err());
+    }
+
+    #[test]
+    fn native_callback_sanitizes_other_channels() {
+        for limiter in [true, false] {
+            let mut cb = callback(0, 64);
+            cb.others = 2;
+            cb.others_delay = others_delay(2, 48000.0, limiter);
+            cb.dsp = Dsp::new(48000.0, &Params::new(&[], 0.0, limiter, false, 48000.0));
+            let mut tap = [0.0f32; 4 * 128];
+            for frame in tap.as_chunks_mut::<4>().0 {
+                frame[2] = f32::NAN;
+                frame[3] = f32::INFINITY;
+            }
+            let mut out = [9.0f32; 4 * 128];
+            // SAFETY: the buffers point at the live arrays
+            unsafe { cb.run(&[buffer(4, &mut tap)], &[buffer(4, &mut out)]) };
+            assert!(out.iter().all(|v| v.is_finite()));
+            assert!(
+                out.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|f| f[2] == 0.0 && f[3] == 0.0)
+            );
+            assert!(cb.others_delay.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn native_latency_follows_a_sustained_callback_buffer_change() {
+        let t = Instant::now();
+        let mut watch = BufferWatch::new(64);
+        assert_eq!(watch.observe(96, t), None);
+        assert_eq!(
+            watch.observe(96, t + BUFFER_SETTLE - Duration::from_millis(1)),
+            None
+        );
+        // a glitch back to the old size resets the candidate
+        assert_eq!(watch.observe(64, t + BUFFER_SETTLE), None);
+        assert_eq!(watch.observe(96, t + BUFFER_SETTLE), None);
+        let later = t + BUFFER_SETTLE * 2;
+        assert_eq!(watch.observe(96, later), Some(96));
+        assert_eq!(watch.reported, 96);
+        assert_eq!(watch.observe(0, later), None);
+        assert_eq!(watch.dry_latency(300), 492);
     }
 
     const SPEAKERS: &str = "MacBook Pro Speakers";

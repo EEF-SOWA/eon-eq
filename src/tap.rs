@@ -4,8 +4,8 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::mem::{MaybeUninit, size_of};
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 pub type ObjectId = u32;
 type CFTypeRef = *const c_void;
@@ -217,7 +217,7 @@ pub(crate) fn class(name: &CStr) -> Id {
 }
 
 /// "560947818 '!obj'" for four-char codes, else the plain number.
-fn status_text(status: i32) -> String {
+pub(crate) fn status_text(status: i32) -> String {
     let bytes = status.to_be_bytes();
     if bytes.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
         format!("{status} '{}'", String::from_utf8_lossy(&bytes))
@@ -452,17 +452,37 @@ pub fn get_bytes(id: ObjectId, selector: u32, scope: u32) -> Option<(Vec<u64>, u
     (status == 0).then_some((buf, size as usize))
 }
 
+/// A property holding packed AudioObjectIDs; the CoreAudio status when it can't be read.
+pub fn get_ids_result(id: ObjectId, selector: u32, scope: u32) -> Result<Vec<ObjectId>, i32> {
+    let addr = address(selector, scope);
+    let mut size = 0u32;
+    // SAFETY: only writes the u32 size
+    let status = unsafe { AudioObjectGetPropertyDataSize(id, &addr, 0, null(), &mut size) };
+    if status != 0 {
+        return Err(status);
+    }
+    let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+    // SAFETY: `buf` holds at least `size` bytes
+    let status = unsafe {
+        AudioObjectGetPropertyData(id, &addr, 0, null(), &mut size, buf.as_mut_ptr().cast())
+    };
+    if status != 0 {
+        return Err(status);
+    }
+    // SAFETY: the u64 words hold `size` bytes of packed u32 ids
+    let ids =
+        unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<ObjectId>(), size as usize / 4) };
+    Ok(ids.to_vec())
+}
+
 /// A property holding packed AudioObjectIDs; None when it can't be read.
 fn try_get_ids(id: ObjectId, selector: u32, scope: u32) -> Option<Vec<ObjectId>> {
-    let (buf, size) = get_bytes(id, selector, scope)?;
-    // SAFETY: the u64 words hold `size` bytes of packed u32 ids
-    let ids = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<ObjectId>(), size / 4) };
-    Some(ids.to_vec())
+    get_ids_result(id, selector, scope).ok()
 }
 
 /// A property holding packed AudioObjectIDs; empty when it can't be read.
 pub fn get_ids(id: ObjectId, selector: u32, scope: u32) -> Vec<ObjectId> {
-    try_get_ids(id, selector, scope).unwrap_or_default()
+    get_ids_result(id, selector, scope).unwrap_or_default()
 }
 
 /// Sets a fixed-size global property; `what` names the change in the error.
@@ -944,11 +964,13 @@ pub unsafe extern "C" fn noop_proc(
     0
 }
 
-/// An IOProc on a device; drop stops it, then destroys it.
+/// An IOProc on a device; drop stops it, then destroys it. `reclaimed` is set only when both CoreAudio
+/// calls succeeded, so a client pointer can be freed safely.
 pub struct IoProcGuard {
     device: ObjectId,
     id: *mut c_void,
     started: bool,
+    reclaimed: Arc<AtomicBool>,
 }
 
 // SAFETY: the id is an opaque CoreAudio token, good on any thread
@@ -957,6 +979,16 @@ unsafe impl Send for IoProcGuard {}
 impl IoProcGuard {
     /// `client` must outlive the guard when `proc_` reads it.
     pub fn create(device: ObjectId, proc_: IoProc, client: *mut c_void) -> Result<Self, String> {
+        Self::create_with_reclaim(device, proc_, client, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Like `create`, with `reclaimed` set true on drop only if the IOProc stopped and was destroyed.
+    pub fn create_with_reclaim(
+        device: ObjectId,
+        proc_: IoProc,
+        client: *mut c_void,
+        reclaimed: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
         let mut id = null_mut();
         // SAFETY: a device id, a proc of the IOProc signature and the client pointer it expects
         let status = unsafe { AudioDeviceCreateIOProcID(device, proc_, client, &mut id) };
@@ -965,6 +997,7 @@ impl IoProcGuard {
             device,
             id,
             started: false,
+            reclaimed,
         })
     }
 
@@ -1007,20 +1040,35 @@ impl IoProcGuard {
     }
 
     pub fn restart(&mut self) -> Result<(), String> {
-        // SAFETY: our device and IOProc id
-        unsafe { AudioDeviceStop(self.device, self.id) };
+        if self.started {
+            // SAFETY: our device and IOProc id
+            let status = unsafe { AudioDeviceStop(self.device, self.id) };
+            check(status, "AudioDeviceStop")?;
+            self.started = false;
+        }
         self.start()
+    }
+
+    /// Whether stop/destroy succeeded on drop, for a client pointer that may then be freed.
+    fn teardown_ok(started: bool, stop: i32, destroy: i32) -> bool {
+        (!started || stop == 0) && destroy == 0
     }
 }
 
 impl Drop for IoProcGuard {
     fn drop(&mut self) {
         // SAFETY: our device and IOProc id; AudioDeviceStop returns after the last callback
-        unsafe {
-            if self.started {
-                AudioDeviceStop(self.device, self.id);
-            }
-            AudioDeviceDestroyIOProcID(self.device, self.id);
+        let (stop, destroy) = unsafe {
+            let stop = if self.started {
+                AudioDeviceStop(self.device, self.id)
+            } else {
+                0
+            };
+            let destroy = AudioDeviceDestroyIOProcID(self.device, self.id);
+            (stop, destroy)
+        };
+        if Self::teardown_ok(self.started, stop, destroy) {
+            self.reclaimed.store(true, Ordering::Release);
         }
     }
 }
@@ -1123,6 +1171,15 @@ mod tests {
         assert_eq!(TccStatus::from_code(-1), TccStatus::Unavailable);
         assert_eq!(status_text(0x216f_626a), "560947818 '!obj'");
         assert_eq!(status_text(-50), "-50");
+    }
+
+    #[test]
+    fn an_ioproc_is_reclaimable_only_after_teardown_succeeds() {
+        assert!(IoProcGuard::teardown_ok(true, 0, 0));
+        assert!(IoProcGuard::teardown_ok(false, -1, 0));
+        assert!(!IoProcGuard::teardown_ok(true, -50, 0));
+        assert!(!IoProcGuard::teardown_ok(true, 0, -50));
+        assert!(!IoProcGuard::teardown_ok(false, 0, -50));
     }
 
     #[test]

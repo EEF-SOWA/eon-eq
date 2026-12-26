@@ -62,7 +62,7 @@ pub const SECTIONS: &[(&str, &[&str])] = &[
     (
         "Clipped samples (red counter)",
         &[
-            "Turn off Auto preamp and lower the manual preamp by 1-2 dB.",
+            "Turn off Auto preamp (it starts at the current automatic value) and lower the manual preamp by 1-2 dB.",
             "Click the red clip counter to reset it.",
         ],
     ),

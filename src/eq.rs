@@ -153,6 +153,9 @@ pub struct Settings {
     pub mute: bool,
     pub auto_preamp: bool,
     pub preamp: f64,
+    /// A loaded file had more than 8 bands, so its original must be backed up before saving the fitted layout.
+    #[serde(skip)]
+    pub needs_lossy_backup: bool,
     /// Turn peaks down before they clip.
     pub limiter: bool,
     pub bands: Vec<Band>,
@@ -202,6 +205,7 @@ impl Default for Settings {
             mute: false,
             auto_preamp: true,
             preamp: 0.0,
+            needs_lossy_backup: false,
             limiter: true,
             bands: default_bands(),
             bypass: false,
@@ -215,6 +219,25 @@ impl Default for Settings {
             preset: String::new(),
         }
     }
+}
+
+/// Whether fitting the loaded layout would drop bands the file holds.
+fn drops_bands(s: &Settings) -> bool {
+    s.bands.len() > N_BANDS || s.presets.values().any(|p| p.bands.len() > N_BANDS)
+}
+
+/// Writes `bytes` to a fresh sibling backup next to `path` without overwriting an earlier one.
+fn backup_settings(path: &Path, bytes: &[u8], suffix: &str) -> Result<std::path::PathBuf, String> {
+    let backup = (0..)
+        .map(|i| match i {
+            0 => path.with_extension(format!("json.{suffix}")),
+            i => path.with_extension(format!("json.{suffix}.{i}")),
+        })
+        .find(|p| !p.exists())
+        .unwrap();
+    std::fs::write(&backup, bytes)
+        .map_err(|e| format!("couldn't write {}: {e}", backup.display()))?;
+    Ok(backup)
 }
 
 /// Reads the settings file. One that doesn't parse is moved to `settings.json.bad` so the next save can't
@@ -240,7 +263,14 @@ pub fn load_settings(path: &Path) -> (Settings, String, bool) {
             for p in s.presets.values_mut() {
                 p.preamp = p.preamp.clamp(PREAMP_MIN, 0.0);
             }
-            (s, String::new(), false)
+            s.needs_lossy_backup = drops_bands(&s);
+            let note = if s.needs_lossy_backup {
+                "settings.json had more than 8 bands; the original will be backed up before saving"
+                    .into()
+            } else {
+                String::new()
+            };
+            (s, note, false)
         }
         Err(e) => {
             // never replace an earlier backup: settings.json.bad, then .bad.1, .bad.2, …
@@ -271,7 +301,22 @@ pub fn load_settings(path: &Path) -> (Settings, String, bool) {
 }
 
 /// Writes a sibling temp file and renames it over `path`, so a crash or power loss mid-write can't leave half a file.
-pub fn save_settings(path: &Path, s: &Settings) -> Result<(), String> {
+/// If the loaded file had more than 8 bands, its original is backed up here, just before the first overwrite.
+pub fn save_settings(path: &Path, s: &mut Settings) -> Result<(), String> {
+    let backup = if s.needs_lossy_backup {
+        match std::fs::read(path) {
+            Ok(bytes) => Some(
+                backup_settings(path, &bytes, "before-8-bands")
+                    .map_err(|e| format!("Couldn't back up settings.json before saving: {e}"))?,
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(format!("Couldn't back up settings.json before saving: {e}"));
+            }
+        }
+    } else {
+        None
+    };
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     let body = serde_json::to_vec_pretty(s).map_err(|e| e.to_string())?;
     std::fs::File::create(&tmp)
@@ -284,7 +329,11 @@ pub fn save_settings(path: &Path, s: &Settings) -> Result<(), String> {
         .map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             format!("Couldn't save settings.json: {e}")
-        })
+        })?;
+    if backup.is_some() {
+        s.needs_lossy_backup = false;
+    }
+    Ok(())
 }
 
 /// RBJ cookbook coefficients normalized to a0 = 1: [b0, b1, b2, a1, a2].
@@ -372,21 +421,71 @@ pub fn response(bands: &[Band], fs: f64, points: usize) -> Vec<[f64; 2]> {
         .collect()
 }
 
+/// Stationary frequencies of one biquad's |H(e^{jw})|^2, where its numerator/denominator ratio has its
+/// extrema: the roots of d/dx (N(x)/D(x)) = 0 with x = cos(w), for x in (-1, 1).
+fn stationary_frequencies(c: &[f64; 5], fs: f64) -> [Option<f64>; 2] {
+    let [b0, b1, b2, a1, a2] = *c;
+    // |b0 + b1 z^-1 + b2 z^-2|^2 = NA x^2 + NB x + NC, likewise for the denominator
+    let na = 4.0 * b0 * b2;
+    let nb = 2.0 * (b0 * b1 + b1 * b2);
+    let nc = b0 * b0 + b1 * b1 + b2 * b2 - 2.0 * b0 * b2;
+    let da = 4.0 * a2;
+    let db = 2.0 * a1 * (1.0 + a2);
+    let dc = 1.0 + a1 * a1 + a2 * a2 - 2.0 * a2;
+    // (N' D - N D') / D^2 = (q2 x^2 + q1 x + q0) / D^2
+    let q2 = na * db - da * nb;
+    let q1 = 2.0 * (na * dc - da * nc);
+    let q0 = nb * dc - db * nc;
+    let mut out = [None; 2];
+    let mut push = |x: f64| {
+        if x > -1.0 && x < 1.0 {
+            let f = x.acos() * fs / (2.0 * PI);
+            if out[0].is_none() {
+                out[0] = Some(f);
+            } else if out[1].is_none() {
+                out[1] = Some(f);
+            }
+        }
+    };
+    if q2.abs() > 1e-12 {
+        let disc = q1 * q1 - 4.0 * q2 * q0;
+        if disc >= 0.0 {
+            let sq = disc.sqrt();
+            let q = -0.5 * (q1 + q1.signum() * sq);
+            if q != 0.0 {
+                push(q / q2);
+                push(q0 / q);
+            } else {
+                push(-q1 / (2.0 * q2));
+            }
+        }
+    } else if q1.abs() > 1e-12 {
+        push(-q0 / q1);
+    }
+    out
+}
+
 /// Preamp that cancels the largest boost of the curve, so the EQ never adds gain.
 pub fn auto_preamp(bands: &[Band], fs: f64) -> f64 {
-    let cs: Vec<_> = bands
-        .iter()
-        .filter(|b| b.on)
-        .map(|b| coeffs(b, fs))
-        .collect();
-    // dense log grid from ~DC to Nyquist plus every band centre, so narrow peaks and shelf plateaus aren't missed
+    let enabled: Vec<Band> = bands.iter().filter(|b| b.on).map(|b| b.sane(fs)).collect();
+    let cs: Vec<_> = enabled.iter().map(|b| coeffs(b, fs)).collect();
+    // dense log grid from ~DC to Nyquist plus each enabled band's clamped centre, a dense local
+    // neighbourhood around it, and the analytical stationary frequencies of every band's response
     let grid = (0..2000).map(|i| (fs / 2.0f64).powf(i as f64 / 1999.0));
+    let local = enabled.iter().flat_map(|b| {
+        let fc = b.freq;
+        (-20..=20).map(move |k| fc * (1.0 + k as f64 * 0.0005))
+    });
+    let stationary = cs
+        .iter()
+        .flat_map(|c| stationary_frequencies(c, fs).into_iter().flatten());
+    let edge = (fs / 2.0 - 1.0).max(0.0);
     let peak = grid
-        .chain(bands.iter().filter(|b| b.on).map(|b| b.freq))
+        .chain(local)
+        .chain(stationary)
         .map(|f| {
-            cs.iter()
-                .map(|c| mag_db(c, 2.0 * PI * f.min(fs / 2.0 - 1.0) / fs))
-                .sum::<f64>()
+            let w = 2.0 * PI * f.clamp(0.0, edge) / fs;
+            cs.iter().map(|c| mag_db(c, w)).sum::<f64>()
         })
         .fold(0.0, f64::max);
     // 1e-6 absorbs float noise at an exact boost; + 0.0 turns -0.0 into 0.0 for display
@@ -394,16 +493,27 @@ pub fn auto_preamp(bands: &[Band], fs: f64) -> f64 {
 }
 
 pub fn effective_preamp(s: &Settings) -> f64 {
+    effective_preamp_at(s, s.samplerate as f64)
+}
+
+/// `effective_preamp` for the sample rate the engine actually runs at.
+pub fn effective_preamp_at(s: &Settings, fs: f64) -> f64 {
     if s.auto_preamp {
-        auto_preamp(&s.bands, s.samplerate as f64)
+        auto_preamp(&s.bands, fs)
     } else {
         s.preamp.clamp(PREAMP_MIN, 0.0)
     }
 }
 
 /// The bands boost more than the preamp takes away, so the peak limiter turns loud passages down.
+#[cfg(test)]
 pub fn boost_exceeds_preamp(s: &Settings) -> bool {
-    effective_preamp(s) > auto_preamp(&s.bands, s.samplerate as f64)
+    boost_exceeds_preamp_at(s, s.samplerate as f64)
+}
+
+/// `boost_exceeds_preamp` for the sample rate the engine actually runs at.
+pub fn boost_exceeds_preamp_at(s: &Settings, fs: f64) -> bool {
+    effective_preamp_at(s, fs) > auto_preamp(&s.bands, fs)
 }
 
 /// The EQ as Equalizer APO text, which `parse_apo` reads back.
@@ -559,7 +669,14 @@ pub fn parse_apo(text: &str) -> (Vec<Band>, Option<f64>) {
 }
 
 /// What `parse_apo` loses from `text`, as a sentence for the import window; None if the sound is unaffected.
+#[cfg(test)]
 pub fn apo_warning(text: &str) -> Option<String> {
+    let (bands, preamp) = parse_apo(text);
+    apo_warning_parsed(text, &bands, preamp)
+}
+
+/// `apo_warning` for a caller that already parsed `text` once.
+pub fn apo_warning_parsed(text: &str, bands: &[Band], preamp: Option<f64>) -> Option<String> {
     let mut skipped = 0;
     let mut per_channel = false;
     let mut per_device = false;
@@ -602,7 +719,6 @@ pub fn apo_warning(text: &str) -> Option<String> {
     };
     let devices = per_device
         .then(|| "Device-specific filters are merged and will apply to every device.".to_string());
-    let (bands, preamp) = parse_apo(text);
     let limited = preamp.is_some_and(|p| !(PREAMP_MIN..=0.0).contains(&p))
         || bands.iter().filter(|b| b.on).any(|b| {
             b.freq < FREQ_MIN
@@ -1205,7 +1321,7 @@ mod tests {
             let p = s.to_preset();
             s.presets.insert("Desk".into(), p.clone());
             s.presets.insert("Inactive".into(), p.clone());
-            save_settings(&path, &s).unwrap();
+            save_settings(&path, &mut s).unwrap();
             let (mut loaded, ..) = load_settings(&path);
             assert_eq!(loaded.preamp, want);
             assert_eq!(loaded.presets["Inactive"].preamp, want);
@@ -1355,7 +1471,7 @@ mod tests {
             ..Settings::default()
         };
         s.presets.insert("Desk".into(), s.to_preset());
-        save_settings(&path, &s).unwrap();
+        save_settings(&path, &mut s).unwrap();
         let (loaded, note, blocked) = load_settings(&path);
         assert!(note.is_empty() && !blocked, "{note}");
         assert_eq!(
@@ -1363,7 +1479,98 @@ mod tests {
             (s.start_hidden, &s.presets)
         );
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        assert!(save_settings(&dir.join("missing/settings.json"), &s).is_err());
+        assert!(save_settings(&dir.join("missing/settings.json"), &mut s).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn auto_preamp_cancels_clamped_near_nyquist_bands() {
+        let mk = |freq| Band {
+            on: true,
+            kind: Kind::Peaking,
+            freq,
+            gain: 12.0,
+            q: 20.0,
+        };
+        // both clamp to 21950 Hz at 44.1 kHz, so their peaks add up to ~24 dB there
+        let bands = [mk(22100.0), mk(23000.0)];
+        let p = auto_preamp(&bands, 44100.0);
+        assert!((p + 24.0).abs() <= 0.1, "{p}");
+        assert!(p <= -23.9, "{p}");
+    }
+
+    #[test]
+    fn loading_more_than_eight_bands_backs_up_the_original() {
+        let dir = std::env::temp_dir().join(format!("eoneq-bands-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let mut s = Settings {
+            preset: "Big".into(),
+            ..Settings::default()
+        };
+        s.bands = vec![
+            Band {
+                on: true,
+                gain: 1.0,
+                ..Band::default()
+            };
+            9
+        ];
+        s.presets.insert("Big".into(), s.to_preset());
+        let original = serde_json::to_vec_pretty(&s).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        let backup = dir.join("settings.json.before-8-bands");
+        // loading twice without saving only records the flag, no backup files yet
+        let (mut loaded, note, blocked) = load_settings(&path);
+        assert!(!blocked && note.contains("more than 8 bands"), "{note}");
+        assert!(loaded.needs_lossy_backup);
+        assert_eq!(loaded.bands.len(), 9);
+        assert_eq!(loaded.presets["Big"].bands.len(), 9);
+        let (again, _, _) = load_settings(&path);
+        assert!(again.needs_lossy_backup);
+        assert!(!backup.exists());
+        fit_bands(&mut loaded.bands);
+        loaded
+            .presets
+            .values_mut()
+            .for_each(|p| fit_bands(&mut p.bands));
+        save_settings(&path, &mut loaded).unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+        assert!(!loaded.needs_lossy_backup);
+        // one backup before the first overwrite, and none on later saves
+        save_settings(&path, &mut loaded).unwrap();
+        assert!(!dir.join("settings.json.before-8-bands.1").exists());
+        let (_, note, blocked) = load_settings(&path);
+        assert!(note.is_empty() && !blocked, "{note}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn auto_preamp_catches_high_q_shelf_resonances() {
+        let mk = |kind| Band {
+            on: true,
+            kind,
+            freq: 30000.0,
+            gain: 12.0,
+            q: 20.0,
+        };
+        for (kind, fs) in [
+            (Kind::Highshelf, 48000.0),
+            (Kind::Highshelf, 44100.0),
+            (Kind::Lowshelf, 48000.0),
+        ] {
+            let bands = [mk(kind)];
+            let p = auto_preamp(&bands, fs);
+            let c = coeffs(&bands[0], fs);
+            let hi = fs / 2.0 - 1.0;
+            // the resonance just below Nyquist is only a few Hz wide, which a log sweep steps over
+            let peak = (0..(hi * 10.0) as usize)
+                .map(|i| mag_db(&c, 2.0 * PI * (i as f64 / 10.0) / fs))
+                .fold(0.0, f64::max);
+            assert!(
+                (peak + p).abs() <= 0.2,
+                "{kind:?} at {fs}: peak {peak}, preamp {p}"
+            );
+        }
     }
 }

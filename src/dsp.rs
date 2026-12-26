@@ -20,7 +20,7 @@ impl Params {
     pub fn new(bands: &[Band], preamp_db: f64, limiter: bool, mute: bool, rate: f64) -> Params {
         let mut c = [IDENTITY; N_BANDS];
         for (c, b) in c.iter_mut().zip(bands).filter(|(_, b)| b.on) {
-            *c = coeffs(&b.sane(rate), rate);
+            *c = coeffs(b, rate);
         }
         Params {
             coeffs: c,
@@ -55,6 +55,9 @@ impl BlockStats {
 }
 
 const COEFFS_MS: f64 = 20.0;
+/// Pole movement, in pole bandwidths, above this starts a dual-state crossfade instead of a coefficient glide.
+/// Halving Q or removing a 12 dB boost moves up to 2.0 and glides cleanly; 60 Hz -> 30 Hz at Q 20 moves 2.5 and doesn't.
+const POLE_JUMP: f64 = 2.25;
 const PREAMP_MS: f64 = 25.0;
 const LIMITER_SWITCH_MS: f64 = 20.0;
 const FADE_OUT_MS: f64 = 400.0;
@@ -121,13 +124,28 @@ impl<const N: usize> Glide<N> {
         }
         self.left -= 1;
     }
+
+    fn snap(&mut self, value: [f64; N]) {
+        self.now = value;
+        self.step = [0.0; N];
+        self.target = value;
+        self.left = 0;
+    }
 }
 
-/// One band in transposed direct form II, with its state per channel.
+/// One band in transposed direct form II, with its state per channel. A large move of its poles crossfades
+/// from the old filter's state into a fresh filter at the new coefficients, instead of feeding old stored
+/// energy through new poles.
 struct Biquad {
     coeffs: Glide<5>,
     s1: [f64; 2],
     s2: [f64; 2],
+    /// The old filter being faded out after a pole jump.
+    old_coeffs: [f64; 5],
+    old_s1: [f64; 2],
+    old_s2: [f64; 2],
+    fade_left: usize,
+    fade_total: usize,
 }
 
 impl Biquad {
@@ -136,6 +154,22 @@ impl Biquad {
             coeffs: Glide::new(coeffs),
             s1: [0.0; 2],
             s2: [0.0; 2],
+            old_coeffs: IDENTITY,
+            old_s1: [0.0; 2],
+            old_s2: [0.0; 2],
+            fade_left: 0,
+            fade_total: 0,
+        }
+    }
+
+    fn active_left(&self) -> usize {
+        self.coeffs.left.max(self.fade_left)
+    }
+
+    fn advance(&mut self) {
+        self.coeffs.advance();
+        if self.fade_left > 0 {
+            self.fade_left -= 1;
         }
     }
 
@@ -146,23 +180,50 @@ impl Biquad {
         let [_, _, _, a1, a2] = if off { self.coeffs.target } else { coeffs };
         let flat = [1.0, a1, a2, a1, a2];
         let target = if off { flat } else { coeffs };
+        let empty = [self.s1, self.s2] == [[0.0; 2]; 2];
         // with nothing in the state, as after some time off, the poles can move unheard
-        if target != self.coeffs.target && [self.s1, self.s2] == [[0.0; 2]; 2] {
+        if target != self.coeffs.target && empty {
             self.coeffs.now = flat;
         }
-        self.coeffs.to(target, frames);
+        let [_, _, _, a1, a2] = self.coeffs.now;
+        // bass poles sit so close to z = 1 that even a move by octaves is tiny in absolute terms
+        let bandwidth = (1.0 - a2).min(1.0 - target[4]).max(1e-6);
+        let poles_moved = ((target[3] - a1).abs() + (target[4] - a2).abs()) / bandwidth;
+        if !empty && poles_moved > POLE_JUMP && frames > 0 && self.fade_left == 0 {
+            self.old_coeffs = self.coeffs.now;
+            self.old_s1 = self.s1;
+            self.old_s2 = self.s2;
+            self.fade_total = frames;
+            self.fade_left = frames;
+            self.coeffs.snap(target);
+            self.s1 = [0.0; 2];
+            self.s2 = [0.0; 2];
+        } else {
+            self.coeffs.to(target, frames);
+        }
+    }
+
+    #[inline(always)]
+    fn step(coeffs: [f64; 5], s1: &mut [f64; 2], s2: &mut [f64; 2], x: [f64; 2]) -> [f64; 2] {
+        let [b0, b1, b2, a1, a2] = coeffs;
+        let mut y = [0.0; 2];
+        for ch in 0..2 {
+            y[ch] = b0 * x[ch] + s1[ch];
+            s1[ch] = flush(b1 * x[ch] - a1 * y[ch] + s2[ch]);
+            s2[ch] = flush(b2 * x[ch] - a2 * y[ch]);
+        }
+        y
     }
 
     #[inline(always)]
     fn run(&mut self, x: [f64; 2]) -> [f64; 2] {
-        let [b0, b1, b2, a1, a2] = self.coeffs.now;
-        let mut y = [0.0; 2];
-        for ch in 0..2 {
-            y[ch] = b0 * x[ch] + self.s1[ch];
-            self.s1[ch] = flush(b1 * x[ch] - a1 * y[ch] + self.s2[ch]);
-            self.s2[ch] = flush(b2 * x[ch] - a2 * y[ch]);
+        let y = Self::step(self.coeffs.now, &mut self.s1, &mut self.s2, x);
+        if self.fade_left == 0 {
+            return y;
         }
-        y
+        let old = Self::step(self.old_coeffs, &mut self.old_s1, &mut self.old_s2, x);
+        let t = (self.fade_total - self.fade_left) as f64 / self.fade_total as f64;
+        [old[0] * (1.0 - t) + y[0] * t, old[1] * (1.0 - t) + y[1] * t]
     }
 }
 
@@ -349,6 +410,10 @@ impl Dsp {
     /// Switches the limiter's lookahead delay, which `set` leaves alone. Only clean while the output is faded out.
     pub fn set_limiter_delay(&mut self, enabled: bool) {
         self.limiter.set_lookahead(enabled);
+        // enabling while silent must limit from the first faded-in sample, not after the amount glides
+        if enabled {
+            self.limiter_amount.snap([1.0]);
+        }
     }
 
     /// Processes stereo frames in place.
@@ -374,14 +439,14 @@ impl Dsp {
     fn glide_left(&self) -> usize {
         self.biquads
             .iter()
-            .map(|b| b.coeffs.left)
+            .map(Biquad::active_left)
             .fold(self.preamp_db.left, usize::max)
             .max(self.limiter_amount.left)
             .max(self.fade.left)
     }
 
     fn advance(&mut self) {
-        self.biquads.iter_mut().for_each(|b| b.coeffs.advance());
+        self.biquads.iter_mut().for_each(Biquad::advance);
         self.limiter_amount.advance();
         self.fade.advance();
         if self.preamp_db.left > 0 {
@@ -837,6 +902,94 @@ mod tests {
         for b in &dsp.biquads {
             assert_eq!((b.s1, b.s2), ([0.0; 2], [0.0; 2]));
         }
+    }
+
+    #[test]
+    fn high_q_jump_crossfades_without_a_transient() {
+        let start = Params::new(
+            &[band(Kind::Peaking, 1000.0, 12.0, 20.0)],
+            -12.0,
+            false,
+            false,
+            RATE,
+        );
+        let mut dsp = settled(RATE, &start);
+        let mut pre = sine(1000.0, 0.1, RATE, 48000);
+        dsp.process(&mut pre);
+        let moved = Params::new(
+            &[band(Kind::Peaking, 10.0, 12.0, 20.0)],
+            -12.0,
+            false,
+            false,
+            RATE,
+        );
+        dsp.set(&moved);
+        let mut post = sine(1000.0, 0.1, RATE, 48000);
+        let stats = dsp.process(&mut post);
+        let peak = f64::from(peak(&post));
+        assert!(peak < 0.25, "transient peak {peak}");
+        assert_eq!(stats.clipped, 0);
+        let max_step = post
+            .windows(2)
+            .map(|w| (w[1][0] - w[0][0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_step < 0.05, "sample step {max_step}");
+    }
+
+    #[test]
+    fn low_frequency_resonant_jumps_crossfade_without_a_transient() {
+        let at = |freq, gain| {
+            let bands = [band(Kind::Peaking, freq, gain, 20.0)];
+            Params::new(&bands, -12.0, false, false, RATE)
+        };
+        let max_step = |x: &[[f32; 2]]| {
+            x.windows(2)
+                .fold(0.0f32, |m, w| m.max((w[1][0] - w[0][0]).abs()))
+        };
+        for (from, to) in [(200.0, 20.0), (20.0, 200.0), (60.0, 30.0), (30.0, 60.0)] {
+            let mut dsp = settled(RATE, &at(from, 12.0));
+            let mut pre = sine(from, 0.1, RATE, 96000);
+            dsp.process(&mut pre);
+            dsp.set(&at(to, 12.0));
+            assert!(dsp.biquads[0].fade_left > 0, "{from} -> {to} glides");
+            let mut post = sine(from, 0.1, RATE, 96000);
+            let stats = dsp.process(&mut post);
+            let peak = peak(&post);
+            assert!(peak < 0.15, "{from} -> {to}: peak {peak}");
+            assert_eq!(stats.clipped, 0);
+            let (step, before) = (max_step(&post), max_step(&pre[48000..]));
+            assert!(step < before * 1.1, "{from} -> {to}: {step} after {before}");
+        }
+        // small moves and gain edits keep gliding
+        for (to, gain) in [(196.0, 12.0), (200.0, 9.0), (200.0, 0.0)] {
+            let mut dsp = settled(RATE, &at(200.0, 12.0));
+            dsp.process(&mut sine(200.0, 0.1, RATE, 4800));
+            dsp.set(&at(to, gain));
+            assert_eq!(dsp.biquads[0].fade_left, 0, "{to} Hz {gain} dB");
+            assert!(dsp.biquads[0].coeffs.left > 0);
+        }
+    }
+
+    #[test]
+    fn enabling_the_limiter_live_limits_from_the_first_sample() {
+        let p = Params::new(&[], 30.0, false, false, RATE);
+        let mut dsp = Dsp::new(RATE, &p);
+        // fade out and stay silent while the route swaps the limiter in
+        let mut muted = p;
+        muted.mute = true;
+        dsp.set(&muted);
+        let mut silence = vec![[0.0; 2]; frames_in(FADE_OUT_MS, RATE) + 8];
+        dsp.process(&mut silence);
+        dsp.set_limiter_delay(true);
+        let mut on = p;
+        on.limiter = true;
+        dsp.set(&on);
+        let mut x = sine(1000.0, 1.0, RATE, 24000);
+        let stats = dsp.process(&mut x);
+        let ceiling = 10f64.powf(-0.1 / 20.0);
+        let peak = f64::from(peak(&x));
+        assert!(peak <= ceiling, "peak {peak} above {ceiling}");
+        assert_eq!(stats.clipped, 0);
     }
 
     /// `cargo test --release dsp -- --nocapture` prints the cost.

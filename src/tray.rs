@@ -390,7 +390,7 @@ fn build_menu(presets: &[String]) -> (Menu, Items) {
             .collect(),
         eq: CheckMenuItem::with_id(EQ, "EQ Active", true, false, None),
         mute: CheckMenuItem::with_id(MUTE, "Mute", true, false, None),
-        start: MenuItem::with_id(START, "Start Processing", true, None),
+        start: MenuItem::with_id(START, "Start Processing", false, None),
     };
     let menu = Menu::new();
     let sep = PredefinedMenuItem::separator;

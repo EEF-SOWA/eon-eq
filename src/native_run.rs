@@ -7,6 +7,7 @@ use crate::engine::{
     CALL_APP_SCAN, Cmd, FAST_POLL_MS, NativeConfig, SILENT_AFTER, Status, TCC_REQUIRED, WakeUi,
     call_apps, drop_stale_applies, filter_playback_devices, poll_sleep,
 };
+use crate::eq::auto_preamp;
 use crate::native::{ASLEEP, Health, MONO, Meters, NativeIo};
 use crate::spectrum::Ring;
 use crate::tap::{self, ObjectId, TccStatus};
@@ -65,6 +66,33 @@ struct Live {
     call_apps: Vec<ObjectId>,
 }
 
+/// A route replacement deferred while muted, applied as soon as the app unmutes.
+#[derive(Clone, Debug, PartialEq)]
+struct DeferredApply {
+    config: NativeConfig,
+    rate: u32,
+    force_rate: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum UnmutePlan {
+    Route(DeferredApply),
+    SyncSource,
+    Unmute,
+}
+
+/// Whether replacing `old` with `new` has to wait until the app is unmuted, so closing the route never leaks direct
+/// playback in the gap. `health` is the live route's. One that is broken, or plays to another output than the
+/// wanted one, mutes nothing worth keeping: waiting would leave the new output unmuted.
+fn apply_deferred(
+    mute: bool,
+    health: Option<Health>,
+    old: Option<&NativeConfig>,
+    new: &NativeConfig,
+) -> bool {
+    mute && health == Some(Health::Running) && old.is_some_and(|old| old.output == new.output)
+}
+
 struct Runner {
     sh: Shared,
     mute: bool,
@@ -90,6 +118,10 @@ struct Runner {
     /// When a call app was last seen recording; None once the call is over.
     last_call_active: Option<Instant>,
     last_call_scan: Instant,
+    /// A route replacement requested while muted, waiting to be applied on unmute.
+    pending_apply: Option<DeferredApply>,
+    /// A source change (driver/tap) requested while muted, applied on unmute.
+    source_pending: bool,
 }
 
 const AUDIBLE_DBFS: f32 = -60.0;
@@ -155,11 +187,21 @@ impl Runner {
             asleep_before: false,
             last_call_active: None,
             last_call_scan: Instant::now(),
+            pending_apply: None,
+            source_pending: false,
         }
     }
 
     fn params(&self, c: &NativeConfig, rate: u32) -> Params {
-        Params::new(&c.bands, c.preamp, c.limiter, self.mute, rate as f64)
+        let fs = f64::from(rate);
+        let preamp = if c.auto_preamp && !c.bands.is_empty() {
+            auto_preamp(&c.bands, fs)
+        } else {
+            c.preamp
+        };
+        // bypass drops the bands but keeps their preamp, so the level still matches
+        let bands = if c.bypass { &[][..] } else { &c.bands };
+        Params::new(bands, preamp, c.limiter, self.mute, fs)
     }
 
     fn push_params(&self) {
@@ -189,15 +231,17 @@ impl Runner {
     /// Fades out and lets the tapped apps play straight to the output again.
     fn close(&mut self) {
         let restarted = tap::COREAUDIO_RESTARTED.load(Ordering::SeqCst);
-        let healthy = |l: &Live| !restarted && l.io.health() == Health::Running;
-        let fades = self.live.as_ref().is_some_and(healthy);
+        let fades = self
+            .live
+            .as_ref()
+            .is_some_and(|l| fades_on_close(restarted, l.io.health()));
         if fades && !self.mute {
             self.fade_out();
         }
         if let Some(l) = self.live.take() {
             if restarted {
                 l.io.forget();
-            } else if !fades {
+            } else {
                 l.io.abandon();
             }
         }
@@ -260,7 +304,8 @@ impl Runner {
         let Some(c) = &self.wanted else {
             return Ok(());
         };
-        if self.driver_ready(c, rate) {
+        let ready = self.driver_ready(c, rate);
+        if ready {
             let start = || {
                 NativeIo::start_low_latency(
                     &c.output,
@@ -294,6 +339,9 @@ impl Runner {
                         return Err(e);
                     }
                     self.driver_failed();
+                    // `driver_ready` on the next try will say this too; don't evaluate it twice here
+                    self.sh.status.lock().unwrap().low_latency =
+                        "The driver failed; trying again later. Using the tap.";
                 }
             }
         }
@@ -301,7 +349,6 @@ impl Runner {
         let Some(c) = &self.wanted else {
             return Ok(());
         };
-        self.driver_ready(c, rate);
         if tap::tcc_preflight() != TccStatus::Granted {
             return Err(TCC_REQUIRED.into());
         }
@@ -339,6 +386,10 @@ impl Runner {
     /// it no longer can, e.g. in a call or without the Microphone permission, which would be silent. A tap that lost its Audio
     /// Capture permission is silent too; `open` then stops at `TCC_REQUIRED`.
     fn sync_source(&mut self) -> Result<(), String> {
+        self.sync_source_impl(true)
+    }
+
+    fn sync_source_impl(&mut self, defer: bool) -> Result<(), String> {
         let (Some(l), Some(c)) = (&self.live, &self.wanted) else {
             return Ok(());
         };
@@ -351,6 +402,11 @@ impl Runner {
             return Ok(());
         }
         let rate = l.rate;
+        if defer && self.mute {
+            self.source_pending = true;
+            return Ok(());
+        }
+        self.source_pending = false;
         self.close();
         self.open(rate)
     }
@@ -360,35 +416,79 @@ impl Runner {
             (Some(l), Some(old)) => !needs_restart(old, &c, l.rate),
             _ => false,
         };
-        let limiter = c.limiter;
         let switched = keep
             && self
                 .wanted
                 .as_ref()
-                .is_some_and(|old| old.limiter != limiter);
-        let live = self.live.as_ref().map(|l| l.rate);
-        let kept = kept_rate(self.wanted.as_ref().zip(live), &c);
-        let rate = kept.unwrap_or(c.rate);
-        if !keep {
-            self.close();
-        } else if switched {
-            // reopening it instead would let the sound out while muted
-            self.fade_out();
-        }
-        self.retry = RETRY;
-        self.wanted = Some(c);
-        if !keep {
-            (self.driver_after, self.driver_retry) = (Instant::now(), LOW_LATENCY_RETRY);
-            (self.asleep_before, self.force_rate) = (false, kept.is_none());
+                .is_some_and(|old| old.limiter != c.limiter);
+        let health = self.live.as_ref().map(|l| l.io.health());
+        if !keep && apply_deferred(self.mute, health, self.wanted.as_ref(), &c) {
+            let live = self.live.as_ref().map(|l| l.rate);
+            let kept = kept_rate(self.wanted.as_ref().zip(live), &c);
+            let rate = kept.unwrap_or(c.rate);
+            self.pending_apply = Some(DeferredApply {
+                config: c,
+                rate,
+                force_rate: kept.is_none(),
+            });
+            self.source_pending = false;
+            return Ok(());
         }
         if keep {
+            self.pending_apply = None;
+            let limiter = c.limiter;
+            if switched {
+                // reopening it instead would let the sound out while muted
+                self.fade_out();
+            }
+            self.retry = RETRY;
+            self.wanted = Some(c);
             if switched && let Some(l) = &self.live {
                 l.io.report_limiter_delay(limiter);
             }
             self.push_params();
             return Ok(());
         }
+        let live = self.live.as_ref().map(|l| l.rate);
+        let kept = kept_rate(self.wanted.as_ref().zip(live), &c);
+        let rate = kept.unwrap_or(c.rate);
+        self.start_route(c, rate, kept.is_none())
+    }
+
+    fn start_route(&mut self, c: NativeConfig, rate: u32, force_rate: bool) -> Result<(), String> {
+        self.close();
+        self.retry = RETRY;
+        self.wanted = Some(c);
+        self.pending_apply = None;
+        self.source_pending = false;
+        (self.driver_after, self.driver_retry) = (Instant::now(), LOW_LATENCY_RETRY);
+        (self.asleep_before, self.force_rate) = (false, force_rate);
         self.open(rate)
+    }
+
+    /// Applies any route transition deferred while muted before fading the new route in.
+    fn take_unmute_plan(&mut self) -> UnmutePlan {
+        if let Some(deferred) = self.pending_apply.take() {
+            self.source_pending = false;
+            UnmutePlan::Route(deferred)
+        } else if std::mem::take(&mut self.source_pending) {
+            UnmutePlan::SyncSource
+        } else {
+            UnmutePlan::Unmute
+        }
+    }
+
+    fn unmute(&mut self) -> Result<(), String> {
+        let plan = self.take_unmute_plan();
+        let result = match plan {
+            UnmutePlan::Route(d) => self.start_route(d.config, d.rate, d.force_rate),
+            UnmutePlan::SyncSource => self.sync_source_impl(false),
+            UnmutePlan::Unmute => Ok(()),
+        };
+        // apply params at the new (muted) route before fading in, so unmuting never leaks direct sound
+        self.mute = false;
+        self.push_params();
+        result
     }
 
     /// Looks up the call apps that run now and whether one is in a call; None when the list can't be read.
@@ -416,8 +516,22 @@ impl Runner {
         }
     }
 
+    /// Makes a deferred Apply the wanted one once no healthy route is left that it had to wait for.
+    fn promote_pending(&mut self) {
+        if let Some(d) = self.pending_apply.take() {
+            self.wanted = Some(d.config);
+            (self.rate, self.force_rate) = (d.rate, d.force_rate);
+            self.source_pending = false;
+        }
+    }
+
     /// Brings a broken or not yet started engine back; Ok(false) when there was nothing to do.
     fn recover(&mut self) -> Result<bool, String> {
+        let health = self.live.as_ref().map(|l| l.io.health());
+        if health == Some(Health::Running) {
+            return Ok(false);
+        }
+        self.promote_pending();
         let Some(wanted) = &self.wanted else {
             return Ok(false);
         };
@@ -428,13 +542,10 @@ impl Runner {
                 self.rate,
                 audio::device_sample_rate(&wanted.output),
             ),
-            Some(l) => match l.io.health() {
-                Health::Running => return Ok(false),
-                // follow it instead of fighting whoever changed it, e.g. a DAW opening a project
-                Health::RateChanged(r) => {
-                    self.force_rate = false;
-                    r
-                }
+            Some(l) => match health.unwrap_or(Health::OutputGone) {
+                // follow it instead of fighting whoever changed it, e.g. a DAW opening a project, unless a
+                // deferred Apply picked another rate
+                Health::RateChanged(r) => retry_rate(self.force_rate, self.rate, Some(r)),
                 bad => {
                     if bad == Health::Stalled && l.io.low_latency() {
                         self.driver_failed();
@@ -506,6 +617,12 @@ impl Runner {
     }
 }
 
+/// Whether closing a live route fades it out first. After a rate change the sound already broke off, and a fade would
+/// only play longer with the wrong coefficients.
+fn fades_on_close(restarted: bool, health: Health) -> bool {
+    !restarted && health == Health::Running
+}
+
 /// What is left of a `fade` that began `ago`; all of it when it begins now.
 fn fade_left(fade: Duration, ago: Option<Duration>) -> Duration {
     fade.saturating_sub(ago.unwrap_or_default())
@@ -569,16 +686,23 @@ pub fn run(rx: Receiver<Cmd>, sh: Shared, mute: bool, exclude_call_apps: bool) {
                     r.wanted = None;
                     r.asleep_before = false;
                     r.last_call_active = None;
+                    r.pending_apply = None;
+                    r.source_pending = false;
                     error = Some(String::new());
                     Ok(())
                 }
                 Cmd::Mute(m) => {
-                    if m && !r.mute {
+                    if m == r.mute {
+                        r.push_params();
+                        Ok(())
+                    } else if m {
                         r.muted_at = Instant::now();
+                        r.mute = true;
+                        r.push_params();
+                        Ok(())
+                    } else {
+                        r.unmute()
                     }
-                    r.mute = m;
-                    r.push_params();
-                    Ok(())
                 }
                 Cmd::ResetClipped => {
                     r.clipped_base = r.live.as_ref().map_or(0, |l| l.io.clipped());
@@ -677,6 +801,19 @@ mod tests {
     }
 
     #[test]
+    fn only_a_running_route_fades_before_it_closes() {
+        assert!(fades_on_close(false, Health::Running));
+        assert!(!fades_on_close(true, Health::Running));
+        for bad in [
+            Health::RateChanged(44100),
+            Health::Stalled,
+            Health::OutputGone,
+        ] {
+            assert!(!fades_on_close(false, bad));
+        }
+    }
+
+    #[test]
     fn a_mute_that_is_over_needs_no_wait() {
         assert_eq!(fade_left(FADE, None), FADE);
         let part = Duration::from_millis(100);
@@ -750,6 +887,139 @@ mod tests {
         assert_eq!(edit(|c| c.rate = 44100), None);
         assert_eq!(edit(|c| c.output = "Other".into()), None);
         assert_eq!(kept_rate(None, &old), None);
+    }
+
+    #[test]
+    fn params_follow_the_actual_rate_for_auto_preamp_and_bypass() {
+        let mk = |freq| crate::eq::Band {
+            on: true,
+            kind: crate::eq::Kind::Peaking,
+            freq,
+            gain: 12.0,
+            q: 20.0,
+        };
+        let c = NativeConfig {
+            bands: vec![mk(22100.0), mk(23000.0)],
+            auto_preamp: true,
+            preamp: 0.0,
+            ..Default::default()
+        };
+        let r = stopped_runner();
+        let p44 = r.params(&c, 44100);
+        assert_eq!(p44.preamp_db, auto_preamp(&c.bands, 44100.0));
+        assert!((p44.preamp_db + 24.0).abs() <= 0.1, "{}", p44.preamp_db);
+        let p48 = r.params(&c, 48000);
+        assert_eq!(p48.preamp_db, auto_preamp(&c.bands, 48000.0));
+        assert_ne!(p44.preamp_db, p48.preamp_db);
+        let manual = NativeConfig {
+            auto_preamp: false,
+            preamp: -2.5,
+            ..c.clone()
+        };
+        assert_eq!(r.params(&manual, 44100).preamp_db, -2.5);
+        // bypass is flat but keeps the level-matched preamp, also at a followed rate
+        for (c, preamp) in [(&c, p44.preamp_db), (&manual, -2.5)] {
+            let bypass = NativeConfig {
+                bypass: true,
+                ..c.clone()
+            };
+            let flat = Params::new(&[], preamp, c.limiter, false, 44100.0);
+            assert_eq!(r.params(&bypass, 44100), flat);
+        }
+        let no_bands = NativeConfig {
+            auto_preamp: true,
+            preamp: -7.0,
+            ..Default::default()
+        };
+        assert_eq!(r.params(&no_bands, 44100).preamp_db, -7.0);
+    }
+
+    #[test]
+    fn only_a_healthy_route_to_the_same_output_defers_an_apply_while_muted() {
+        let old = NativeConfig {
+            output: "A".into(),
+            rate: 48000,
+            buffer: 128,
+            ..Default::default()
+        };
+        let deferred = |mute, health, f: fn(&mut NativeConfig)| {
+            let mut new = old.clone();
+            f(&mut new);
+            assert!(needs_restart(&old, &new, 48000));
+            apply_deferred(mute, health, Some(&old), &new)
+        };
+        let same_output: [fn(&mut NativeConfig); 3] = [
+            |c| c.buffer = 64,
+            |c| c.low_latency = true,
+            |c| c.rate = 96000,
+        ];
+        for edit in same_output {
+            assert!(deferred(true, Some(Health::Running), edit));
+            assert!(!deferred(false, Some(Health::Running), edit));
+            for health in [
+                None,
+                Some(Health::Stalled),
+                Some(Health::OutputGone),
+                Some(Health::RateChanged(44100)),
+            ] {
+                assert!(!deferred(true, health, edit));
+            }
+        }
+        // macOS switched its default output: the old route no longer mutes what plays
+        assert!(!deferred(true, Some(Health::Running), |c| {
+            c.output = "B".into()
+        }));
+    }
+
+    #[test]
+    fn recovery_opens_the_deferred_apply() {
+        let config = |buffer, rate| NativeConfig {
+            output: "A".into(),
+            rate,
+            buffer,
+            ..Default::default()
+        };
+        // a picked rate is set, a kept one follows the device
+        for (force_rate, opened) in [(true, 96000), (false, 44100)] {
+            let mut r = stopped_runner();
+            r.mute = true;
+            (r.wanted, r.rate) = (Some(config(128, 48000)), 48000);
+            let new = config(64, 96000);
+            r.pending_apply = Some(DeferredApply {
+                config: new.clone(),
+                rate: 96000,
+                force_rate,
+            });
+            r.source_pending = true;
+            // the last try was just now, so this stops before it opens a device
+            assert_eq!(r.recover(), Ok(false));
+            assert_eq!(r.wanted, Some(new));
+            assert_eq!((r.rate, r.force_rate), (96000, force_rate));
+            assert!(r.pending_apply.is_none() && !r.source_pending);
+            assert_eq!(retry_rate(r.force_rate, r.rate, Some(44100)), opened);
+            assert_eq!(r.take_unmute_plan(), UnmutePlan::Unmute);
+        }
+    }
+
+    #[test]
+    fn unmuting_applies_what_was_deferred() {
+        let mut r = stopped_runner();
+        r.mute = true;
+        let deferred = DeferredApply {
+            config: NativeConfig {
+                output: "Other".into(),
+                buffer: 64,
+                ..Default::default()
+            },
+            rate: 44100,
+            force_rate: true,
+        };
+        r.pending_apply = Some(deferred.clone());
+        assert_eq!(r.take_unmute_plan(), UnmutePlan::Route(deferred));
+        assert!(r.pending_apply.is_none());
+        r.source_pending = true;
+        assert_eq!(r.take_unmute_plan(), UnmutePlan::SyncSource);
+        assert_eq!(r.take_unmute_plan(), UnmutePlan::Unmute);
     }
 
     fn stopped_runner() -> Runner {
