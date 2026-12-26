@@ -22,22 +22,111 @@ use eq::{Band, F_MAX, F_MIN, Kind, Preset, Settings};
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-// Warm graphite faceplate, tuned in OKLCH around hue 70; amber is the only accent, band hues share one lightness.
-const BG: Color32 = Color32::from_rgb(0x19, 0x17, 0x14);
-const RAISED: Color32 = Color32::from_rgb(0x25, 0x22, 0x1f);
-const HOVER: Color32 = Color32::from_rgb(0x30, 0x2d, 0x2a);
-const PRESS: Color32 = Color32::from_rgb(0x3e, 0x3a, 0x36);
-const WELL: Color32 = Color32::from_rgb(0x0e, 0x0c, 0x0a);
-const LINE: Color32 = Color32::from_rgb(0x37, 0x33, 0x30);
-const INK: Color32 = Color32::from_rgb(0xeb, 0xe7, 0xdf);
-const INK_DIM: Color32 = Color32::from_rgb(0xa2, 0x9e, 0x96);
-const OFF: Color32 = Color32::from_rgb(0x67, 0x63, 0x5d);
-const ACCENT: Color32 = Color32::from_rgb(0xf5, 0xae, 0x39);
-const ACCENT_DIM: Color32 = Color32::from_rgb(0x52, 0x37, 0x09);
+/// One look of the window: dark surfaces, ink and a single accent. Meter and band colours are the same in all of them.
+pub struct Skin {
+    pub name: &'static str,
+    pub bg: Color32,
+    pub raised: Color32,
+    pub hover: Color32,
+    pub press: Color32,
+    pub well: Color32,
+    pub line: Color32,
+    pub ink: Color32,
+    pub ink_dim: Color32,
+    pub off: Color32,
+    pub accent: Color32,
+    pub accent_dim: Color32,
+}
+
+// each tuned like Graphite, the first and default: surfaces around one hue, band hues share one lightness
+pub const SKINS: [Skin; 5] = [
+    Skin {
+        name: "Graphite",
+        bg: Color32::from_rgb(0x19, 0x17, 0x14),
+        raised: Color32::from_rgb(0x25, 0x22, 0x1f),
+        hover: Color32::from_rgb(0x30, 0x2d, 0x2a),
+        press: Color32::from_rgb(0x3e, 0x3a, 0x36),
+        well: Color32::from_rgb(0x0e, 0x0c, 0x0a),
+        line: Color32::from_rgb(0x37, 0x33, 0x30),
+        ink: Color32::from_rgb(0xeb, 0xe7, 0xdf),
+        ink_dim: Color32::from_rgb(0xa2, 0x9e, 0x96),
+        off: Color32::from_rgb(0x67, 0x63, 0x5d),
+        accent: Color32::from_rgb(0xf5, 0xae, 0x39),
+        accent_dim: Color32::from_rgb(0x52, 0x37, 0x09),
+    },
+    Skin {
+        name: "Slate",
+        bg: Color32::from_rgb(0x14, 0x17, 0x1b),
+        raised: Color32::from_rgb(0x1e, 0x23, 0x29),
+        hover: Color32::from_rgb(0x29, 0x30, 0x38),
+        press: Color32::from_rgb(0x35, 0x3d, 0x47),
+        well: Color32::from_rgb(0x0a, 0x0c, 0x0f),
+        line: Color32::from_rgb(0x2f, 0x36, 0x3e),
+        ink: Color32::from_rgb(0xe1, 0xe7, 0xee),
+        ink_dim: Color32::from_rgb(0x96, 0x9f, 0xa9),
+        off: Color32::from_rgb(0x5c, 0x64, 0x6d),
+        accent: Color32::from_rgb(0x5c, 0xc8, 0xf0),
+        accent_dim: Color32::from_rgb(0x0c, 0x3a, 0x4e),
+    },
+    Skin {
+        name: "Pine",
+        bg: Color32::from_rgb(0x13, 0x18, 0x16),
+        raised: Color32::from_rgb(0x1c, 0x24, 0x21),
+        hover: Color32::from_rgb(0x27, 0x30, 0x2c),
+        press: Color32::from_rgb(0x33, 0x3d, 0x38),
+        well: Color32::from_rgb(0x09, 0x0d, 0x0b),
+        line: Color32::from_rgb(0x2d, 0x37, 0x33),
+        ink: Color32::from_rgb(0xe2, 0xe9, 0xe5),
+        ink_dim: Color32::from_rgb(0x97, 0xa2, 0x9c),
+        off: Color32::from_rgb(0x5c, 0x66, 0x61),
+        accent: Color32::from_rgb(0x3f, 0xd0, 0xb0),
+        accent_dim: Color32::from_rgb(0x0b, 0x41, 0x36),
+    },
+    Skin {
+        name: "Plum",
+        bg: Color32::from_rgb(0x18, 0x15, 0x1a),
+        raised: Color32::from_rgb(0x23, 0x1f, 0x26),
+        hover: Color32::from_rgb(0x2e, 0x2a, 0x32),
+        press: Color32::from_rgb(0x3b, 0x36, 0x40),
+        well: Color32::from_rgb(0x0d, 0x0b, 0x0e),
+        line: Color32::from_rgb(0x35, 0x30, 0x39),
+        ink: Color32::from_rgb(0xe8, 0xe3, 0xec),
+        ink_dim: Color32::from_rgb(0xa0, 0x99, 0xa6),
+        off: Color32::from_rgb(0x65, 0x5f, 0x6a),
+        accent: Color32::from_rgb(0xc7, 0x9b, 0xf7),
+        accent_dim: Color32::from_rgb(0x3f, 0x25, 0x60),
+    },
+    Skin {
+        name: "Mono",
+        bg: Color32::from_rgb(0x16, 0x16, 0x16),
+        raised: Color32::from_rgb(0x21, 0x21, 0x21),
+        hover: Color32::from_rgb(0x2c, 0x2c, 0x2c),
+        press: Color32::from_rgb(0x39, 0x39, 0x39),
+        well: Color32::from_rgb(0x0b, 0x0b, 0x0b),
+        line: Color32::from_rgb(0x33, 0x33, 0x33),
+        ink: Color32::from_rgb(0xe8, 0xe8, 0xe8),
+        ink_dim: Color32::from_rgb(0x9e, 0x9e, 0x9e),
+        off: Color32::from_rgb(0x63, 0x63, 0x63),
+        accent: Color32::from_rgb(0xf2, 0xf2, 0xf2),
+        accent_dim: Color32::from_rgb(0x44, 0x44, 0x44),
+    },
+];
+static SKIN: AtomicUsize = AtomicUsize::new(0);
+
+/// The skin in use.
+fn skin() -> &'static Skin {
+    &SKINS[SKIN.load(Ordering::Relaxed)]
+}
+
+/// Index of the skin called `name`; Graphite for a name this version doesn't know.
+fn skin_index(name: &str) -> usize {
+    SKINS.iter().position(|s| s.name == name).unwrap_or(0)
+}
+
 const OK: Color32 = Color32::from_rgb(0x7c, 0xcd, 0x8e);
 const WARN: Color32 = Color32::from_rgb(0xe9, 0xd2, 0x5b);
 const ERR: Color32 = Color32::from_rgb(0xf3, 0x63, 0x56);
@@ -226,7 +315,7 @@ fn mono(size: f32) -> FontId {
 fn cap(text: &str) -> RichText {
     RichText::new(text)
         .font(strong(10.5))
-        .color(INK_DIM)
+        .color(skin().ink_dim)
         .extra_letter_spacing(1.0)
 }
 
@@ -257,9 +346,9 @@ fn eq_button(bypass: bool, size: Vec2) -> egui::Button<'static> {
     if bypass {
         egui::Button::new(big("Bypassed", WARN))
     } else {
-        egui::Button::new(big("EQ on", ACCENT))
-            .fill(ACCENT_DIM)
-            .stroke(Stroke::new(1.0, ACCENT))
+        egui::Button::new(big("EQ on", skin().accent))
+            .fill(skin().accent_dim)
+            .stroke(Stroke::new(1.0, skin().accent))
     }
     .min_size(size)
 }
@@ -270,7 +359,7 @@ fn mute_button(mute: bool, size: Vec2) -> egui::Button<'static> {
             .fill(ERR_DIM)
             .stroke(Stroke::new(1.0, ERR))
     } else {
-        egui::Button::new(big("Mute", INK))
+        egui::Button::new(big("Mute", skin().ink))
     }
     .min_size(size)
 }
@@ -307,16 +396,25 @@ fn switch(ui: &mut egui::Ui, on: &mut bool, text: impl Into<egui::WidgetText>) -
     let lamp = pos2(r.left() + 7.0, r.center().y);
     let lively = resp.hovered() || resp.has_focus();
     if *on {
-        p.circle_filled(lamp, 4.5, ACCENT);
+        p.circle_filled(lamp, 4.5, skin().accent);
     } else {
-        let ring = if lively { INK_DIM } else { OFF };
+        let ring = if lively { skin().ink_dim } else { skin().off };
         p.circle_stroke(lamp, 4.0, Stroke::new(1.0, ring));
     }
-    let ink = if *on || lively { INK } else { INK_DIM };
+    let ink = if *on || lively {
+        skin().ink
+    } else {
+        skin().ink_dim
+    };
     let at = pos2(r.left() + 18.0, r.center().y - galley.size().y / 2.0);
     p.galley(at, galley, ink);
     if resp.has_focus() {
-        p.rect_stroke(r, 4.0, Stroke::new(1.0, ACCENT), egui::StrokeKind::Outside);
+        p.rect_stroke(
+            r,
+            4.0,
+            Stroke::new(1.0, skin().accent),
+            egui::StrokeKind::Outside,
+        );
     }
     resp
 }
@@ -355,7 +453,11 @@ fn theme(ctx: &egui::Context) {
         .families
         .insert(FontFamily::Monospace, vec!["GeistMono".to_owned()]);
     ctx.set_fonts(fonts);
+    restyle(ctx);
+}
 
+/// Styles egui for the skin in use.
+fn restyle(ctx: &egui::Context) {
     // one fixed look: the palette is tuned for a dim studio, not for macOS light mode
     ctx.set_theme(egui::Theme::Dark);
     ctx.style_mut_of(egui::Theme::Dark, |st| {
@@ -378,31 +480,31 @@ fn theme(ctx: &egui::Context) {
         st.spacing.tooltip_width = 360.0;
 
         let v = &mut st.visuals;
-        v.panel_fill = BG;
-        v.window_fill = RAISED;
-        v.window_stroke = Stroke::new(1.0, LINE);
+        v.panel_fill = skin().bg;
+        v.window_fill = skin().raised;
+        v.window_stroke = Stroke::new(1.0, skin().line);
         v.window_corner_radius = CornerRadius::same(8);
         v.menu_corner_radius = CornerRadius::same(6);
-        v.extreme_bg_color = WELL;
-        v.faint_bg_color = RAISED;
-        v.weak_text_color = Some(INK_DIM);
-        v.hyperlink_color = ACCENT;
+        v.extreme_bg_color = skin().well;
+        v.faint_bg_color = skin().raised;
+        v.weak_text_color = Some(skin().ink_dim);
+        v.hyperlink_color = skin().accent;
         v.warn_fg_color = WARN;
         v.error_fg_color = ERR;
-        v.selection.bg_fill = ACCENT_DIM;
-        v.selection.stroke = Stroke::new(1.0, ACCENT);
+        v.selection.bg_fill = skin().accent_dim;
+        v.selection.stroke = Stroke::new(1.0, skin().accent);
         let w = &mut v.widgets;
         for (wv, fill, edge) in [
-            (&mut w.noninteractive, RAISED, LINE),
-            (&mut w.inactive, RAISED, LINE),
-            (&mut w.hovered, HOVER, OFF),
-            (&mut w.active, PRESS, ACCENT),
-            (&mut w.open, HOVER, ACCENT),
+            (&mut w.noninteractive, skin().raised, skin().line),
+            (&mut w.inactive, skin().raised, skin().line),
+            (&mut w.hovered, skin().hover, skin().off),
+            (&mut w.active, skin().press, skin().accent),
+            (&mut w.open, skin().hover, skin().accent),
         ] {
             wv.bg_fill = fill;
             wv.weak_bg_fill = fill;
             wv.bg_stroke = Stroke::new(1.0, edge);
-            wv.fg_stroke = Stroke::new(1.0, INK);
+            wv.fg_stroke = Stroke::new(1.0, skin().ink);
             wv.corner_radius = CornerRadius::same(4);
             wv.expansion = 0.0;
         }
@@ -460,7 +562,11 @@ fn rect_bits(r: Rect) -> [u32; 4] {
 
 /// The old egui_plot grid colour: lines `spacing` px apart fade in from 8 px to full ink at 900 px.
 fn grid_color(spacing: f32) -> Option<Color32> {
-    (spacing > 8.0).then(|| INK.gamma_multiply(((spacing - 8.0) / 892.0).min(1.0).powf(0.8)))
+    (spacing > 8.0).then(|| {
+        skin()
+            .ink
+            .gamma_multiply(((spacing - 8.0) / 892.0).min(1.0).powf(0.8))
+    })
 }
 
 /// A strip of quads between `pts` and the line at `zero`; a polygon fill would need the shape to be convex.
@@ -547,7 +653,7 @@ fn plot_mesh(
     };
     let zero = y_of_db(r, 0.0);
     let eq = pts(&mut c.full.iter().map(|p| p[1]));
-    let color = if s.bypass { OFF } else { ACCENT };
+    let color = if s.bypass { skin().off } else { skin().accent };
     // amber wash between the curve and 0 dB shows what is boosted or cut
     shapes.push(Shape::mesh(wash(&eq, zero, color.gamma_multiply(0.16))));
     if let Some(i) = selected {
@@ -562,7 +668,7 @@ fn plot_mesh(
     // egui_plot's loose dashes: 10 px, golden-ratio gaps
     shapes.extend(Shape::dashed_line(
         &pts(&mut c.full.iter().map(|p| p[1] + c.pre)),
-        Stroke::new(1.0, OFF),
+        Stroke::new(1.0, skin().off),
         10.0,
         6.18,
     ));
@@ -1427,8 +1533,8 @@ impl Shared {
             // the buttons take their room first, so a long status line is cut short instead of running under them
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let size = Vec2::new(84.0, 28.0);
-                let start = egui::Button::new(big("Start", BG)).fill(ACCENT);
-                let stop = egui::Button::new(big("Stop", INK));
+                let start = egui::Button::new(big("Start", skin().bg)).fill(skin().accent);
+                let stop = egui::Button::new(big("Stop", skin().ink));
                 self.start_stop(ui, st, start.min_size(size), stop.min_size(size));
                 if ui
                     .add(eq_button(self.s.bypass, Vec2::new(104.0, 28.0)))
@@ -1468,14 +1574,14 @@ impl Shared {
         let (r, lamp_resp) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
         lamp_resp.on_hover_text(STATE_TIP);
         ui.painter().circle_filled(r.center(), 4.5, lamp);
-        ui.label(RichText::new(state).font(strong(16.0)).color(INK))
+        ui.label(RichText::new(state).font(strong(16.0)).color(skin().ink))
             .on_hover_text(STATE_TIP);
         if !st.connected {
             return;
         }
         let item = |ui: &mut egui::Ui, text: &str, warn: bool| {
             ui.add_space(6.0);
-            let color = if warn { WARN } else { INK_DIM };
+            let color = if warn { WARN } else { skin().ink_dim };
             ui.label(RichText::new(text).monospace().color(color))
         };
         let configured = self.s.samplerate;
@@ -1585,7 +1691,11 @@ impl Shared {
             let name = ui.label(cap("PREAMP")).id;
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.s.auto_preamp {
-                    ui.label(RichText::new(format!("{pre:.1} dB")).monospace().color(INK));
+                    ui.label(
+                        RichText::new(format!("{pre:.1} dB"))
+                            .monospace()
+                            .color(skin().ink),
+                    );
                 } else {
                     let manual = ui
                         .add(
@@ -1619,20 +1729,20 @@ impl Shared {
         let (text, color, tip) = if !self.s.limiter {
             (
                 "Limiter off",
-                if limiter { ERR } else { INK_DIM },
+                if limiter { ERR } else { skin().ink_dim },
                 "Peaks above 0 dB clip and distort. Use Auto or lower the preamp, or turn the limiter on.",
             )
         } else if limiter {
             (
                 "Limiter active",
-                ACCENT,
+                skin().accent,
                 "The EQ boosts more than the preamp takes away, so loud peaks are turned down instead of clipping. \
                  Lower the preamp or use Auto to keep the full dynamics.",
             )
         } else {
             (
                 "Limiter ready",
-                INK,
+                skin().ink,
                 "The preamp covers the EQ's boost, so only a rare peak of a loud song is turned down.",
             )
         };
@@ -1790,7 +1900,7 @@ impl Shared {
             )
             .changed();
             if !st.low_latency.is_empty() {
-                ui.label(RichText::new(st.low_latency).small().color(INK_DIM));
+                ui.label(RichText::new(st.low_latency).small().color(skin().ink_dim));
             }
         });
         ui.add_space(8.0);
@@ -1811,6 +1921,29 @@ impl Shared {
         {
             self.save_soon();
         }
+        ui.add_space(8.0);
+        ui.label(cap("LOOK"));
+        ui.horizontal(|ui| {
+            ui.label("Skin");
+            let mut name = skin().name;
+            egui::ComboBox::from_id_salt("skin")
+                .selected_text(name)
+                .show_ui(ui, |ui| {
+                    for s in &SKINS {
+                        ui.selectable_value(&mut name, s.name, s.name);
+                    }
+                })
+                .response
+                .on_hover_text("Colours of the window. The menu bar icon keeps its own.");
+            if name != skin().name {
+                self.s.skin = name.into();
+                SKIN.store(skin_index(name), Ordering::Relaxed);
+                restyle(ui.ctx());
+                // its colours are baked into the mesh
+                self.plot = PlotCache::default();
+                self.save_soon();
+            }
+        });
         ui.add_space(8.0);
         ui.label(
             RichText::new(
@@ -1997,7 +2130,7 @@ impl Shared {
         let mut scroll_q = false;
 
         let well = Frame::new()
-            .fill(WELL)
+            .fill(skin().well)
             .corner_radius(6)
             .inner_margin(Margin {
                 left: 6,
@@ -2089,7 +2222,7 @@ impl Shared {
                     Align2::RIGHT_CENTER,
                     label,
                     mono(10.0),
-                    INK_DIM,
+                    skin().ink_dim,
                 );
             }
             for (f, label) in [
@@ -2109,7 +2242,7 @@ impl Shared {
                     Align2::CENTER_TOP,
                     label,
                     mono(10.0),
-                    INK_DIM,
+                    skin().ink_dim,
                 );
             }
             // grid and curves are tessellated once per change, then repainted as one mesh
@@ -2139,11 +2272,11 @@ impl Shared {
                 under.add(Shape::mesh(wash(
                     &pre,
                     r.bottom(),
-                    INK_DIM.gamma_multiply(0.14),
+                    skin().ink_dim.gamma_multiply(0.14),
                 )));
                 under.add(Shape::line(
                     pre,
-                    Stroke::new(1.0, INK_DIM.gamma_multiply(0.35)),
+                    Stroke::new(1.0, skin().ink_dim.gamma_multiply(0.35)),
                 ));
                 if !s.mute {
                     let mut post = Vec::with_capacity(c.full.len());
@@ -2153,7 +2286,7 @@ impl Shared {
                     }));
                     under.add(Shape::line(
                         post,
-                        Stroke::new(1.0, INK.gamma_multiply(0.55)),
+                        Stroke::new(1.0, skin().ink.gamma_multiply(0.55)),
                     ));
                 }
             }
@@ -2168,13 +2301,13 @@ impl Shared {
                 };
                 let radius = if selected == Some(i) { 10.0 } else { 8.0 };
                 // the number rides in the dot, so neighbours never cover each other's label; hollow = band off
-                painter.circle_filled(p, radius + 2.0, WELL);
+                painter.circle_filled(p, radius + 2.0, skin().well);
                 let ink = if b.on {
                     painter.circle_filled(p, radius, band_color(i));
-                    WELL
+                    skin().well
                 } else {
-                    painter.circle_stroke(p, radius, Stroke::new(1.0, INK_DIM));
-                    INK_DIM
+                    painter.circle_stroke(p, radius, Stroke::new(1.0, skin().ink_dim));
+                    skin().ink_dim
                 };
                 painter.text(p, Align2::CENTER_CENTER, BAND_NUMBERS[i], strong(12.0), ink);
             }
@@ -2184,7 +2317,7 @@ impl Shared {
                     Align2::RIGHT_TOP,
                     format!("{:.0} Hz  {:+.1} dB", freq_of_x(r, p.x), db_of_y(r, p.y)),
                     mono(11.0),
-                    INK,
+                    skin().ink,
                 );
             }
             // only on a dot: over the open graph a tip would cover the curve
@@ -2262,10 +2395,10 @@ impl Shared {
 
             let color = band_color(i);
             if selected {
-                p.rect_filled(col, 0.0, RAISED);
+                p.rect_filled(col, 0.0, skin().raised);
             }
             // the band's colour runs along the top of its column while it is on
-            let rule = if b.on { color } else { LINE };
+            let rule = if b.on { color } else { skin().line };
             p.hline(
                 col.x_range().shrink(1.0),
                 col.top() + 1.0,
@@ -2274,10 +2407,10 @@ impl Shared {
             // hollow = band off, as on the graph
             let num = if b.on {
                 p.circle_filled(lamp, 9.5, color);
-                WELL
+                skin().well
             } else {
-                p.circle_stroke(lamp, 9.0, Stroke::new(1.0, OFF));
-                INK_DIM
+                p.circle_stroke(lamp, 9.0, Stroke::new(1.0, skin().off));
+                skin().ink_dim
             };
             p.text(
                 lamp,
@@ -2287,20 +2420,29 @@ impl Shared {
                 num,
             );
             if kind.hovered() || kind.has_focus() {
-                p.rect_filled(glyph, 4.0, HOVER);
+                p.rect_filled(glyph, 4.0, skin().hover);
             }
             if switch.hovered() || switch.has_focus() {
-                let ring = if switch.has_focus() { ACCENT } else { OFF };
+                let ring = if switch.has_focus() {
+                    skin().accent
+                } else {
+                    skin().off
+                };
                 p.circle_stroke(lamp, 12.0, Stroke::new(1.0, ring));
             }
             if resp.has_focus() {
-                p.rect_stroke(col, 0.0, Stroke::new(1.0, ACCENT), egui::StrokeKind::Inside);
+                p.rect_stroke(
+                    col,
+                    0.0,
+                    Stroke::new(1.0, skin().accent),
+                    egui::StrokeKind::Inside,
+                );
             }
             let curve = Rect::from_center_size(
                 glyph.center(),
                 Vec2::new((glyph.width() - 10.0).min(28.0), 13.0),
             );
-            p.add(kind_glyph(b, curve, if b.on { color } else { OFF }));
+            p.add(kind_glyph(b, curve, if b.on { color } else { skin().off }));
             egui::Popup::menu(&kind).show(|ui| {
                 for k in Kind::ALL {
                     if kind_row(ui, k, b, color) {
@@ -2322,7 +2464,7 @@ impl Shared {
                     .layout(egui::Layout::top_down_justified(egui::Align::Center)),
             );
             if !b.on {
-                ui.visuals_mut().override_text_color = Some(INK_DIM);
+                ui.visuals_mut().override_text_color = Some(skin().ink_dim);
             }
             let n = i + 1;
             // never finer than the 0.1 Hz the value is rounded to, or an arrow key's step would round back
@@ -2357,7 +2499,7 @@ impl Shared {
             } else {
                 let none = ui.add_sized(
                     [rows.width(), FIELD_H],
-                    egui::Label::new(RichText::new("—").monospace().color(OFF)),
+                    egui::Label::new(RichText::new("—").monospace().color(skin().off)),
                 );
                 (none.on_hover_text("Pass filters have no gain"), false)
             };
@@ -2382,7 +2524,11 @@ impl Shared {
         }
         for i in 1..eq::N_BANDS {
             let x = strip.left() + i as f32 * w;
-            p.vline(x, strip.y_range().shrink(8.0), Stroke::new(1.0, LINE));
+            p.vline(
+                x,
+                strip.y_range().shrink(8.0),
+                Stroke::new(1.0, skin().line),
+            );
         }
         changed
     }
@@ -2454,24 +2600,28 @@ fn kind_row(ui: &mut egui::Ui, k: Kind, b: &Band, color: Color32) -> bool {
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, k.label()));
     let p = ui.painter();
     if resp.hovered() || resp.has_focus() {
-        p.rect_filled(r, 4.0, HOVER);
+        p.rect_filled(r, 4.0, skin().hover);
     }
     let y = r.center().y;
     if on {
-        p.circle_filled(pos2(r.left() + 9.0, y), 3.5, ACCENT);
+        p.circle_filled(pos2(r.left() + 9.0, y), 3.5, skin().accent);
     }
     let shape = Band {
         kind: k,
         ..b.clone()
     };
     let curve = Rect::from_center_size(pos2(r.left() + 36.0, y), Vec2::new(28.0, 13.0));
-    p.add(kind_glyph(&shape, curve, if on { color } else { INK_DIM }));
+    p.add(kind_glyph(
+        &shape,
+        curve,
+        if on { color } else { skin().ink_dim },
+    ));
     p.text(
         pos2(r.left() + 60.0, y),
         Align2::LEFT_CENTER,
         k.label(),
         FontId::proportional(13.0),
-        if on { INK } else { INK_DIM },
+        if on { skin().ink } else { skin().ink_dim },
     );
     resp.on_hover_text(kind_tooltip(k)).clicked()
 }
@@ -2595,7 +2745,7 @@ fn meters(
             Align2::CENTER_CENTER,
             label,
             mono(9.5),
-            INK_DIM,
+            skin().ink_dim,
         );
     }
     for (k, (label, (peaks, rms, hold))) in ["IN", "OUT"].into_iter().zip(sides).enumerate() {
@@ -2614,14 +2764,14 @@ fn meters(
             Align2::CENTER_TOP,
             label,
             strong(10.5),
-            INK_DIM,
+            skin().ink_dim,
         );
         p.text(
             egui::pos2(mid, rect.top() + 14.0),
             Align2::CENTER_TOP,
             db_text(max_peak),
             mono(13.0),
-            INK,
+            skin().ink,
         );
         // an idle engine reports no channels; the bars just stay dark
         for ch in 0..2 {
@@ -2631,7 +2781,7 @@ fn meters(
             let span = |lo: f32, hi: f32| {
                 egui::Rect::from_min_max(egui::pos2(x, y_of(hi)), egui::pos2(x + bar_w, y_of(lo)))
             };
-            p.rect_filled(span(-60.0, 0.0), 1.0, WELL);
+            p.rect_filled(span(-60.0, 0.0), 1.0, skin().well);
             fill_zones(&p, span, -60.0, level, 0.4);
             fill_zones(&p, span, level.max(-60.0), peak, 0.9);
             let held = hold.get(ch);
@@ -2641,14 +2791,14 @@ fn meters(
         }
         // the scale's marks cut the bars, so a level reads off them directly
         for (db, _) in &METER_SCALE[1..7] {
-            p.hline(x0..=x0 + pair_w, y_of(*db), Stroke::new(1.0, BG));
+            p.hline(x0..=x0 + pair_w, y_of(*db), Stroke::new(1.0, skin().bg));
         }
         p.text(
             egui::pos2(mid, bot + 5.0),
             Align2::CENTER_TOP,
             format!("RMS {:>5}", db_text(max_rms)),
             mono(9.5),
-            INK_DIM,
+            skin().ink_dim,
         );
     }
 }
@@ -2688,9 +2838,9 @@ fn rate_mismatch(measured: u32, configured: u32) -> bool {
 /// Lamp colour and text for the engine's state; `running` is false until Start and after Stop.
 fn engine_state(st: &Status, running: bool) -> (Color32, &'static str) {
     match (st.connected, st.running) {
-        (false, _) => (OFF, "Starting…"),
+        (false, _) => (skin().off, "Starting…"),
         (true, true) => (OK, "Running"),
-        (true, false) if !running => (OFF, "Stopped"),
+        (true, false) if !running => (skin().off, "Stopped"),
         (true, false) => (WARN, "Inactive"),
     }
 }
@@ -2853,7 +3003,7 @@ impl Shared {
         egui::Panel::top("bar")
             .frame(
                 Frame::new()
-                    .fill(BG)
+                    .fill(skin().bg)
                     .inner_margin(Margin::symmetric(12, 10)),
             )
             .show(ui, |ui| self.header(ui, st));
@@ -2861,10 +3011,10 @@ impl Shared {
         egui::Panel::right("io")
             .resizable(false)
             .exact_size(172.0)
-            .frame(Frame::new().fill(BG).inner_margin(Margin::same(12)))
+            .frame(Frame::new().fill(skin().bg).inner_margin(Margin::same(12)))
             .show(ui, |ui| changed |= self.io_strip(ui, st));
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG).inner_margin(Margin::same(12)))
+            .frame(Frame::new().fill(skin().bg).inner_margin(Margin::same(12)))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
                 // scrolls only when warnings or a zoomed-in window leave too little room
@@ -2966,10 +3116,16 @@ impl Shared {
                     .max_height(ui.available_height() - 34.0)
                     .show(ui, |ui| {
                         for (title, lines) in help::SECTIONS {
-                            ui.label(RichText::new(*title).font(strong(14.5)).color(ACCENT));
+                            ui.label(
+                                RichText::new(*title)
+                                    .font(strong(14.5))
+                                    .color(skin().accent),
+                            );
                             for line in *lines {
                                 match help::code(line) {
-                                    Some(c) => ui.label(RichText::new(c).monospace().color(INK)),
+                                    Some(c) => {
+                                        ui.label(RichText::new(c).monospace().color(skin().ink))
+                                    }
                                     None => ui.label(format!("- {line}")),
                                 };
                             }
@@ -3000,8 +3156,8 @@ impl Shared {
     fn popover_ui(&mut self, ui: &mut egui::Ui, st: &Status) {
         let ctx = ui.ctx().clone();
         let frame = Frame::new()
-            .fill(BG)
-            .stroke(Stroke::new(1.0, LINE))
+            .fill(skin().bg)
+            .stroke(Stroke::new(1.0, skin().line))
             .inner_margin(Margin::same(12));
         let margin = frame.total_margin().sum().y;
         let (body_h, footer_h) = egui::CentralPanel::default()
@@ -3050,7 +3206,7 @@ impl Shared {
             let (r, lamp_resp) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
             lamp_resp.on_hover_text(STATE_TIP);
             ui.painter().circle_filled(r.center(), 4.0, lamp);
-            ui.label(RichText::new(state).font(strong(14.5)).color(INK))
+            ui.label(RichText::new(state).font(strong(14.5)).color(skin().ink))
                 .on_hover_text(STATE_TIP);
             let mut parts: Vec<(String, Color32, &str)> = Vec::new();
             if st.connected {
@@ -3058,20 +3214,24 @@ impl Shared {
                     let c = if rate_mismatch(rate, self.s.samplerate) {
                         WARN
                     } else {
-                        INK_DIM
+                        skin().ink_dim
                     };
                     parts.push((format!("{rate} Hz"), c, RATE_TIP));
                 }
-                parts.extend(latency(st).map(|(text, tip)| (text, INK_DIM, tip)));
+                parts.extend(latency(st).map(|(text, tip)| (text, skin().ink_dim, tip)));
                 if st.underruns > 0 {
-                    parts.push((format!("underruns {}", st.underruns), INK_DIM, UNDERRUN_TIP));
+                    parts.push((
+                        format!("underruns {}", st.underruns),
+                        skin().ink_dim,
+                        UNDERRUN_TIP,
+                    ));
                 }
             }
             let mut job = egui::text::LayoutJob::default();
             for (i, (text, color, _)) in parts.iter().enumerate() {
                 let fmt = |c| egui::TextFormat::simple(mono(11.5), c);
                 if i > 0 {
-                    job.append(" · ", 0.0, fmt(INK_DIM));
+                    job.append(" · ", 0.0, fmt(skin().ink_dim));
                 }
                 job.append(text, 0.0, fmt(*color));
             }
@@ -3142,13 +3302,15 @@ impl Shared {
                         n.clone()
                     };
                     let mut b = egui::Button::new(RichText::new(text).color(if active {
-                        ACCENT
+                        skin().accent
                     } else {
-                        INK
+                        skin().ink
                     }))
                     .truncate();
                     if active {
-                        b = b.fill(ACCENT_DIM).stroke(Stroke::new(1.0, ACCENT));
+                        b = b
+                            .fill(skin().accent_dim)
+                            .stroke(Stroke::new(1.0, skin().accent));
                     }
                     if ui.add(b).on_hover_text("Load this preset").clicked() {
                         pick = Some(n.clone());
@@ -3191,13 +3353,20 @@ impl Shared {
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(cap(name));
-                    ui.label(RichText::new(value.as_str()).font(mono(12.5)).color(INK));
+                    ui.label(
+                        RichText::new(value.as_str())
+                            .font(mono(12.5))
+                            .color(skin().ink),
+                    );
                     let (bar, _) = ui
                         .allocate_exact_size(Vec2::new(ui.available_width(), 2.0), Sense::hover());
                     let lit = Rect::from_min_size(bar.min, Vec2::new(bar.width() * fill, 2.0));
-                    ui.painter().rect_filled(bar, 0.0, WELL);
-                    ui.painter()
-                        .rect_filled(lit, 0.0, if fill >= 0.9 { ERR } else { INK_DIM });
+                    ui.painter().rect_filled(bar, 0.0, skin().well);
+                    ui.painter().rect_filled(
+                        lit,
+                        0.0,
+                        if fill >= 0.9 { ERR } else { skin().ink_dim },
+                    );
                 })
                 .response
                 .on_hover_text(&tip);
@@ -3231,7 +3400,8 @@ impl Shared {
     fn popover_footer(&mut self, ui: &mut egui::Ui, st: &Status, ctx: &egui::Context) {
         ui.separator();
         ui.horizontal(|ui| {
-            let start = egui::Button::new(RichText::new("Start").color(BG)).fill(ACCENT);
+            let start =
+                egui::Button::new(RichText::new("Start").color(skin().bg)).fill(skin().accent);
             self.start_stop(ui, st, start, egui::Button::new("Stop"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -3287,9 +3457,9 @@ fn hmeter(
         Align2::LEFT_CENTER,
         label,
         strong(10.5),
-        INK_DIM,
+        skin().ink_dim,
     );
-    p.rect_filled(bar, 1.0, WELL);
+    p.rect_filled(bar, 1.0, skin().well);
     let span = |lo: f32, hi: f32| egui::Rect::from_x_y_ranges(x_of(lo)..=x_of(hi), bar.y_range());
     fill_zones(&p, span, -60.0, level, 0.4);
     fill_zones(&p, span, level.max(-60.0), peak, 0.9);
@@ -3298,14 +3468,14 @@ fn hmeter(
     }
     // cut at the same marks as the full editor's meters
     for (db, _) in &METER_SCALE[1..7] {
-        p.vline(x_of(*db), bar.y_range(), Stroke::new(1.0, BG));
+        p.vline(x_of(*db), bar.y_range(), Stroke::new(1.0, skin().bg));
     }
     p.text(
         egui::pos2(rect.right(), rect.center().y),
         Align2::RIGHT_CENTER,
         db_text(peak_readout),
         mono(11.0),
-        INK,
+        skin().ink,
     );
 }
 
@@ -3461,6 +3631,7 @@ fn main() -> eframe::Result {
         "EON EQ",
         options,
         Box::new(move |cc| {
+            SKIN.store(skin_index(&shared.s.skin), Ordering::Relaxed);
             theme(&cc.egui_ctx);
             {
                 let wake_ctx = cc.egui_ctx.clone();
@@ -3822,11 +3993,11 @@ mod tests {
     #[test]
     fn engine_state_follows_start_and_stop() {
         for (connected, engine_running, running, want) in [
-            (false, true, true, (OFF, "Starting…")),
+            (false, true, true, (skin().off, "Starting…")),
             (true, true, true, (OK, "Running")),
             // still fading out after Stop
             (true, true, false, (OK, "Running")),
-            (true, false, false, (OFF, "Stopped")),
+            (true, false, false, (skin().off, "Stopped")),
             (true, false, true, (WARN, "Inactive")),
         ] {
             let st = Status {
@@ -3954,6 +4125,40 @@ mod tests {
         ] {
             assert!(!hide_shortcut(&[ignored]));
         }
+    }
+
+    /// Text, the accent and the lit buttons stay readable in every skin (WCAG contrast ratios).
+    #[test]
+    fn every_skin_is_readable() {
+        let lum = |c: Color32| {
+            let lin = |v: u8| {
+                let v = f64::from(v) / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        };
+        let ratio = |a, b| {
+            let (a, b) = (lum(a), lum(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        for s in &SKINS {
+            for (what, fg, bg, min) in [
+                ("ink", s.ink, s.raised, 7.0),
+                ("dim ink", s.ink_dim, s.raised, 4.5),
+                ("accent", s.accent, s.bg, 4.5),
+                ("EQ on", s.accent, s.accent_dim, 4.5),
+                ("off", s.off, s.bg, 2.5),
+            ] {
+                let r = ratio(fg, bg);
+                assert!(r >= min, "{} {what}: {r:.1} < {min}", s.name);
+            }
+        }
+        assert_eq!(skin_index("Plum"), 3);
+        assert_eq!(skin_index("gone in this version"), 0);
     }
 
     #[test]

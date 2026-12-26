@@ -108,6 +108,7 @@ EON EQ runs as a menu bar app only (`LSUIElement`).
 - **Left-click**: Compact popover with status, EQ/Bypass toggle, Mute (`M`), presets, the editable EQ graph and band strip, peak/RMS meters, gauges, output picker, Start/Stop, Full EQ, Troubleshooting, and Quit.
 - **Right-click**: Native menu bar menu.
 - **Window behavior**: Closing the window, `Cmd+W`, and `Cmd+Q` hide it to the menu bar (releasing GPU drawables). Use **Quit EON EQ** in the menu bar to exit and restore direct output.
+- **Skins**: Settings › **Skin** recolours the window: Graphite (default), Slate, Pine, Plum or Mono.
 - **Hidden launch**: Start silently with `--background` or enable **Start hidden in menu bar** in Settings. If the MacBook notch hides the icon, `Cmd`-drag it to the right.
 
 ## Files & Single Instance

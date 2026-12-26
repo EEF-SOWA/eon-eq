@@ -108,6 +108,7 @@ EON EQ는 독(Dock) 아이콘 없이 메뉴 바에만 상주합니다(`LSUIEleme
 - **좌클릭**: 팝오버 열기(상태, EQ/Bypass 전환, Mute `M`, 프리셋, 바로 편집하는 EQ 그래프와 밴드 조절부, 피크/RMS 미터, 게이지, 출력 장치 선택, Start/Stop, Full EQ, Troubleshooting, Quit).
 - **우클릭**: macOS 기본 메뉴 열기.
 - **창 닫기 동작**: 창 닫기 버튼, `Cmd+W`, `Cmd+Q`는 창만 메뉴 바로 숨깁니다(GPU 드로어블 메모리 해제). 완전히 종료하고 직접 출력으로 되돌리려면 메뉴 바에서 **Quit EON EQ**를 선택하세요.
+- **스킨**: Settings › **Skin**에서 창 색상을 고릅니다: Graphite(기본), Slate, Pine, Plum, Mono.
 - **숨김 실행**: `--background` 인자 또는 설정의 **Start hidden in menu bar**로 조용히 시작할 수 있습니다. 맥북 노치에 아이콘이 가리면 `Cmd` 키를 누른 채 오른쪽으로 드래그하세요.
 
 ## 파일 위치 및 단일 인스턴스

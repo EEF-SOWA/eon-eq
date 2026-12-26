@@ -4,10 +4,13 @@ use crate::engine::Status;
 use crate::eq::Settings;
 use crate::tap::{MsgId, MsgSetBool, MsgSetId, class, msg, sel};
 use crate::usage::Usage;
-use crate::{ACCENT, ERR, INK_DIM, db_text, engine_error, engine_state, start_disabled_reason};
+use crate::{ERR, db_text, engine_error, engine_state, start_disabled_reason};
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex};
+// the menu bar icon keeps Graphite's colours in every skin
+const ACCENT: eframe::egui::Color32 = crate::SKINS[0].accent;
+const INK_DIM: eframe::egui::Color32 = crate::SKINS[0].ink_dim;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{
     Icon, MouseButton, MouseButtonState, Rect, TrayIcon, TrayIconBuilder, TrayIconEvent,

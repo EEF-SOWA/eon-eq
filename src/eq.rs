@@ -173,6 +173,8 @@ pub struct Settings {
     pub analyzer: bool,
     pub presets: BTreeMap<String, Preset>,
     pub preset: String,
+    /// Name of the window's colour skin.
+    pub skin: String,
 }
 
 impl Settings {
@@ -217,6 +219,7 @@ impl Default for Settings {
             analyzer: true,
             presets: BTreeMap::new(),
             preset: String::new(),
+            skin: "Graphite".into(),
         }
     }
 }
