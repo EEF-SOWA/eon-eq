@@ -21,8 +21,8 @@ const RETRY: Duration = Duration::from_secs(2);
 const RETRY_MAX: Duration = Duration::from_secs(60);
 /// An engine that ran this long wasn't failing right away.
 const PROVEN: Duration = Duration::from_secs(10);
-/// How often an engine on the tap looks whether the driver can take over.
-const LOW_LATENCY_CHECK: Duration = Duration::from_secs(2);
+/// How long the tap stays after a call app stopped recording, so a mic mute doesn't switch back and forth.
+const CALL_RETURN_DELAY: Duration = Duration::from_secs(6);
 /// The first and the longest wait before the driver gets another chance after it failed.
 const LOW_LATENCY_RETRY: Duration = Duration::from_secs(60);
 const LOW_LATENCY_RETRY_MAX: Duration = Duration::from_secs(3600);
@@ -67,6 +67,9 @@ struct Runner {
     driver_retry: Duration,
     /// The last try through the driver ended with `ASLEEP`.
     asleep_before: bool,
+    /// When a call app was last seen recording; None once the call is over.
+    last_call_active: Option<Instant>,
+    last_call_scan: Instant,
 }
 
 const AUDIBLE_DBFS: f32 = -60.0;
@@ -87,6 +90,21 @@ fn needs_restart(old: &NativeConfig, new: &NativeConfig, rate: u32) -> bool {
 fn kept_rate(live: Option<(&NativeConfig, u32)>, new: &NativeConfig) -> Option<u32> {
     live.filter(|(old, _)| (&old.output, old.rate) == (&new.output, new.rate))
         .map(|(_, rate)| rate)
+}
+
+/// The next `last_call_active`, `last` being the one so far; `active` is None when the process list can't be read.
+fn call_active_update(
+    last: Option<Instant>,
+    exclude: bool,
+    active: Option<bool>,
+    now: Instant,
+) -> Option<Instant> {
+    match active {
+        _ if !exclude => None,
+        Some(true) => Some(now),
+        Some(false) => last.filter(|&t| now.duration_since(t) < CALL_RETURN_DELAY),
+        None => last,
+    }
 }
 
 /// The rate for another try: the one the device has now, which may have changed while nothing played, unless
@@ -150,6 +168,8 @@ impl Runner {
                 false,
                 "The driver failed; trying again later. Using the tap.",
             )
+        } else if self.last_call_active.is_some() && tap::tcc_preflight() == TccStatus::Granted {
+            (false, "In a call; using the tap to exclude call apps.")
         } else {
             (true, driver::PLAYING)
         };
@@ -182,6 +202,7 @@ impl Runner {
     fn open(&mut self, rate: u32) -> Result<(), String> {
         self.last_try = Instant::now();
         self.rate = rate;
+        self.scan_call_apps();
         let Some(c) = &self.wanted else {
             return Ok(());
         };
@@ -261,7 +282,7 @@ impl Runner {
     }
 
     /// Moves a healthy engine to the driver once that can be used, e.g. was just installed, and back to the tap when
-    /// it no longer can, e.g. without the Microphone permission, which would be silent. A tap that lost its Audio
+    /// it no longer can, e.g. in a call or without the Microphone permission, which would be silent. A tap that lost its Audio
     /// Capture permission is silent too; `open` then stops at `TCC_REQUIRED`.
     fn sync_source(&mut self) -> Result<(), String> {
         let (Some(l), Some(c)) = (&self.live, &self.wanted) else {
@@ -304,11 +325,24 @@ impl Runner {
         self.open(rate)
     }
 
+    /// Looks up the call apps that run now and whether one is in a call; None when the list can't be read.
+    fn scan_call_apps(&mut self) -> Option<Vec<ObjectId>> {
+        self.last_call_scan = Instant::now();
+        let apps = call_apps(self.exclude_call_apps);
+        self.last_call_active = call_active_update(
+            self.last_call_active,
+            self.exclude_call_apps,
+            apps.as_deref().map(tap::any_process_running_input),
+            Instant::now(),
+        );
+        apps
+    }
+
     /// Leaves the call apps that run now out of the tap. When that fails it keeps the last ones, and the next scan
     /// tries again.
     fn sync_call_apps(&mut self) {
-        if let Some(l) = &mut self.live
-            && let Some(apps) = call_apps(self.exclude_call_apps)
+        if let Some(apps) = self.scan_call_apps()
+            && let Some(l) = &mut self.live
             && l.call_apps != apps
             && l.io.set_call_apps(&apps).is_ok()
         {
@@ -449,9 +483,9 @@ pub fn run(rx: Receiver<Cmd>, sh: Shared, mute: bool, exclude_call_apps: bool) {
         driver_after: Instant::now(),
         driver_retry: LOW_LATENCY_RETRY,
         asleep_before: false,
+        last_call_active: None,
+        last_call_scan: Instant::now(),
     };
-    let mut last_driver_check = Instant::now();
-    let mut last_call_scan = Instant::now();
     let mut last_audible = Instant::now();
     let mut was_audible = false;
     let mut cmds: Vec<Cmd> = Vec::new();
@@ -477,6 +511,7 @@ pub fn run(rx: Receiver<Cmd>, sh: Shared, mute: bool, exclude_call_apps: bool) {
                     r.close();
                     r.wanted = None;
                     r.asleep_before = false;
+                    r.last_call_active = None;
                     error = Some(String::new());
                     Ok(())
                 }
@@ -498,7 +533,7 @@ pub fn run(rx: Receiver<Cmd>, sh: Shared, mute: bool, exclude_call_apps: bool) {
                 Cmd::SetExcludeCallApps(v) => {
                     r.exclude_call_apps = v;
                     r.sync_call_apps();
-                    Ok(())
+                    r.sync_source()
                 }
                 Cmd::Wake => Ok(()),
             };
@@ -517,12 +552,9 @@ pub fn run(rx: Receiver<Cmd>, sh: Shared, mute: bool, exclude_call_apps: bool) {
             Ok(false) => {}
             Err(e) => error = Some(e),
         }
-        if r.live.is_some() && last_call_scan.elapsed() >= CALL_APP_SCAN {
-            last_call_scan = Instant::now();
+        if r.live.is_some() && r.last_call_scan.elapsed() >= CALL_APP_SCAN {
             r.sync_call_apps();
-        }
-        if last_driver_check.elapsed() >= LOW_LATENCY_CHECK {
-            last_driver_check = Instant::now();
+            // after the scan, so a call that starts or ends moves the sound right away
             if let Err(e) = r.sync_source() {
                 error = Some(e);
             }
@@ -672,6 +704,31 @@ mod tests {
             driver_after: Instant::now(),
             driver_retry: LOW_LATENCY_RETRY,
             asleep_before: false,
+            last_call_active: None,
+            last_call_scan: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn a_call_holds_the_tap_until_it_is_over_for_a_while() {
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let update = |last, active, now| call_active_update(last, true, active, now);
+        // call apps that only run in the background aren't a call
+        assert_eq!(update(None, Some(false), t0), None);
+        assert_eq!(update(None, None, t0), None);
+        // one that records counts at once, and each scan moves the hold along
+        assert_eq!(update(None, Some(true), t0), Some(t0));
+        assert_eq!(update(Some(t0), Some(true), at(2)), Some(at(2)));
+        // a short mute keeps it
+        let just_before = t0 + CALL_RETURN_DELAY - Duration::from_millis(1);
+        assert_eq!(update(Some(t0), Some(false), just_before), Some(t0));
+        assert_eq!(update(Some(t0), Some(false), t0 + CALL_RETURN_DELAY), None);
+        // an unreadable process list says nothing
+        assert_eq!(update(Some(t0), None, at(60)), Some(t0));
+        // no longer excluding call apps ends it at once
+        for active in [Some(true), Some(false), None] {
+            assert_eq!(call_active_update(Some(t0), false, active, t0), None);
         }
     }
 

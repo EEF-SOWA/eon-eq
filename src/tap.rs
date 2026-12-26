@@ -51,6 +51,7 @@ const BUNDLE_ID_TO_PLUGIN: u32 = fourcc(b"bidp");
 const PID_TO_PROCESS: u32 = fourcc(b"id2p");
 const PROCESS_LIST: u32 = fourcc(b"prs#");
 const PROCESS_BUNDLE_ID: u32 = fourcc(b"pbid");
+const PROCESS_RUNNING_INPUT: u32 = fourcc(b"piri");
 const NOMINAL_RATE: u32 = fourcc(b"nsrt");
 const TAP_LIST: u32 = fourcc(b"tps#");
 const SERVICE_RESTARTED: u32 = fourcc(b"srst");
@@ -566,6 +567,12 @@ pub fn process_objects_by_bundle_ids(bundle_ids: &[&str]) -> Option<Vec<ObjectId
         get_string(p, PROCESS_BUNDLE_ID).is_some_and(|b| matches_bundle_id(&b, bundle_ids))
     });
     Some(ids)
+}
+
+/// Whether any of these process objects records from an input now, which idle call apps in the background don't.
+pub fn any_process_running_input(ids: &[ObjectId]) -> bool {
+    ids.iter()
+        .any(|&p| get::<u32>(p, PROCESS_RUNNING_INPUT, SCOPE_GLOBAL).is_ok_and(|v| v != 0))
 }
 
 /// coreaudiod restarted since the engine loop last looked, so every object id read before is stale.

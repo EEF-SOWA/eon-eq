@@ -28,7 +28,7 @@ pub const SECTIONS: &[(&str, &[&str])] = &[
         "Calls (FaceTime, Zoom, Discord, Teams, Slack, WhatsApp, Telegram, KakaoTalk)",
         &[
             "With 'Exclude call apps' on (Settings), call audio skips the EQ and plays directly, so echo cancellation keeps working.",
-            "Not with Low latency on: call apps then go through the EQ and can't be excluded.",
+            "With Low latency on, EON EQ switches to the tap while a call app uses the microphone, and back about 6 s after. Outside calls, call apps go through the EQ.",
             "A call app opened while the EQ runs is picked up within about 2 s. Everything else that app plays skips the EQ too.",
         ],
     ),

@@ -1492,20 +1492,15 @@ impl Shared {
             self.last_default_rate = None;
             changed = true;
         }
-        let through_driver = st.low_latency == driver::PLAYING;
         if ui
-            .add_enabled(
-                !through_driver,
-                egui::Checkbox::new(
-                    &mut self.s.exclude_call_apps,
-                    "Exclude call apps (FaceTime, Zoom, KakaoTalk...)",
-                ),
+            .checkbox(
+                &mut self.s.exclude_call_apps,
+                "Exclude call apps (FaceTime, Zoom, KakaoTalk...)",
             )
             .on_hover_text(
-                "Call audio skips the EQ and plays directly, so echo cancellation keeps working.",
-            )
-            .on_disabled_hover_text(
-                "Low latency sends call apps through the EQ. Turn Low latency off to exclude them again.",
+                "Call audio skips the EQ and plays directly, so echo cancellation keeps working. \
+                 With Low latency on, EON EQ switches to the tap while a call app uses the microphone, \
+                 and back afterwards.",
             )
             .changed()
         {
@@ -1516,7 +1511,8 @@ impl Shared {
             .checkbox(&mut self.s.low_latency, "Low latency (needs EON EQ.driver)")
             .on_hover_text(
                 "macOS plays into a virtual output that EON EQ reads directly: about 12 ms instead of 54. \
-                 Call apps then go through the EQ too, and apps set to a particular output skip it.",
+                 Apps set to a particular output skip the EQ. With Exclude call apps on, EON EQ switches to the tap \
+                 while a call app uses the microphone, and back afterwards; otherwise call apps go through the EQ too.",
             )
             .changed();
         if !st.low_latency.is_empty() {

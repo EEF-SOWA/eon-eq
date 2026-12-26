@@ -19,7 +19,7 @@ Baseline measured on `5b44756` (`dist/CamillaTap.app` rebuilt & signed):
 - [x] 며칠 써 보고 문제없으면 `camilladsp` 엔진 제거(`src/engine.rs`의 제어 코드, `src/engine_check.rs`, `tungstenite`, 설정 파일 생성)
 - [x] 드라이버 reader pid 필터 실측 (2026-12-26, macOS 15.8.3): `AudioServerPlugIn`의 `ReadInput`과 `ProcessInput` 모두 `coreaudiod` 공유 입력 링버퍼에 기록돼서 클라이언트 ID별 무음 처리를 해도 외부 앱으로 ~50%가 새고 동시에 EON EQ 소리에 무음 구멍이 뚫림. `StartIO`는 첫 클라이언트에만 호출되고, `kAudioDevicePropertyHogMode`는 입력 스트림 `AudioDeviceStart`를 막지 않음. `hidn=1` 유지 + `README.md`에 한계 문서화로 정리.
 - [ ] 1시간 재생, 잠자기 복귀, 블루투스, BOOM 케이블 뽑기, 영상 싱크, 통화 에코
-- [ ] 저지연 모드에서 통화 앱 제외가 안 된다. 통화 중에만 탭으로 바꿀지 결정
+- [x] 저지연 모드의 통화 앱 제외: 통화 앱이 마이크를 쓰는 동안만 탭으로 바꾸고, 끝나면 약 6초 뒤 드라이버로 돌아온다
 
 ### 처음 계획 (기록용)
 
