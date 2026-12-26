@@ -119,6 +119,8 @@ pub fn fit_bands(bands: &mut Vec<Band>) {
         bands.retain(|b| b.on);
     }
     for b in bands.iter_mut() {
+        // no upper limit: it depends on the sample rate, which can change later, so `sane` applies it
+        b.freq = b.freq.max(FREQ_MIN);
         b.gain = b.gain.clamp(GAIN_MIN, GAIN_MAX);
         b.q = b.q.clamp(Q_MIN, Q_MAX);
     }
@@ -185,6 +187,7 @@ impl Settings {
     }
     pub fn load_preset(&mut self, p: &Preset) {
         (self.bands, self.auto_preamp, self.preamp) = (p.bands.clone(), p.auto_preamp, p.preamp);
+        self.preamp = self.preamp.clamp(PREAMP_MIN, 0.0);
         fit_bands(&mut self.bands);
     }
 }
@@ -229,8 +232,15 @@ pub fn load_settings(path: &Path) -> (Settings, String, bool) {
             return (Settings::default(), note, true);
         }
     };
-    match serde_json::from_slice(&bytes) {
-        Ok(s) => (s, String::new(), false),
+    match serde_json::from_slice::<Settings>(&bytes) {
+        Ok(mut s) => {
+            s.preamp = s.preamp.clamp(PREAMP_MIN, 0.0);
+            // the presets too, or the loaded one would show as modified
+            for p in s.presets.values_mut() {
+                p.preamp = p.preamp.clamp(PREAMP_MIN, 0.0);
+            }
+            (s, String::new(), false)
+        }
         Err(e) => {
             // never replace an earlier backup: settings.json.bad, then .bad.1, .bad.2, …
             let bad = (0..)
@@ -499,6 +509,9 @@ fn apo_filter(t: &[&str], pos: usize) -> Option<Band> {
         // Equalizer APO's default slope; it ignores "BW Oct" on shelves
         q.unwrap_or_else(|| shelf_q(g, 0.9))
     } else {
+        if t.contains(&"Oct") && val("Oct").is_none() {
+            return None;
+        }
         // "BW Oct N" → Q = sqrt(2^N) / (2^N - 1)
         val("Q")
             .or_else(|| val("Oct").map(|n| 2f64.powf(n).sqrt() / (2f64.powf(n) - 1.0)))
@@ -515,17 +528,21 @@ fn apo_filter(t: &[&str], pos: usize) -> Option<Band> {
 }
 
 /// Parses Equalizer APO lines.
-/// Returns the bands and the preamp line if present.
+/// Returns the bands and the sum of the preamp lines if present, not yet held to the editor's ranges.
 pub fn parse_apo(text: &str) -> (Vec<Band>, Option<f64>) {
     let mut bands = Vec::new();
-    let mut preamp = None;
+    let mut preamp: Option<f64> = None;
     for line in text.lines() {
         let t: Vec<&str> = line.split_whitespace().collect();
         if t.first().is_some_and(|w| w.eq_ignore_ascii_case("preamp:")) {
-            preamp = t
+            if let Some(v) = t
                 .get(1)
-                .and_then(|v| v.parse().ok())
-                .filter(|v: &f64| v.is_finite());
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+            {
+                // huge values can add up to inf, which would be saved as null
+                preamp = Some((preamp.unwrap_or(0.0) + v).clamp(f64::MIN, f64::MAX));
+            }
             continue;
         }
         if let Some(band) = apo_state(&t).and_then(|pos| apo_filter(&t, pos)) {
@@ -539,6 +556,7 @@ pub fn parse_apo(text: &str) -> (Vec<Band>, Option<f64>) {
 pub fn apo_warning(text: &str) -> Option<String> {
     let mut skipped = 0;
     let mut per_channel = false;
+    let mut per_device = false;
     for line in text.lines() {
         let t: Vec<&str> = line.split_whitespace().collect();
         if let Some(pos) = apo_state(&t) {
@@ -559,6 +577,7 @@ pub fn apo_warning(text: &str) -> Option<String> {
                     per_channel |=
                         !(has("all") || (has("l") || has("1")) && (has("r") || has("2")));
                 }
+                "device" => per_device |= !args.trim().eq_ignore_ascii_case("all"),
                 _ => {}
             }
         }
@@ -575,19 +594,22 @@ pub fn apo_warning(text: &str) -> Option<String> {
             "{lines}, and per-channel filters will apply to both channels."
         )),
     };
+    let devices = per_device
+        .then(|| "Device-specific filters are merged and will apply to every device.".to_string());
     let (bands, preamp) = parse_apo(text);
     let limited = preamp.is_some_and(|p| !(PREAMP_MIN..=0.0).contains(&p))
         || bands.iter().filter(|b| b.on).any(|b| {
-            b.kind.has_gain() && !(GAIN_MIN..=GAIN_MAX).contains(&b.gain)
+            b.freq < FREQ_MIN
+                || b.kind.has_gain() && !(GAIN_MIN..=GAIN_MAX).contains(&b.gain)
                 || !(Q_MIN..=Q_MAX).contains(&b.q)
         });
     let limits = limited.then(|| {
         format!(
-            "Values are limited to preamp {PREAMP_MIN} to 0 dB, gain {GAIN_MIN} to +{GAIN_MAX} dB, \
-             Q {Q_MIN} to {Q_MAX}."
+            "Values are limited to preamp {PREAMP_MIN} to 0 dB, frequency {FREQ_MIN} Hz or higher, \
+             gain {GAIN_MIN} to +{GAIN_MAX} dB, Q {Q_MIN} to {Q_MAX}."
         )
     });
-    let all: Vec<String> = lost.into_iter().chain(limits).collect();
+    let all: Vec<String> = lost.into_iter().chain(devices).chain(limits).collect();
     (!all.is_empty()).then(|| all.join(" "))
 }
 
@@ -649,12 +671,23 @@ mod tests {
         fit_bands(&mut mixed);
         assert_eq!(mixed, vec![on.clone(); N_BANDS]);
         let mut wild = vec![Band {
+            freq: 5.0,
             gain: 20.0,
             q: 50.0,
-            ..on
+            ..on.clone()
         }];
         fit_bands(&mut wild);
-        assert_eq!((wild[0].gain, wild[0].q), (GAIN_MAX, Q_MAX));
+        assert_eq!(
+            (wild[0].freq, wild[0].gain, wild[0].q),
+            (FREQ_MIN, GAIN_MAX, Q_MAX)
+        );
+        // fine at 96 kHz, so it must survive
+        let mut high = vec![Band {
+            freq: 30000.0,
+            ..on
+        }];
+        fit_bands(&mut high);
+        assert_eq!(high[0].freq, 30000.0);
     }
 
     #[test]
@@ -937,7 +970,9 @@ mod tests {
             "Filter 1: ON PK Fc x Hz Gain 1 dB Q 1",
             "Filter 1: ON PK Fc 100 Hz Gain -3,5 dB Q 1",
             "Filter 1: ON PK Fc 100 Hz Gain -3 dB Q 1,41",
+            "Filter 1: ON PK Fc 100 Hz Gain -3 dB BW Oct 1,5",
             "Preamp: -6,5 dB",
+            "Preamp: -6 dB\nPreamp: x dB",
             "Filter 1: ON LS 6dB Fc 1e308 Hz Gain 12 dB",
             "GraphicEQ: 25 0; 40 -1.5",
             "  Include:other.txt",
@@ -952,10 +987,27 @@ mod tests {
             &format!("{l}{r}Filter 3: ON BP Fc 50 Hz"),
             "1 unsupported line was skipped, and per-channel filters will apply to both channels.",
         );
-        let limits = "Values are limited to preamp -30 to 0 dB, gain -24 to +12 dB, Q 0.1 to 20.";
+        let device = "Device-specific filters are merged and will apply to every device.";
+        for text in [
+            "Device: Headphones\nPreamp: -3 dB",
+            "Device: Headphones\nDevice: all",
+            "Device: all Headphones",
+            "Device:",
+        ] {
+            warns(text, device);
+        }
+        warns(
+            &format!("Device: Headphones\n{l}{r}Filter 3: ON BP Fc 50 Hz"),
+            &format!(
+                "1 unsupported line was skipped, and per-channel filters will apply to both channels. {device}"
+            ),
+        );
+        let limits = "Values are limited to preamp -30 to 0 dB, frequency 10 Hz or higher, gain -24 to +12 dB, Q 0.1 to 20.";
         for line in [
             "Preamp: -36 dB",
             "Preamp: 3 dB",
+            "Preamp: -20 dB\nPreamp: -20 dB",
+            "Filter 1: ON PK Fc 5 Hz Gain 1 dB Q 1",
             "Filter 1: ON PK Fc 100 Hz Gain 15 dB Q 1",
             "Filter 1: ON HPQ Fc 100 Hz Q 40",
         ] {
@@ -973,6 +1025,8 @@ mod tests {
             "",
             "Filter 1: OFF NO Fc 50 Hz",
             "Filter 1: ON  None",
+            "Device: ALL \nPreamp: -3 dB",
+            "# Device: Headphones",
             "# GraphicEQ: 25 0\n\nFilter Settings file\nNotes: bright\nDevice: all\nChannel: all",
             "Channel: L R\nFilter 1: ON PK Fc 100 Hz Gain -3 dB Q 1",
             "Preamp: -6.4 dB\nFilter 1: ON LSC Fc 105 Hz Gain 5.5 dB Q 0.70\n\
@@ -1108,6 +1162,56 @@ mod tests {
     fn import_drops_infinite_numbers() {
         let (b, pre) = parse_apo("Preamp: -inf dB\nFilter 1: ON PK Fc 100 Hz Gain 3 dB BW Oct 0");
         assert_eq!((b[0].q, pre), (0.707, None));
+    }
+
+    #[test]
+    fn import_rejects_an_unreadable_bandwidth() {
+        for bw in ["BW Oct 1,5", "BW Oct", "BW Oct inf"] {
+            let (b, _) = parse_apo(&format!("Filter 1: ON PK Fc 100 Hz Gain 3 dB {bw}"));
+            assert!(b.is_empty(), "{bw}");
+        }
+    }
+
+    #[test]
+    fn import_sums_preamp_lines() {
+        assert_eq!(parse_apo("Preamp: -6 dB\nPreamp: -2.5 dB").1, Some(-8.5));
+        assert_eq!(parse_apo("Preamp: -6 dB\nPreamp: x dB").1, Some(-6.0));
+        assert_eq!(parse_apo("Preamp: x dB").1, None);
+        for (v, want) in [("-1e308", f64::MIN), ("1e308", f64::MAX)] {
+            let text = format!("Preamp: {v} dB\nPreamp: {v} dB");
+            assert_eq!(parse_apo(&text).1, Some(want));
+            assert!(apo_warning(&text).is_some_and(|w| w.starts_with("Values are limited")));
+        }
+    }
+
+    #[test]
+    fn loaded_preamps_are_held_to_the_range() {
+        let dir = std::env::temp_dir().join(format!("eoneq-preamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        for (raw, want) in [(-50.0, PREAMP_MIN), (6.0, 0.0), (-7.0, -7.0)] {
+            let mut s = Settings {
+                auto_preamp: false,
+                preamp: raw,
+                preset: "Desk".into(),
+                ..Settings::default()
+            };
+            let p = s.to_preset();
+            s.presets.insert("Desk".into(), p.clone());
+            s.presets.insert("Inactive".into(), p.clone());
+            save_settings(&path, &s).unwrap();
+            let (mut loaded, ..) = load_settings(&path);
+            assert_eq!(loaded.preamp, want);
+            assert_eq!(loaded.presets["Inactive"].preamp, want);
+            assert!(!loaded.preset_modified());
+            // loading the preset again changes nothing, so it adds no undo step
+            let (before, desk) = (loaded.to_preset(), loaded.presets["Desk"].clone());
+            loaded.load_preset(&desk);
+            assert!(before.matches(&loaded) && !loaded.preset_modified());
+            s.load_preset(&p);
+            assert_eq!(s.preamp, want);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
