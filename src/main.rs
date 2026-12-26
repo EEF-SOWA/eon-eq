@@ -83,13 +83,14 @@ const METER_SCALE: [(f32, &str); 8] = [
 // OUT colours: amber above -6 dBFS, red above -2 dBFS
 const ZONES: [(f32, f32, Color32); 3] = [(-60.0, -6.0, OK), (-6.0, -2.0, WARN), (-2.0, 0.0, ERR)];
 
-const POP_W: f32 = 330.0;
+/// Wide enough for the band strip (EDITOR_MIN_W) inside the popover's frame.
+const POP_W: f32 = 520.0;
 /// Full editor size on first open, also its minimum, in screen points.
 const FULL_SIZE: [f32; 2] = [860.0, 560.0];
 /// Side of the hidden window: Metal keeps drawables of the window's size, about 15 MB for the full editor.
 const HIDDEN_SIDE: f32 = 64.0;
 /// Taller content scrolls between the status row and the footer, so the footer stays on even small screens.
-const POP_MAX_H: f32 = 560.0;
+const POP_MAX_H: f32 = 680.0;
 
 /// `POP_MAX_H` screen points in egui points, so a zoomed-in popover still fits the screen.
 fn pop_max_h(zoom: f32) -> f32 {
@@ -244,6 +245,11 @@ const LATENCY_TIP: &str = "From an app playing a sound to the output playing it,
 const TAP_LATENCY_TIP: &str = "The process tap adds about 54 ms at a buffer of 128 frames, more with a larger one. \
                                macOS doesn't report it, so it isn't measured live. Low latency in Settings needs \
                                EON EQ.driver.";
+const STATE_TIP: &str = "Engine status: grey while starting or stopped, green when running. After you start \
+                         processing, device errors are retried, and a device sample-rate change is followed.";
+const RATE_TIP: &str = "The rate the output runs at; should match the configured sample rate";
+const UNDERRUN_TIP: &str =
+    "IO cycles missed since the engine started. If rising, increase Buffer (chunksize).";
 const EQ_TIP: &str = "A/B compare (B key). Bypass keeps the preamp so loudness stays matched.";
 const MUTE_TIP: &str = "Toggle mute (M key, 400 ms fade)";
 
@@ -368,6 +374,8 @@ fn theme(ctx: &egui::Context) {
         // never pop tooltips mid-drag on the graph handles or a number
         st.interaction.tooltip_delay = 0.45;
         st.interaction.show_tooltips_only_when_still = true;
+        // egui cuts tips off at the window's edge, and the popover is narrow
+        st.spacing.tooltip_width = 360.0;
 
         let v = &mut st.visuals;
         v.panel_fill = BG;
@@ -689,9 +697,8 @@ impl History {
     }
 }
 
-/// EQ response for the Full plot (400 points) and the popover (96) and the effective preamp, kept until the
-/// settings or the active sample rate they read change, since redrawing every frame would otherwise recompute
-/// them each time.
+/// EQ response for the graph (400 points) and the effective preamp, kept until the settings or the active sample
+/// rate they read change, since redrawing every frame would otherwise recompute them each time.
 #[derive(Default)]
 struct CurveCache {
     /// (bands, active rate, auto_preamp, preamp) they were computed from.
@@ -701,7 +708,6 @@ struct CurveCache {
     full: Vec<[f64; 2]>,
     /// `full`'s frequencies as 0..=1 across the log-frequency axis.
     full_x: Vec<f32>,
-    mini: Vec<[f64; 2]>,
     pre: f64,
     /// The preamp doesn't cover the largest boost.
     limiting: bool,
@@ -726,7 +732,6 @@ impl CurveCache {
             let fs = rate as f64;
             self.full = eq::response(&s.bands, fs, 400);
             self.full_x = self.full.iter().map(|p| norm_x(p[0])).collect();
-            self.mini = eq::response(&s.bands, fs, 96);
             self.pre = eq::effective_preamp_at(s, fs);
             // an auto preamp covers the boost, so it isn't computed again
             self.limiting = !s.auto_preamp && eq::boost_exceeds_preamp_at(s, fs);
@@ -753,10 +758,8 @@ impl CurveCache {
     }
 }
 
-/// (rect, pixels per point, curve version, bypass, selected band, selected band on) of the Full graph mesh.
+/// (rect, pixels per point, curve version, bypass, selected band, selected band on) of the graph mesh.
 type PlotKey = ([u32; 4], u32, u64, bool, Option<usize>, bool);
-/// (rect, pixels per point, curve version, bypass) of the popover graph mesh.
-type MiniKey = ([u32; 4], u32, u64, bool);
 
 /// A pre-tessellated graph mesh, rebuilt only when its key changes, so steady frames paint it without
 /// tessellating or allocating.
@@ -840,7 +843,6 @@ struct Shared {
     readout_at: Instant,
     curves: CurveCache,
     plot: PlotCache<PlotKey>,
-    mini_plot: PlotCache<MiniKey>,
     /// Set by the menu bar Quit; every other close only hides the window.
     allow_quit: bool,
     /// The menu bar icon exists; without it closing the window quits, since a hidden window couldn't come back.
@@ -916,7 +918,6 @@ impl Shared {
             readout_at: Instant::now(),
             curves: CurveCache::default(),
             plot: PlotCache::default(),
-            mini_plot: PlotCache::default(),
             allow_quit: false,
             has_tray: false,
             usage: usage::Usage::default(),
@@ -925,7 +926,7 @@ impl Shared {
             window_visible: true,
             covered: false,
             popover_opened_at: None,
-            pop_h: 390.0,
+            pop_h: 600.0,
             full_at: None,
             saved_full_size: FULL_SIZE.into(),
         }
@@ -997,7 +998,7 @@ impl Shared {
         if let Some(e) = &self.engine {
             let shown = visible && self.running && engine_running;
             e.set_fast_poll(shown);
-            e.set_analyze(shown && self.s.analyzer && self.mode == ViewMode::Full);
+            e.set_analyze(shown && self.s.analyzer);
         }
     }
 
@@ -1169,6 +1170,7 @@ impl Shared {
                     .on_hover_text(
                         "Ask macOS for permission to capture system audio with a process tap",
                     )
+                    .on_disabled_hover_text("Waiting for your answer to the macOS question")
                     .clicked()
             {
                 self.request_tcc();
@@ -1463,14 +1465,11 @@ impl Shared {
     /// Engine lamp and state, then the output rate, the usage line and the underrun count.
     fn status_line(&mut self, ui: &mut egui::Ui, st: &Status) {
         let (lamp, state) = engine_state(st, self.running);
-        let state_tip = "Engine status: grey while starting or stopped, green when running. \
-                         After you start processing, device errors are retried, and a device \
-                         sample-rate change is followed.";
         let (r, lamp_resp) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-        lamp_resp.on_hover_text(state_tip);
+        lamp_resp.on_hover_text(STATE_TIP);
         ui.painter().circle_filled(r.center(), 4.5, lamp);
         ui.label(RichText::new(state).font(strong(16.0)).color(INK))
-            .on_hover_text(state_tip);
+            .on_hover_text(STATE_TIP);
         if !st.connected {
             return;
         }
@@ -1493,18 +1492,14 @@ impl Shared {
                 });
                 self.help_button(ui);
             } else {
-                item(ui, &format!("{rate} Hz"), false).on_hover_text(
-                    "The rate the output runs at; should match the configured sample rate",
-                );
+                item(ui, &format!("{rate} Hz"), false).on_hover_text(RATE_TIP);
             }
         }
         if let Some((text, tip)) = latency(st) {
             item(ui, &text, false).on_hover_text(tip);
         }
         if st.underruns > 0 {
-            item(ui, &format!("underruns {}", st.underruns), false).on_hover_text(
-                "IO cycles missed since the engine started. If rising, increase Buffer (chunksize).",
-            );
+            item(ui, &format!("underruns {}", st.underruns), false).on_hover_text(UNDERRUN_TIP);
         }
         item(ui, self.usage.line(), false).on_hover_text(USAGE_TIP);
     }
@@ -1857,7 +1852,8 @@ impl Shared {
                         }
                     })
                     .response
-                    .on_hover_text("Switch saved EQ curves; '*' marks unsaved changes");
+                    .on_hover_text("Switch saved EQ curves; '*' marks unsaved changes")
+                    .on_disabled_hover_text("Save the current EQ to make the first preset");
             });
             // the preset is the one framed control here
             quiet(ui);
@@ -1869,9 +1865,19 @@ impl Shared {
                 .ui(ui, |ui| self.save_preset(ui))
                 .0
                 .on_hover_text("Save the current EQ as a preset");
-            for (redo, label, tip) in [
-                (false, "Undo", "Take back the last EQ change (Cmd+Z)"),
-                (true, "Redo", "Put the EQ change back (Shift+Cmd+Z)"),
+            for (redo, label, tip, none) in [
+                (
+                    false,
+                    "Undo",
+                    "Take back the last EQ change (Cmd+Z)",
+                    "No EQ change to take back (Cmd+Z)",
+                ),
+                (
+                    true,
+                    "Redo",
+                    "Put the EQ change back (Shift+Cmd+Z)",
+                    "No EQ change to put back (Shift+Cmd+Z)",
+                ),
             ] {
                 let steps = if redo {
                     &self.history.redo
@@ -1881,13 +1887,18 @@ impl Shared {
                 if ui
                     .add_enabled(!steps.is_empty(), egui::Button::new(label))
                     .on_hover_text(tip)
+                    .on_disabled_hover_text(none)
                     .clicked()
                 {
                     self.undo(redo);
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.menu_button("More", |ui| changed |= self.more_menu(ui));
+                ui.menu_button("More", |ui| changed |= self.more_menu(ui))
+                    .response
+                    .on_hover_text(
+                        "Import, copy or reset the EQ, delete the preset, troubleshooting",
+                    );
                 if switch(ui, &mut self.s.analyzer, "Analyzer")
                     .on_hover_text(ANALYZER_TIP)
                     .changed()
@@ -2176,6 +2187,13 @@ impl Shared {
                     INK,
                 );
             }
+            // only on a dot: over the open graph a tip would cover the curve
+            if let Some(i) = nearest {
+                let b = &self.s.bands[i];
+                resp.on_hover_ui_at_pointer(|ui| {
+                    ui.label(band_tip(i, b));
+                });
+            }
         });
         if scroll_q {
             // the wheel edits Q here; don't let the page scroll too
@@ -2375,6 +2393,21 @@ const EDITOR_MIN_W: f32 = 488.0;
 
 /// Height of one number in the band strip.
 const FIELD_H: f32 = 21.0;
+
+/// What a band's dot on the graph is set to, and what the mouse does there.
+fn band_tip(i: usize, b: &Band) -> String {
+    let (n, kind, freq) = (i + 1, b.kind.label(), freq_text(b.freq));
+    let (gain, drag) = if b.kind.has_gain() {
+        (format!(", {:+.1} dB", b.gain), "frequency and gain")
+    } else {
+        (String::new(), "frequency")
+    };
+    let off = if b.on { "" } else { " (off)" };
+    format!(
+        "Band {n}{off}: {kind}, {freq} Hz{gain}, Q {:.2}\nDrag to change {drag}. Click to select, then scroll to change Q.",
+        b.q
+    )
+}
 
 /// An editable number shown as `text`, whose accessible name is `name`. True after an edit, which stays in `range`.
 fn field(
@@ -2793,7 +2826,7 @@ impl Shared {
         if readout_due(&self.readout, &live, self.readout_at.elapsed()) {
             (self.readout, self.readout_at) = (live, Instant::now());
         }
-        let scope = self.s.analyzer && self.mode == ViewMode::Full;
+        let scope = self.s.analyzer;
         if scope && let Some(e) = &self.engine {
             let rate = self.active_rate(st);
             let points = &self.curves.get(&self.s, rate).full;
@@ -2900,6 +2933,8 @@ impl Shared {
                     }
                     if ui
                         .add_enabled(!parsed.bands.is_empty(), egui::Button::new("Replace EQ"))
+                        .on_hover_text("Replace the bands, and the preamp if the text sets one")
+                        .on_disabled_hover_text("Paste text with at least one filter first")
                         .clicked()
                     {
                         let mut bands = parsed.bands.clone();
@@ -2961,7 +2996,7 @@ impl Shared {
         repaint(&ctx, animate, self.idle_repaint_delay());
     }
 
-    /// The compact menu bar popover: status, quick fixes, mini curve, meters, presets and the main toggles.
+    /// The compact menu bar popover: status, quick fixes, the EQ editor, meters, presets and the main toggles.
     fn popover_ui(&mut self, ui: &mut egui::Ui, st: &Status) {
         let ctx = ui.ctx().clone();
         let frame = Frame::new()
@@ -3012,10 +3047,12 @@ impl Shared {
     fn popover_rows(&mut self, ui: &mut egui::Ui, st: &Status, ctx: &egui::Context) {
         ui.horizontal_wrapped(|ui| {
             let (lamp, state) = engine_state(st, self.running);
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+            let (r, lamp_resp) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+            lamp_resp.on_hover_text(STATE_TIP);
             ui.painter().circle_filled(r.center(), 4.0, lamp);
-            ui.label(RichText::new(state).font(strong(14.5)).color(INK));
-            let mut parts: Vec<(String, Color32)> = Vec::new();
+            ui.label(RichText::new(state).font(strong(14.5)).color(INK))
+                .on_hover_text(STATE_TIP);
+            let mut parts: Vec<(String, Color32, &str)> = Vec::new();
             if st.connected {
                 if let Some(rate) = st.capture_rate {
                     let c = if rate_mismatch(rate, self.s.samplerate) {
@@ -3023,15 +3060,15 @@ impl Shared {
                     } else {
                         INK_DIM
                     };
-                    parts.push((format!("{rate} Hz"), c));
+                    parts.push((format!("{rate} Hz"), c, RATE_TIP));
                 }
-                parts.extend(latency(st).map(|(text, _)| (text, INK_DIM)));
+                parts.extend(latency(st).map(|(text, tip)| (text, INK_DIM, tip)));
                 if st.underruns > 0 {
-                    parts.push((format!("underruns {}", st.underruns), INK_DIM));
+                    parts.push((format!("underruns {}", st.underruns), INK_DIM, UNDERRUN_TIP));
                 }
             }
             let mut job = egui::text::LayoutJob::default();
-            for (i, (text, color)) in parts.iter().enumerate() {
+            for (i, (text, color, _)) in parts.iter().enumerate() {
                 let fmt = |c| egui::TextFormat::simple(mono(11.5), c);
                 if i > 0 {
                     job.append(" · ", 0.0, fmt(INK_DIM));
@@ -3039,7 +3076,11 @@ impl Shared {
                 job.append(text, 0.0, fmt(*color));
             }
             if !job.is_empty() {
-                ui.label(job);
+                ui.label(job).on_hover_ui(|ui| {
+                    for (text, _, tip) in &parts {
+                        ui.label(format!("{text}: {tip}"));
+                    }
+                });
             }
         });
         self.tcc_banner(ui);
@@ -3119,14 +3160,11 @@ impl Shared {
             }
         }
 
-        Frame::new()
-            .fill(WELL)
-            .corner_radius(6)
-            .inner_margin(Margin::same(6))
-            .show(ui, |ui| {
-                let rate = self.live_rate(st.capture_rate);
-                mini_curve(ui, &self.s, rate, &mut self.curves, &mut self.mini_plot)
-            });
+        let rate = self.active_rate(st);
+        let curve_changed = self.curve(ui, 150.0, rate);
+        if self.band_strip(ui, rate) || curve_changed {
+            self.touch();
+        }
 
         hmeter(
             ui,
@@ -3216,38 +3254,6 @@ impl Shared {
             });
         });
     }
-}
-
-/// Compact response curve, 20 Hz..20 kHz over ±15 dB: amber wash to 0 dB and line, grey when bypassed.
-fn mini_curve(
-    ui: &mut egui::Ui,
-    s: &Settings,
-    rate: u32,
-    curves: &mut CurveCache,
-    cache: &mut PlotCache<MiniKey>,
-) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 64.0), Sense::hover());
-    let ppp = ui.ctx().pixels_per_point();
-    let c = curves.get(s, rate);
-    let key = (rect_bits(rect), ppp.to_bits(), c.version, s.bypass);
-    let mesh = cache.get(key, || {
-        let zero = y_of_db(rect, 0.0);
-        let pts: Vec<Pos2> = c
-            .mini
-            .iter()
-            .map(|q| curve_pos(rect, norm_x(q[0]), q[1]))
-            .collect();
-        let color = if s.bypass { OFF } else { ACCENT };
-        tessellate(
-            ppp,
-            [
-                Shape::hline(rect.x_range(), zero, Stroke::new(1.0, LINE)),
-                Shape::mesh(wash(&pts, zero, color.gamma_multiply(0.16))),
-                Shape::line(pts, Stroke::new(1.5, color)),
-            ],
-        )
-    });
-    ui.painter_at(rect).add(Shape::Mesh(mesh));
 }
 
 /// One horizontal -60..0 dBFS bar: dim RMS, bright peak, 2 px peak-hold tick and `peak_readout`, each the max across L/R.
@@ -3978,6 +3984,132 @@ mod tests {
         assert!(Kind::ALL.into_iter().all(|k| !kind_tooltip(k).is_empty()));
     }
 
+    /// Draws frames one second apart, so a resting pointer gets its tooltip.
+    struct Hover {
+        ctx: egui::Context,
+        size: Vec2,
+        time: f64,
+    }
+
+    impl Hover {
+        fn new(size: [f32; 2]) -> Self {
+            let ctx = egui::Context::default();
+            theme(&ctx);
+            ctx.enable_accesskit();
+            Self {
+                ctx,
+                size: size.into(),
+                time: 0.0,
+            }
+        }
+
+        fn frame(&mut self, sh: &mut Shared, st: &Status, events: Vec<Event>) -> egui::FullOutput {
+            self.time += 1.0;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let mut out = self.ctx.run_ui(input, |ui| sh.draw(ui, st));
+            out.textures_delta.clear();
+            out
+        }
+
+        /// Where the tooltip shows with the pointer resting at `at`.
+        fn tip(&mut self, sh: &mut Shared, st: &Status, at: Pos2) -> Option<Rect> {
+            self.frame(sh, st, vec![Event::PointerMoved(at)]);
+            self.frame(sh, st, vec![]);
+            self.frame(sh, st, vec![]);
+            self.ctx.memory(|m| {
+                let layers = m.areas().visible_layer_ids();
+                let tip = layers.iter().find(|l| l.order == egui::Order::Tooltip)?;
+                m.area_rect(tip.id)
+            })
+        }
+    }
+
+    /// Resting the pointer on any control, enabled or not, explains it inside the window.
+    #[test]
+    fn every_control_has_a_tooltip() {
+        use egui::Role;
+        let check = |sh: &mut Shared, st: &Status, size: [f32; 2], skip: &[String]| {
+            let mut h = Hover::new(size);
+            h.frame(sh, st, vec![]);
+            let nodes = h.frame(sh, st, vec![]).platform_output.accesskit_update;
+            let mut names = Vec::new();
+            for (_, n) in nodes.unwrap().nodes {
+                let name = n.label().unwrap_or_default().to_string();
+                let control = matches!(
+                    n.role(),
+                    Role::Button | Role::CheckBox | Role::ComboBox | Role::SpinButton
+                );
+                if !control || skip.contains(&name) {
+                    continue;
+                }
+                let b = n.bounds().unwrap();
+                let at = pos2((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0);
+                let tip = h.tip(sh, st, at);
+                let window = Rect::from_min_size(Pos2::ZERO, size.into()).expand(0.5);
+                assert!(
+                    tip.is_some_and(|r| window.contains_rect(r)),
+                    "{name:?}: {tip:?}"
+                );
+                names.push(name);
+            }
+            assert!(!names.is_empty());
+            names
+        };
+        let (mut sh, idle) = (shared(tuned()), Status::default());
+        let mut behind = check(&mut sh, &playing(), FULL_SIZE, &[]);
+        // the Settings window covers some of the editor's controls; its close button is egui's own
+        behind.push("Close window".into());
+        sh.show_settings = true;
+        check(&mut sh, &playing(), FULL_SIZE, &behind);
+        sh.show_settings = false;
+        sh.mode = ViewMode::Popover;
+        check(&mut sh, &playing(), [POP_W, POP_MAX_H], &[]);
+        // nothing to pick, undo or start yet
+        sh.mode = ViewMode::Full;
+        sh.running = false;
+        sh.tcc = tap::TccStatus::Unknown;
+        sh.s.presets.clear();
+        sh.s.preset.clear();
+        check(&mut sh, &idle, FULL_SIZE, &[]);
+    }
+
+    /// The menu bar popover edits the EQ itself: a dot on its graph explains itself and can be dragged.
+    #[test]
+    fn popover_graph_edits_a_band() {
+        let (mut sh, st) = (shared(tuned()), playing());
+        sh.mode = ViewMode::Popover;
+        let mut h = Hover::new([POP_W, POP_MAX_H]);
+        h.frame(&mut sh, &st, vec![]);
+        let out = h.frame(&mut sh, &st, vec![]);
+        // the graph is drawn before the band strip, so the first "2" is the dot
+        let dot = out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == "2" => {
+                Some(t.pos + t.galley.rect.center().to_vec2())
+            }
+            _ => None,
+        });
+        let dot = dot.unwrap();
+        assert!(h.tip(&mut sh, &st, dot).is_some());
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let to = dot + Vec2::new(0.0, -20.0);
+        h.frame(&mut sh, &st, vec![button(dot, true)]);
+        h.frame(&mut sh, &st, vec![Event::PointerMoved(to)]);
+        h.frame(&mut sh, &st, vec![button(to, false)]);
+        assert_eq!(sh.selected, Some(1));
+        assert!(sh.s.bands[1].gain > tuned().bands[1].gain + 1.0);
+        assert!(sh.dirty_save.is_some());
+    }
+
     #[test]
     fn popover_dismisses_on_focus_loss_only_after_grace() {
         let ms = Duration::from_millis;
@@ -4113,7 +4245,6 @@ mod tests {
             let fs = s.samplerate as f64;
             let g = c.get(s, s.samplerate);
             assert_eq!(g.full, eq::response(&s.bands, fs, 400));
-            assert_eq!(g.mini, eq::response(&s.bands, fs, 96));
             assert_eq!(g.pre, eq::effective_preamp(s));
         };
         fresh(&mut c, &s);

@@ -40,11 +40,11 @@ DSP 신호 처리는 오디오 콜백 내부에서 힙 할당·락·시스템 �
 
 <table>
   <tr>
-    <td width="34%" valign="top"><img src="assets/screenshots/popover.png" alt="메뉴 바 팝오버: EQ와 Mute 버튼, 프리셋, 미니 곡선, 미터, 게이지, 출력 선택"></td>
+    <td width="34%" valign="top"><img src="assets/screenshots/popover.png" alt="메뉴 바 팝오버: EQ와 Mute 버튼, 프리셋, EQ 그래프와 밴드, 미터, 게이지, 출력 선택"></td>
     <td width="66%" valign="top"><img src="assets/screenshots/settings.png" alt="설정 창: 출력, 샘플레이트, 버퍼, 라우팅, 시작 옵션"></td>
   </tr>
   <tr>
-    <td valign="top">메뉴 바 아이콘을 왼쪽 클릭하면 바이패스, 음소거, 프리셋, 레벨, 출력 장치 등 자주 쓰는 기능이 열립니다.</td>
+    <td valign="top">메뉴 바 아이콘을 왼쪽 클릭하면 EQ 그래프와 8개 밴드, 바이패스, 음소거, 프리셋, 레벨, 출력 장치 등 자주 쓰는 기능이 열립니다.</td>
     <td valign="top">출력 장치, 샘플레이트, 버퍼 크기, macOS 기본 출력 따라가기, 통화 앱 제외, 저지연 모드, 시작 옵션을 설정합니다.</td>
   </tr>
 </table>
@@ -105,7 +105,7 @@ EON EQ는 독(Dock) 아이콘 없이 메뉴 바에만 상주합니다(`LSUIEleme
 
 - **아이콘 상태**: 동작 중 주황색(Amber), 바이패스 회색, 권한 미허용·중지·엔진 오류 시 빨간 점 표시.
 - **미니 게이지**: 아이콘 옆 3개 막대가 시스템 CPU, 메모리, EQ DSP 부하(약 90% 이상 빨간색)를 표시합니다. 마우스를 올리거나 우클릭하면 수치와 EON EQ 자체 점유율을 확인할 수 있습니다.
-- **좌클릭**: 팝오버 열기(상태, EQ/Bypass 전환, Mute `M`, 프리셋, 미니 응답 곡선, 피크/RMS 미터, 게이지, 출력 장치 선택, Start/Stop, Full EQ, Troubleshooting, Quit).
+- **좌클릭**: 팝오버 열기(상태, EQ/Bypass 전환, Mute `M`, 프리셋, 바로 편집하는 EQ 그래프와 밴드 조절부, 피크/RMS 미터, 게이지, 출력 장치 선택, Start/Stop, Full EQ, Troubleshooting, Quit).
 - **우클릭**: macOS 기본 메뉴 열기.
 - **창 닫기 동작**: 창 닫기 버튼, `Cmd+W`, `Cmd+Q`는 창만 메뉴 바로 숨깁니다(GPU 드로어블 메모리 해제). 완전히 종료하고 직접 출력으로 되돌리려면 메뉴 바에서 **Quit EON EQ**를 선택하세요.
 - **숨김 실행**: `--background` 인자 또는 설정의 **Start hidden in menu bar**로 조용히 시작할 수 있습니다. 맥북 노치에 아이콘이 가리면 `Cmd` 키를 누른 채 오른쪽으로 드래그하세요.

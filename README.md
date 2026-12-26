@@ -40,11 +40,11 @@ The DSP signal path runs directly inside the audio callback with zero heap alloc
 
 <table>
   <tr>
-    <td width="34%" valign="top"><img src="assets/screenshots/popover.png" alt="Menu bar popover: EQ and Mute buttons, presets, mini curve, meters, gauges and output picker"></td>
+    <td width="34%" valign="top"><img src="assets/screenshots/popover.png" alt="Menu bar popover: EQ and Mute buttons, presets, EQ graph and bands, meters, gauges and output picker"></td>
     <td width="66%" valign="top"><img src="assets/screenshots/settings.png" alt="Settings window: output, sample rate, buffer, routing and startup options"></td>
   </tr>
   <tr>
-    <td valign="top">Left-click the menu bar icon for the everyday controls: bypass, mute, presets, levels and the output device.</td>
+    <td valign="top">Left-click the menu bar icon for the everyday controls: the EQ graph and all eight bands, bypass, mute, presets, levels and the output device.</td>
     <td valign="top">Output, sample rate and buffer size, following the macOS default output, call app exclusion, low latency and startup.</td>
   </tr>
 </table>
@@ -105,7 +105,7 @@ EON EQ runs as a menu bar app only (`LSUIElement`).
 
 - **Icon state**: Amber while running, grey when bypassed, red dot when Audio Capture permission is missing, processing is stopped, or the engine reports an error.
 - **Micro gauges**: Three bars next to the icon show system CPU, system memory, and EQ DSP load (turns red around 90%). Hover for numbers or right-click for EON EQ's own resource usage.
-- **Left-click**: Compact popover with status, EQ/Bypass toggle, Mute (`M`), presets, mini response curve, peak/RMS meters, gauges, output picker, Start/Stop, Full EQ, Troubleshooting, and Quit.
+- **Left-click**: Compact popover with status, EQ/Bypass toggle, Mute (`M`), presets, the editable EQ graph and band strip, peak/RMS meters, gauges, output picker, Start/Stop, Full EQ, Troubleshooting, and Quit.
 - **Right-click**: Native menu bar menu.
 - **Window behavior**: Closing the window, `Cmd+W`, and `Cmd+Q` hide it to the menu bar (releasing GPU drawables). Use **Quit EON EQ** in the menu bar to exit and restore direct output.
 - **Hidden launch**: Start silently with `--background` or enable **Start hidden in menu bar** in Settings. If the MacBook notch hides the icon, `Cmd`-drag it to the right.
