@@ -80,8 +80,10 @@ const METER_SCALE: [(f32, &str); 8] = [
 const ZONES: [(f32, f32, Color32); 3] = [(-60.0, -6.0, OK), (-6.0, -2.0, WARN), (-2.0, 0.0, ERR)];
 
 const POP_W: f32 = 330.0;
-/// Full editor size on first open and when it replaces the popover, also its minimum.
+/// Full editor size on first open, also its minimum, in screen points.
 const FULL_SIZE: [f32; 2] = [860.0, 560.0];
+/// Side of the hidden window: Metal keeps drawables of the window's size, about 15 MB for the full editor.
+const HIDDEN_SIDE: f32 = 64.0;
 /// Taller content scrolls between the status row and the footer, so the footer stays on even small screens.
 const POP_MAX_H: f32 = 560.0;
 
@@ -90,8 +92,33 @@ fn pop_max_h(zoom: f32) -> f32 {
     (POP_MAX_H / zoom.max(0.1)).max(200.0)
 }
 
+/// The full editor's size to restore later, in screen points: `inner` (egui points) while it's `showing`, else `saved`.
+/// Smaller than `FULL_SIZE` means the window is still growing back from the hidden or popover size; the 1 pt slack is
+/// for pixel rounding.
+fn full_size(saved: Vec2, inner: Option<Rect>, zoom: f32, showing: bool) -> Vec2 {
+    let min = Vec2::from(FULL_SIZE);
+    match inner.map(|r| r.size() * zoom) {
+        Some(s) if showing && s.x >= min.x - 1.0 && s.y >= min.y - 1.0 => s.max(min),
+        _ => saved,
+    }
+}
+
+/// macOS sizes a native fullscreen window itself, so its size is neither saved nor changed.
+fn fullscreen(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
+}
+
+/// Where a full editor of size `saved` goes on screen `sc`: centered, and shrunk to fit; all in screen points.
+fn full_rect_on(sc: tray::Screen, saved: Vec2) -> Rect {
+    // 40 pt clears the menu bar, notch included
+    const TOP: f32 = 40.0;
+    let size = saved.min(Vec2::new(sc.w, sc.h - TOP)).max(FULL_SIZE.into());
+    let x = sc.x + ((sc.w - size.x) / 2.0).max(0.0);
+    Rect::from_min_size(egui::pos2(x, sc.y + TOP), size)
+}
+
 /// The Buffer (chunksize) choices.
-const CHUNKSIZES: [u32; 7] = [64, 128, 256, 512, 1024, 2048, 4096];
+const CHUNKSIZES: [u32; 8] = [32, 64, 128, 256, 512, 1024, 2048, 4096];
 
 /// macOS activation can briefly unfocus a freshly shown popover; focus loss within this doesn't dismiss it.
 const POPOVER_GRACE: Duration = Duration::from_millis(250);
@@ -744,7 +771,9 @@ struct Shared {
     pop_h: f32,
     /// Where the full editor goes when it replaces the popover: centered on the popover's screen, in screen
     /// points (egui points times the zoom factor).
-    full_at: Option<egui::Pos2>,
+    full_at: Option<Rect>,
+    /// The size the user gave the full editor, restored when it's shown again; in screen points, so zoom keeps it.
+    saved_full_size: Vec2,
 }
 
 impl Shared {
@@ -804,6 +833,7 @@ impl Shared {
             popover_opened_at: None,
             pop_h: 390.0,
             full_at: None,
+            saved_full_size: FULL_SIZE.into(),
         }
     }
 
@@ -1114,11 +1144,7 @@ impl Shared {
                 // egui-winit scales window positions and sizes by zoom × backing scale, so screen points are divided by zoom
                 let zoom = ctx.zoom_factor().max(0.1);
                 let (x, y) = tray::popover_at(r, sc, POP_W * zoom);
-                // 40 pt clears the menu bar, notch included
-                self.full_at = Some(egui::pos2(
-                    sc.x + ((sc.w - FULL_SIZE[0] * zoom) / 2.0).max(0.0),
-                    sc.y + 40.0,
-                ));
+                self.full_at = Some(full_rect_on(sc, self.saved_full_size));
                 for c in [
                     V::MinInnerSize(Vec2::new(300.0, 260.0)),
                     V::Decorations(false),
@@ -1148,20 +1174,27 @@ impl Shared {
     fn open_full(&mut self, ctx: &egui::Context, help: bool) {
         use egui::ViewportCommand as V;
         self.show_help |= help;
+        let zoom = ctx.zoom_factor().max(0.1);
+        let min = Vec2::from(FULL_SIZE) / zoom;
         // only a popover needs the window rebuilt; an open editor keeps the size the user gave it
         if self.mode == ViewMode::Popover {
+            let size = self.full_at.map_or(self.saved_full_size, |r| r.size());
             for c in [
                 V::Decorations(true),
                 V::WindowLevel(egui::WindowLevel::Normal),
                 V::Resizable(true),
-                V::MinInnerSize(FULL_SIZE.into()),
-                V::InnerSize(FULL_SIZE.into()),
+                V::MinInnerSize(min),
+                V::InnerSize(size / zoom),
             ] {
                 ctx.send_viewport_cmd(c);
             }
-            if let Some(p) = self.full_at {
-                ctx.send_viewport_cmd(V::OuterPosition(p / ctx.zoom_factor().max(0.1)));
+            if let Some(r) = self.full_at {
+                ctx.send_viewport_cmd(V::OuterPosition(r.min / zoom));
             }
+        } else if !self.window_visible && !fullscreen(ctx) {
+            // `hide` shrank it
+            ctx.send_viewport_cmd(V::MinInnerSize(min));
+            ctx.send_viewport_cmd(V::InnerSize(self.saved_full_size / zoom));
         }
         for c in [V::Visible(true), V::Minimized(false), V::Focus] {
             ctx.send_viewport_cmd(c);
@@ -1173,8 +1206,20 @@ impl Shared {
         ctx.request_repaint();
     }
 
+    fn remember_full_size(&mut self, ctx: &egui::Context) {
+        let inner = ctx.input(|i| i.viewport().inner_rect);
+        let showing = self.window_visible && self.mode == ViewMode::Full && !fullscreen(ctx);
+        self.saved_full_size = full_size(self.saved_full_size, inner, ctx.zoom_factor(), showing);
+    }
+
     fn hide(&mut self, ctx: &egui::Context) {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        use egui::ViewportCommand as V;
+        self.remember_full_size(ctx);
+        ctx.send_viewport_cmd(V::Visible(false));
+        if !fullscreen(ctx) {
+            ctx.send_viewport_cmd(V::MinInnerSize(Vec2::splat(HIDDEN_SIDE)));
+            ctx.send_viewport_cmd(V::InnerSize(Vec2::splat(HIDDEN_SIDE)));
+        }
         self.window_visible = false;
         self.dragging = None;
         self.sync_poll_rate(false);
@@ -2629,10 +2674,14 @@ impl Shared {
             })
             .inner;
         // the window follows the content, so warnings never push rows out of view; skipped once a button switched to Full
+        // or the popover was hidden, which must stay small
         let want = (body_h + footer_h + margin)
             .ceil()
             .min(pop_max_h(ctx.zoom_factor()));
-        if self.mode == ViewMode::Popover && (want - ctx.content_rect().height()).abs() > 1.0 {
+        if self.mode == ViewMode::Popover
+            && self.window_visible
+            && (want - ctx.content_rect().height()).abs() > 1.0
+        {
             self.pop_h = want;
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(POP_W, want)));
         }
@@ -2971,6 +3020,8 @@ impl eframe::App for App {
         sh.covered = !visible;
         sh.ui_awake
             .store(sh.window_visible && visible, Ordering::Relaxed);
+        // every pass, since a minimized window has no size to read when it's opened again
+        sh.remember_full_size(ctx);
         let to_tray = close && sh.has_tray && !sh.allow_quit;
         if to_tray {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -3001,7 +3052,10 @@ impl eframe::App for App {
         } else if hide_keys && !sh.has_tray {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        sh.frame(ui);
+        // the layout doesn't fit a window that is still at its hidden size
+        if ctx.content_rect().size().min_elem() > HIDDEN_SIDE + 1.0 {
+            sh.frame(ui);
+        }
     }
 
     /// Any exit (tray Quit, a closed window without tray, app termination) saves, restores and stops the
@@ -3166,6 +3220,63 @@ mod tests {
             let label = nodes.iter().find(|(id, _)| *id == node.labelled_by()[0]);
             assert_eq!(label.unwrap().1.value(), Some("Gain"), "{role:?}");
         }
+    }
+
+    #[test]
+    fn full_size_only_follows_a_shown_full_editor() {
+        let min = Vec2::from(FULL_SIZE);
+        let big = Vec2::new(1200.0, 800.0);
+        let rect = |s| Some(Rect::from_min_size(egui::pos2(10.0, 40.0), s));
+        // no size reported yet, or minimized
+        assert_eq!(full_size(min, None, 1.0, true), min);
+        assert_eq!(full_size(big, None, 1.0, true), big);
+        // resized by the user, larger and back to the minimum with pixel rounding
+        assert_eq!(full_size(min, rect(big), 1.0, true), big);
+        assert_eq!(full_size(big, rect(min - Vec2::splat(0.4)), 1.0, true), min);
+        // hidden or a popover
+        assert_eq!(full_size(min, rect(big), 1.0, false), min);
+        // shown again but not grown back yet
+        assert_eq!(
+            full_size(big, rect(Vec2::splat(HIDDEN_SIDE)), 1.0, true),
+            big
+        );
+        assert_eq!(
+            full_size(big, rect(Vec2::new(POP_W, 900.0)), 1.0, true),
+            big
+        );
+        // zoom shrinks the egui points, not the window
+        for zoom in [1.5, 2.0] {
+            assert_eq!(full_size(big, rect(min / zoom), zoom, true), min);
+            assert_eq!(full_size(min, rect(big / zoom), zoom, true), big);
+            let hidden = rect(Vec2::splat(HIDDEN_SIDE));
+            assert_eq!(full_size(big, hidden, zoom, true), big);
+        }
+    }
+
+    #[test]
+    fn full_editor_fits_the_popovers_screen() {
+        let sc = |w, h| tray::Screen {
+            x: 100.0,
+            y: 0.0,
+            w,
+            h,
+            scale: 2.0,
+        };
+        let at = |x, w, h| Rect::from_min_size(egui::pos2(x, 40.0), Vec2::new(w, h));
+        let saved = Vec2::new(2000.0, 1200.0);
+        assert_eq!(
+            full_rect_on(sc(2560.0, 1440.0), saved),
+            at(380.0, 2000.0, 1200.0)
+        );
+        assert_eq!(
+            full_rect_on(sc(1440.0, 900.0), saved),
+            at(100.0, 1440.0, 860.0)
+        );
+        // never below the minimum
+        assert_eq!(
+            full_rect_on(sc(800.0, 500.0), saved),
+            at(100.0, 860.0, 560.0)
+        );
     }
 
     fn key(key: Key, pressed: bool, repeat: bool, modifiers: Modifiers) -> Event {
