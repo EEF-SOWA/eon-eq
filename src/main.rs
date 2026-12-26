@@ -517,13 +517,9 @@ fn plot_mesh(
     };
     let zero = y_of_db(r, 0.0);
     let eq = pts(&mut c.full.iter().map(|p| p[1]));
-    let (eq_color, tint) = if s.bypass {
-        (OFF, OFF)
-    } else {
-        (ACCENT, ACCENT)
-    };
+    let color = if s.bypass { OFF } else { ACCENT };
     // amber wash between the curve and 0 dB shows what is boosted or cut
-    shapes.push(Shape::mesh(wash(&eq, zero, tint.gamma_multiply(0.16))));
+    shapes.push(Shape::mesh(wash(&eq, zero, color.gamma_multiply(0.16))));
     if let Some(i) = selected {
         let own = pts(&mut c.band_db.iter().copied());
         shapes.push(Shape::mesh(wash(
@@ -540,7 +536,7 @@ fn plot_mesh(
         10.0,
         6.18,
     ));
-    shapes.push(Shape::line(eq, Stroke::new(2.5, eq_color)));
+    shapes.push(Shape::line(eq, Stroke::new(2.5, color)));
     tessellate(ppp, shapes)
 }
 
@@ -2510,8 +2506,8 @@ fn latency(st: &Status) -> Option<(String, &'static str)> {
 }
 
 /// The engine's error, if it has one.
-fn engine_error(st: &Status) -> Option<String> {
-    (!st.error.is_empty()).then(|| st.error.clone())
+fn engine_error(st: &Status) -> Option<&str> {
+    (!st.error.is_empty()).then_some(st.error.as_str())
 }
 
 /// Why START is disabled, or None when it can run.
@@ -2732,11 +2728,9 @@ impl Shared {
                         }
                         self.selected = None;
                         done = true;
+                        changed = true;
                     }
                 });
-            if done {
-                changed = true;
-            }
             if done || !open {
                 self.import_text = None;
             }
@@ -3128,11 +3122,7 @@ fn popover_recheck_in(focused: bool, since_open: Duration) -> Option<Duration> {
 
 /// Next frame in ANIMATE_FRAME while meters/spectrum animate, else `idle_wait` (woken sooner on input or engine events).
 fn repaint(ctx: &egui::Context, animate: bool, idle_wait: Duration) {
-    if animate {
-        ctx.request_repaint_after(ANIMATE_FRAME);
-    } else {
-        ctx.request_repaint_after(idle_wait);
-    }
+    ctx.request_repaint_after(if animate { ANIMATE_FRAME } else { idle_wait });
 }
 
 struct App {
