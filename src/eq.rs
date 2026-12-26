@@ -198,7 +198,7 @@ impl Default for Settings {
         Settings {
             playback: String::new(),
             samplerate: 48000,
-            chunksize: 128,
+            chunksize: 64,
             mute: false,
             auto_preamp: true,
             preamp: 0.0,
@@ -1246,7 +1246,7 @@ mod tests {
     #[test]
     fn defaults_follow_the_output_and_exclude_calls() {
         let s = Settings::default();
-        assert_eq!(s.chunksize, 128);
+        assert_eq!(s.chunksize, 64);
         assert!(s.follow_default_output && s.exclude_call_apps);
     }
 

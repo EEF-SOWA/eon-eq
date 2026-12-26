@@ -50,7 +50,7 @@ pub const SECTIONS: &[(&str, &[&str])] = &[
     ),
     (
         "Clicks, dropouts, rising underruns or drifting Hz",
-        &["Under heavy load, raise Settings > Buffer (chunksize) from 128 to 256 or 512."],
+        &["Under heavy load, raise Settings > Buffer (chunksize) from 64 to 128 or 256."],
     ),
     (
         "USB DAC unplugged / Mac woke from sleep",
