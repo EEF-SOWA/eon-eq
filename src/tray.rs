@@ -25,11 +25,11 @@ pub fn icon_state(
     running: bool,
     bypass: bool,
     connected: bool,
-    state: &str,
+    engine_running: bool,
     has_error: bool,
     tcc_ok: bool,
 ) -> IconState {
-    if !tcc_ok || !running || !connected || state != "Running" || has_error {
+    if !tcc_ok || !running || !connected || !engine_running || has_error {
         IconState::Warning
     } else if bypass {
         IconState::Bypassed
@@ -43,7 +43,7 @@ pub fn status_line(st: &Status, running: bool) -> String {
         return format!("Error: {e}");
     }
     let mut line = engine_state(st, running).1.to_string();
-    if st.connected && st.state == "Running" {
+    if st.connected && st.running {
         if let Some(rate) = st.capture_rate {
             line += &format!(" · {rate} Hz");
         }
@@ -251,7 +251,7 @@ impl Tray {
             running,
             s.bypass,
             st.connected,
-            &st.state,
+            st.running,
             !st.error.is_empty(),
             tcc_ok,
         );
@@ -758,20 +758,17 @@ mod tests {
     #[test]
     fn icon_warns_unless_eq_really_runs() {
         use IconState::*;
-        assert_eq!(icon_state(true, false, true, "Running", false, true), EqOn);
-        assert_eq!(
-            icon_state(true, true, true, "Running", false, true),
-            Bypassed
-        );
-        for (running, connected, state, error, tcc_ok) in [
-            (false, true, "Running", false, true),
-            (true, false, "Running", false, true),
-            (true, true, "Inactive", false, true),
-            (true, true, "Running", true, true),
-            (true, true, "Running", false, false),
+        assert_eq!(icon_state(true, false, true, true, false, true), EqOn);
+        assert_eq!(icon_state(true, true, true, true, false, true), Bypassed);
+        for (running, connected, engine_running, error, tcc_ok) in [
+            (false, true, true, false, true),
+            (true, false, true, false, true),
+            (true, true, false, false, true),
+            (true, true, true, true, true),
+            (true, true, true, false, false),
         ] {
             assert_eq!(
-                icon_state(running, false, connected, state, error, tcc_ok),
+                icon_state(running, false, connected, engine_running, error, tcc_ok),
                 Warning
             );
         }
@@ -834,18 +831,18 @@ mod tests {
     fn status_line_summarizes_the_engine() {
         let mut st = Status {
             connected: true,
-            state: "Running".into(),
+            running: true,
             capture_rate: Some(48000),
             ..Status::default()
         };
         assert_eq!(status_line(&st, true), "Running · 48000 Hz");
         st.underruns = 3;
         assert_eq!(status_line(&st, true), "Running · 48000 Hz · 3 underruns");
-        st.state = "Inactive".into();
+        st.running = false;
         assert_eq!(status_line(&st, false), "Stopped");
         assert_eq!(status_line(&st, true), "Inactive");
         assert_eq!(status_line(&st, false), "Stopped");
-        st.state = "Running".into();
+        st.running = true;
         assert_eq!(engine_error(&st), None);
         st.error = "no output device".into();
         assert_eq!(status_line(&st, true), "Error: no output device");

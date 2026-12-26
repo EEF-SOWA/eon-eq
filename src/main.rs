@@ -17,10 +17,10 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Pos2, Rect, RichText,
     Sense, Shape, Stroke, TextStyle, Vec2, pos2,
 };
-use engine::{Cmd, Engine, Status};
+use engine::{Cmd, Engine, Status, is_virtual};
 use eq::{Band, F_MAX, F_MIN, Kind, Preset, Settings};
 use std::fs::{File, TryLockError};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -103,7 +103,7 @@ const SAVE_EVERY: Duration = Duration::from_secs(1);
 /// Long enough to read; the 2 s usage refresh takes it off the screen.
 const NOTICE_FOR: Duration = Duration::from_secs(10);
 
-/// How often a missing Audio Capture permission is read again.
+/// How often the Audio Capture permission is read again.
 const TCC_EVERY: Duration = Duration::from_secs(2);
 
 /// New (playback, samplerate) when following the macOS default output: a switch to another real device takes
@@ -130,6 +130,23 @@ fn initial_playback(default_out: Option<&str>, devices: &[String]) -> Option<Str
         .filter(|d| !is_virtual(d) && devices.iter().any(|x| x == d))
         .map(String::from)
         .or_else(|| devices.iter().find(|d| !is_virtual(d)).cloned())
+}
+
+/// Whether to autostart now: once per launch, as soon as the engine is `ready` and the permission is granted.
+fn autostart_now(checked: &mut bool, enabled: bool, ready: bool, tcc: tap::TccStatus) -> bool {
+    if *checked || !ready || tcc != tap::TccStatus::Granted {
+        return false;
+    }
+    *checked = true;
+    enabled
+}
+
+/// Saves unless `blocked`, when the file couldn't be read and saving would destroy it.
+fn save_unless_blocked(path: &Path, s: &Settings, blocked: bool) -> Result<(), String> {
+    if blocked {
+        return Err("Not saving: settings.json couldn't be read and would be overwritten".into());
+    }
+    eq::save_settings(path, s)
 }
 
 /// One window, two looks: the compact menu bar popover or the full editor.
@@ -464,15 +481,6 @@ fn settings_path() -> PathBuf {
     data_dir().join("settings.json")
 }
 
-/// Output devices that are loopbacks/aggregates or our own tap, never a sensible default for playback.
-fn is_virtual(name: &str) -> bool {
-    name.contains("BlackHole")
-        || name.contains("Multi-Output")
-        || name.contains("Aggregate")
-        || name.starts_with("CamillaTap")
-        || name == driver::OUTPUT_NAME
-}
-
 /// Per-channel peak hold in dBFS: holds the highest peak for HOLD_S, then falls at DECAY_DB_S to the live peak.
 #[derive(Default)]
 struct PeakHold {
@@ -694,7 +702,7 @@ struct Shared {
     tcc: tap::TccStatus,
     tcc_checked: Instant,
     /// A Grant Audio Capture request is running on its own thread.
-    tcc_requesting: Arc<AtomicBool>,
+    tcc_requesting: Option<std::thread::JoinHandle<Result<(), String>>>,
     /// Default output rate at the last 2 s check; a change means the OS (not the user) moved it.
     last_default_rate: Option<u32>,
     autostart_checked: bool,
@@ -702,10 +710,8 @@ struct Shared {
     dragging: Option<usize>,
     new_preset: String,
     history: History,
-    /// macOS default output, refreshed on CoreAudio 'dOut' notifications (rate checked every 2 s).
+    /// macOS default output at the last check.
     default_output: Option<String>,
-    default_output_id: Option<tap::ObjectId>,
-    default_output_watch_ok: bool,
     output_checked: Instant,
     /// Reusable buffer for `tick_into`, so reading engine status allocates nothing per frame.
     status_buf: Status,
@@ -751,10 +757,9 @@ impl Shared {
         let engine = Engine::start(s.mute, s.exclude_call_apps);
         // the editor below the graph starts on a band that's in use
         let selected = s.bands.iter().position(|b| b.on);
-        let default_output_watch_ok = tap::watch_default_output().is_ok();
         // DEFAULT_OUTPUT_CHANGED stays set: the first tick then follows what changed while the app was closed, before
         // autostart opens the saved output at the saved rate
-        let (default_output_id, default_output, _) = audio::default_output_info();
+        let (_, default_output, _) = audio::default_output_info();
         Shared {
             new_preset: s.preset.clone(),
             history: History::new(&s),
@@ -772,14 +777,12 @@ impl Shared {
             notice: None,
             tcc: tap::tcc_preflight(),
             tcc_checked: Instant::now(),
-            tcc_requesting: Arc::new(AtomicBool::new(false)),
+            tcc_requesting: None,
             last_default_rate: None,
             autostart_checked: false,
             selected,
             dragging: None,
             default_output,
-            default_output_id,
-            default_output_watch_ok,
             output_checked: Instant::now(),
             status_buf: Status::default(),
             ui_awake: Arc::new(AtomicBool::new(true)),
@@ -807,12 +810,7 @@ impl Shared {
     /// Saves now. A write error stays in `note` until a later save works.
     fn persist(&mut self) {
         self.dirty_save = None;
-        if self.save_blocked {
-            self.note =
-                "Not saving: settings.json couldn't be read and would be overwritten".into();
-            return;
-        }
-        let saved = eq::save_settings(&settings_path(), &self.s);
+        let saved = save_unless_blocked(&settings_path(), &self.s, self.save_blocked);
         let failed_before = std::mem::replace(&mut self.save_failed, saved.is_err());
         match saved {
             // any other note, e.g. about a broken settings.json, stays
@@ -909,15 +907,15 @@ impl Shared {
             None => *st = Status::default(),
             Some(e) => st.clone_from(&e.status.lock().unwrap()),
         }
-        let dsp = (st.connected && st.state == "Running").then_some(st.load);
+        let dsp = (st.connected && st.running).then_some(st.load);
         self.usage.sample(dsp);
-        if self.tcc != tap::TccStatus::Granted {
-            if self.tcc_requesting.load(Ordering::SeqCst) {
-                // read it again right after the request returns
-                self.tcc_checked = Instant::now() - TCC_EVERY;
-            } else if self.tcc_checked.elapsed() >= TCC_EVERY {
-                self.recheck_tcc();
+        if let Some(request) = self.tcc_requesting.take_if(|t| t.is_finished()) {
+            if let Ok(Err(e)) = request.join() {
+                self.notice = Some((e, Instant::now()));
             }
+            self.recheck_tcc();
+        } else if self.tcc_requesting.is_none() && self.tcc_checked.elapsed() >= TCC_EVERY {
+            self.recheck_tcc();
         }
         if self.s.playback.is_empty()
             && let Some(d) = initial_playback(self.default_output.as_deref(), &st.playback_devices)
@@ -931,15 +929,8 @@ impl Shared {
         let default_changed = tap::DEFAULT_OUTPUT_CHANGED.swap(false, Ordering::AcqRel);
         if default_changed || self.output_checked.elapsed() >= Duration::from_secs(2) {
             self.output_checked = Instant::now();
-            let default_rate = if default_changed || !self.default_output_watch_ok {
-                let (id, name, rate) = audio::default_output_info();
-                self.default_output_id = id;
-                self.default_output = name;
-                rate
-            } else {
-                // device id didn't change: only query its sample rate without re-reading CFString name
-                self.default_output_id.and_then(audio::rate_of)
-            };
+            let (_, name, default_rate) = audio::default_output_info();
+            self.default_output = name;
             let update = follow_output_update(
                 self.s.follow_default_output,
                 self.default_output.as_deref(),
@@ -959,21 +950,19 @@ impl Shared {
                 self.commit();
             }
         }
-        // once per launch
-        if !self.autostart_checked && st.connected && !st.playback_devices.is_empty() {
-            self.autostart_checked = true;
-            if self.s.autostart
-                && !self.s.playback.is_empty()
-                && self.tcc == tap::TccStatus::Granted
-            {
-                self.start();
-            }
+        if autostart_now(
+            &mut self.autostart_checked,
+            self.s.autostart && !self.s.playback.is_empty(),
+            st.connected && !st.playback_devices.is_empty(),
+            self.tcc,
+        ) {
+            self.start();
         }
         self.history
             .record(&self.s, Instant::now(), self.dragging.is_some());
         self.flush();
         // runs on every frame and on the menu bar timer, so an engine error or disconnect drops back to idle
-        self.sync_poll_rate(st.connected && st.state == "Running");
+        self.sync_poll_rate(st.connected && st.running);
     }
 
     /// The user picked an output: macOS plays there too, and the sample rate follows the device.
@@ -982,8 +971,7 @@ impl Shared {
             self.notice = Some((e, Instant::now()));
         }
         tap::DEFAULT_OUTPUT_CHANGED.store(false, Ordering::Release);
-        let (id, name, rate) = audio::default_output_info();
-        self.default_output_id = id;
+        let (_, name, rate) = audio::default_output_info();
         self.default_output = name;
         self.output_checked = Instant::now();
         self.last_default_rate = rate;
@@ -1000,14 +988,9 @@ impl Shared {
 
     /// Asks macOS for Audio Capture permission on another thread, so the prompt never blocks the UI.
     fn request_tcc(&mut self) {
-        if self.tcc_requesting.swap(true, Ordering::SeqCst) {
-            return;
+        if self.tcc_requesting.is_none() {
+            self.tcc_requesting = Some(std::thread::spawn(tap::request_audio_capture_permission));
         }
-        let busy = self.tcc_requesting.clone();
-        std::thread::spawn(move || {
-            tap::request_audio_capture_permission();
-            busy.store(false, Ordering::SeqCst);
-        });
     }
 
     fn notes(&self, ui: &mut egui::Ui) {
@@ -1020,7 +1003,7 @@ impl Shared {
         }
     }
 
-    /// Permission notice with Grant and Recheck, shown until Audio Capture is granted.
+    /// Permission notice with Recheck, and with Grant while macOS can still ask, shown until Audio Capture is granted.
     fn tcc_banner(&mut self, ui: &mut egui::Ui) {
         let text = match self.tcc {
             tap::TccStatus::Granted => return,
@@ -1035,13 +1018,14 @@ impl Shared {
         };
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(WARN, text);
-            let busy = self.tcc_requesting.load(Ordering::SeqCst);
-            if ui
-                .add_enabled(!busy, egui::Button::new("Grant Audio Capture…"))
-                .on_hover_text(
-                    "Ask macOS for permission to capture system audio with a process tap",
-                )
-                .clicked()
+            let busy = self.tcc_requesting.is_some();
+            if self.tcc == tap::TccStatus::Unknown
+                && ui
+                    .add_enabled(!busy, egui::Button::new("Grant Audio Capture…"))
+                    .on_hover_text(
+                        "Ask macOS for permission to capture system audio with a process tap",
+                    )
+                    .clicked()
             {
                 self.request_tcc();
             }
@@ -1460,7 +1444,7 @@ impl Shared {
         egui::Grid::new("dev").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                     ui.label("Input");
                     ui.horizontal(|ui| {
-                        ui.label(if st.tap_active { "System audio (active)" } else { "System audio (off)" })
+                        ui.label(if st.running { "System audio (active)" } else { "System audio (off)" })
                             .on_hover_text("Every app's audio, from the process tap or from EON EQ.driver with Low latency");
                         if ui.button("Rescan").on_hover_text("Refresh the output list").clicked() {
                             self.send(Cmd::RefreshDevices);
@@ -1778,11 +1762,14 @@ impl Shared {
                 && let Some(i) = self.selected
             {
                 let b = &mut self.s.bands[i];
-                b.q = ((b.q * (dy as f64 * 0.004).exp()).clamp(eq::Q_MIN, eq::Q_MAX) * 100.0)
-                    .round()
-                    / 100.0;
+                let q = (b.q * (dy as f64 * 0.004).exp()).clamp(eq::Q_MIN, eq::Q_MAX);
+                // finer than shown, so a slow scroll adds up
+                let q = (q * 1e4).round() / 1e4;
                 scroll_q = true;
-                changed = true;
+                if q != b.q {
+                    b.q = q;
+                    changed = true;
+                }
             }
 
             let painter = ui.painter();
@@ -2330,12 +2317,12 @@ fn rate_mismatch(measured: u32, configured: u32) -> bool {
 }
 
 /// Lamp colour and text for the engine's state; `running` is false until Start and after Stop.
-fn engine_state(st: &Status, running: bool) -> (Color32, &str) {
-    match (st.connected, st.state.as_str()) {
+fn engine_state(st: &Status, running: bool) -> (Color32, &'static str) {
+    match (st.connected, st.running) {
         (false, _) => (OFF, "Starting…"),
-        (true, "Running") => (OK, "Running"),
-        (true, _) if !running => (OFF, "Stopped"),
-        (true, s) => (WARN, s),
+        (true, true) => (OK, "Running"),
+        (true, false) if !running => (OFF, "Stopped"),
+        (true, false) => (WARN, "Inactive"),
     }
 }
 
@@ -2470,7 +2457,7 @@ impl Shared {
             || self.hold.iter().any(PeakHold::active);
         let animate = self.window_visible
             && (scope && self.analyzer.moving()
-                || moving && self.running && st.connected && st.state == "Running");
+                || moving && self.running && st.connected && st.running);
 
         if self.mode == ViewMode::Popover {
             self.popover_ui(ui, &st);
@@ -2558,7 +2545,7 @@ impl Shared {
                         self.s.bands = bands;
                         if let Some(p) = preamp {
                             self.s.auto_preamp = false;
-                            self.s.preamp = p.min(0.0);
+                            self.s.preamp = p.clamp(eq::PREAMP_MIN, 0.0);
                         }
                         self.selected = None;
                         done = true;
@@ -2820,18 +2807,12 @@ impl Shared {
         let picked = ui.horizontal(|ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             ui.label("Output");
-            let outs: Vec<String> = st
-                .playback_devices
-                .iter()
-                .filter(|d| !is_virtual(d))
-                .cloned()
-                .collect();
             let w = ui.available_width();
             device_combo(
                 ui,
                 "pop_pb",
                 &mut self.s.playback,
-                &outs,
+                &st.playback_devices,
                 w,
                 "Real output that plays the EQ'd audio (speakers, headphones or DAC)",
             )
@@ -3229,21 +3210,54 @@ mod tests {
 
     #[test]
     fn engine_state_follows_start_and_stop() {
-        for (connected, state, running, want) in [
-            (false, "Running", true, (OFF, "Starting…")),
-            (true, "Running", true, (OK, "Running")),
+        for (connected, engine_running, running, want) in [
+            (false, true, true, (OFF, "Starting…")),
+            (true, true, true, (OK, "Running")),
             // still fading out after Stop
-            (true, "Running", false, (OK, "Running")),
-            (true, "Inactive", false, (OFF, "Stopped")),
-            (true, "Inactive", true, (WARN, "Inactive")),
+            (true, true, false, (OK, "Running")),
+            (true, false, false, (OFF, "Stopped")),
+            (true, false, true, (WARN, "Inactive")),
         ] {
             let st = Status {
                 connected,
-                state: state.into(),
+                running: engine_running,
                 ..Status::default()
             };
-            assert_eq!(engine_state(&st, running), want, "{connected} {state}");
+            assert_eq!(
+                engine_state(&st, running),
+                want,
+                "{connected} {engine_running}"
+            );
         }
+    }
+
+    #[test]
+    fn autostart_waits_for_the_permission_and_fires_once() {
+        use tap::TccStatus::*;
+        let mut checked = false;
+        assert!(!autostart_now(&mut checked, true, false, Granted));
+        for tcc in [Unknown, Denied, Unavailable] {
+            assert!(!autostart_now(&mut checked, true, true, tcc));
+        }
+        assert!(autostart_now(&mut checked, true, true, Granted));
+        assert!(!autostart_now(&mut checked, true, true, Granted));
+        // switching it on later in the session doesn't start anything
+        let mut checked = false;
+        assert!(!autostart_now(&mut checked, false, true, Granted));
+        assert!(!autostart_now(&mut checked, true, true, Granted));
+    }
+
+    #[test]
+    fn blocked_saves_leave_the_settings_file_alone() {
+        let path = std::env::temp_dir().join(format!("eoneq-save-{}.json", std::process::id()));
+        std::fs::write(&path, "unreadable").unwrap();
+        let s = Settings::default();
+        assert!(save_unless_blocked(&path, &s, true).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "unreadable");
+        save_unless_blocked(&path, &s, false).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        assert!(serde_json::from_slice::<Settings>(&saved).is_ok());
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

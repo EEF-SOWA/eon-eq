@@ -377,29 +377,25 @@ fn preflight(service: &str) -> TccStatus {
 
 /// Shows the Audio Capture prompt when macOS hasn't asked yet: briefly runs IO on a private, non-muting tap so
 /// nothing is ever silenced before permission exists. Blocks only as long as CoreAudio takes to start the IO.
-pub fn request_audio_capture_permission() -> TccStatus {
-    let status = tcc_preflight();
-    if status != TccStatus::Unknown {
-        return status;
+pub fn request_audio_capture_permission() -> Result<(), String> {
+    if tcc_preflight() != TccStatus::Unknown {
+        return Ok(());
     }
-    let _ = (|| -> Result<(), String> {
-        let desc = TapDescription::global_excluding(&[], TAP_UNMUTED)?;
-        desc.set_private(true);
-        desc.set_name(PERMISSION_AGGREGATE_NAME);
-        let dev = TapDevice::create(
-            &desc,
-            &AggregateSpec {
-                uid: PERMISSION_AGGREGATE_UID,
-                name: PERMISSION_AGGREGATE_NAME,
-                private: true,
-                output_uid: None,
-            },
-        )?;
-        // a later local, so the IOProc stops before the aggregate and tap go away
-        let mut io = IoProcGuard::create(dev.aggregate.id, noop_proc, null_mut())?;
-        io.start()
-    })();
-    tcc_preflight()
+    let desc = TapDescription::global_excluding(&[], TAP_UNMUTED)?;
+    desc.set_private(true);
+    desc.set_name(PERMISSION_AGGREGATE_NAME);
+    let dev = TapDevice::create(
+        &desc,
+        &AggregateSpec {
+            uid: PERMISSION_AGGREGATE_UID,
+            name: PERMISSION_AGGREGATE_NAME,
+            private: true,
+            output_uid: None,
+        },
+    )?;
+    // a later local, so the IOProc stops before the aggregate and tap go away
+    let mut io = IoProcGuard::create(dev.aggregate.id, noop_proc, null_mut())?;
+    io.start()
 }
 
 fn address(selector: u32, scope: u32) -> PropertyAddress {
@@ -458,13 +454,17 @@ pub fn get_bytes(id: ObjectId, selector: u32, scope: u32) -> Option<(Vec<u64>, u
     (status == 0).then_some((buf, size as usize))
 }
 
+/// A property holding packed AudioObjectIDs; None when it can't be read.
+fn try_get_ids(id: ObjectId, selector: u32, scope: u32) -> Option<Vec<ObjectId>> {
+    let (buf, size) = get_bytes(id, selector, scope)?;
+    // SAFETY: the u64 words hold `size` bytes of packed u32 ids
+    let ids = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<ObjectId>(), size / 4) };
+    Some(ids.to_vec())
+}
+
 /// A property holding packed AudioObjectIDs; empty when it can't be read.
 pub fn get_ids(id: ObjectId, selector: u32, scope: u32) -> Vec<ObjectId> {
-    let Some((buf, size)) = get_bytes(id, selector, scope) else {
-        return Vec::new();
-    };
-    // SAFETY: the u64 words hold `size` bytes of packed u32 ids
-    unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<ObjectId>(), size / 4) }.to_vec()
+    try_get_ids(id, selector, scope).unwrap_or_default()
 }
 
 /// Sets a fixed-size global property; `what` names the change in the error.
@@ -558,22 +558,24 @@ pub fn matches_bundle_id(bundle: &str, targets: &[&str]) -> bool {
     })
 }
 
-/// CoreAudio process objects ('prs#') whose bundle ID ('pbid') matches one of `bundle_ids`.
-pub fn process_objects_by_bundle_ids(bundle_ids: &[&str]) -> Vec<ObjectId> {
-    get_ids(SYSTEM_OBJECT, PROCESS_LIST, SCOPE_GLOBAL)
-        .into_iter()
-        .filter(|&p| {
-            get_string(p, PROCESS_BUNDLE_ID).is_some_and(|b| matches_bundle_id(&b, bundle_ids))
-        })
-        .collect()
+/// CoreAudio process objects ('prs#') whose bundle ID ('pbid') matches one of `bundle_ids`; None when the
+/// list can't be read.
+pub fn process_objects_by_bundle_ids(bundle_ids: &[&str]) -> Option<Vec<ObjectId>> {
+    let mut ids = try_get_ids(SYSTEM_OBJECT, PROCESS_LIST, SCOPE_GLOBAL)?;
+    ids.retain(|&p| {
+        get_string(p, PROCESS_BUNDLE_ID).is_some_and(|b| matches_bundle_id(&b, bundle_ids))
+    });
+    Some(ids)
 }
 
 /// coreaudiod restarted since the engine loop last looked, so every object id read before is stale.
 pub static COREAUDIO_RESTARTED: AtomicBool = AtomicBool::new(false);
-/// CoreAudio's process list ('prs#') changed since the engine loop last scanned call apps.
-pub static PROCESSES_CHANGED: AtomicBool = AtomicBool::new(true);
-/// macOS default output device ('dOut') changed since the UI last read it.
+/// The 'srst' listener isn't registered with the coreaudiod that runs now. Apart from `COREAUDIO_RESTARTED`, which
+/// opening an engine clears.
+static RESTART_WATCH_NEEDED: AtomicBool = AtomicBool::new(true);
+/// The UI should read the macOS default output now instead of at its next 2 s check.
 pub static DEFAULT_OUTPUT_CHANGED: AtomicBool = AtomicBool::new(true);
+
 unsafe extern "C" fn on_service_restarted(
     _id: ObjectId,
     _count: u32,
@@ -581,60 +583,25 @@ unsafe extern "C" fn on_service_restarted(
     _client: *mut c_void,
 ) -> i32 {
     COREAUDIO_RESTARTED.store(true, Ordering::SeqCst);
-    PROCESSES_CHANGED.store(true, Ordering::Release);
-    DEFAULT_OUTPUT_CHANGED.store(true, Ordering::Release);
+    RESTART_WATCH_NEEDED.store(true, Ordering::Release);
     0
 }
 
-unsafe extern "C" fn on_processes_changed(
-    _id: ObjectId,
-    _count: u32,
-    _addresses: *const PropertyAddress,
-    _client: *mut c_void,
-) -> i32 {
-    PROCESSES_CHANGED.store(true, Ordering::Release);
-    0
+/// Keeps `COREAUDIO_RESTARTED` working: a new coreaudiod doesn't know the listener, so it's registered again after
+/// each restart. Call it regularly; a failed registration is tried again by the next call.
+pub fn ensure_coreaudio_restart_watch() {
+    if RESTART_WATCH_NEEDED.swap(false, Ordering::AcqRel) && watch_coreaudio_restarts().is_err() {
+        RESTART_WATCH_NEEDED.store(true, Ordering::Release);
+    }
 }
 
-unsafe extern "C" fn on_default_output_changed(
-    _id: ObjectId,
-    _count: u32,
-    _addresses: *const PropertyAddress,
-    _client: *mut c_void,
-) -> i32 {
-    DEFAULT_OUTPUT_CHANGED.store(true, Ordering::Release);
-    0
-}
-
-/// Sets `COREAUDIO_RESTARTED` whenever coreaudiod restarts ('srst').
-pub fn watch_coreaudio_restarts() -> Result<(), String> {
+/// Sets `COREAUDIO_RESTARTED` when coreaudiod restarts ('srst').
+fn watch_coreaudio_restarts() -> Result<(), String> {
     ListenerGuard::new(
         SYSTEM_OBJECT,
         SERVICE_RESTARTED,
         SCOPE_GLOBAL,
         on_service_restarted,
-    )
-    .map(std::mem::forget)
-}
-
-/// Sets `PROCESSES_CHANGED` whenever an audio process starts or exits ('prs#').
-pub fn watch_process_list() -> Result<(), String> {
-    ListenerGuard::new(
-        SYSTEM_OBJECT,
-        PROCESS_LIST,
-        SCOPE_GLOBAL,
-        on_processes_changed,
-    )
-    .map(std::mem::forget)
-}
-
-/// Sets `DEFAULT_OUTPUT_CHANGED` whenever macOS switches the default output device ('dOut').
-pub fn watch_default_output() -> Result<(), String> {
-    ListenerGuard::new(
-        SYSTEM_OBJECT,
-        DEFAULT_OUTPUT,
-        SCOPE_GLOBAL,
-        on_default_output_changed,
     )
     .map(std::mem::forget)
 }
@@ -824,21 +791,6 @@ impl TapDescription {
         }
         Ok(())
     }
-
-    pub fn uuid(&self) -> Option<String> {
-        // SAFETY: UUID and UUIDString getters; the autoreleased string is copied before the pool pops
-        unsafe {
-            let pool = objc_autoreleasePoolPush();
-            let uuid = msg!(MsgId)(self.0, sel(c"UUID"));
-            let s = if uuid.is_null() {
-                None
-            } else {
-                cf_to_string(msg!(MsgId)(uuid, sel(c"UUIDString")).cast_const())
-            };
-            objc_autoreleasePoolPop(pool);
-            s
-        }
-    }
 }
 
 impl Drop for TapDescription {
@@ -965,9 +917,7 @@ impl TapDevice {
     pub fn create(desc: &TapDescription, spec: &AggregateSpec) -> Result<Self, String> {
         let tap = TapGuard::create(desc)?;
         // CoreAudio's 'tuid' is authoritative for the aggregate's tap list and later 'tdsc' edits
-        let tap_uid = tap_uid(tap.id)
-            .or_else(|| desc.uuid())
-            .ok_or("tap has no UID")?;
+        let tap_uid = tap_uid(tap.id).ok_or("tap has no UID")?;
         let aggregate = AggregateGuard::create(spec, AggregateInput::Tap(&tap_uid))?;
         Ok(Self {
             aggregate,
