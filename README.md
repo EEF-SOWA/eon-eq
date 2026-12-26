@@ -100,7 +100,7 @@ EON EQ runs as a menu bar app only (`LSUIElement`).
 
 - **Icon state**: Amber while running, grey when bypassed, red dot when Audio Capture permission is missing, processing is stopped, or the engine reports an error.
 - **Micro gauges**: Three bars next to the icon show system CPU, system memory, and EQ DSP load (turns red around 90%). Hover for numbers or right-click for EON EQ's own resource usage.
-- **Left-click**: EQ/Bypass, Mute, preset, output and Full EQ over the editable EQ graph. `B` toggles bypass, `M` mutes, `Esc` closes it.
+- **Left-click**: EQ/Bypass, Mute, preset, output and Full EQ over the editable EQ graph, with CPU, RAM and DSP load below. `B` toggles bypass, `M` mutes, `Esc` closes it.
 - **Right-click**: Native menu with status, presets, EQ, Mute, Start/Stop, Open EQ Window, Troubleshooting and Quit.
 - **Window behavior**: Closing the window, `Cmd+W`, and `Cmd+Q` hide it to the menu bar (releasing GPU drawables). Use **Quit EON EQ** in the menu bar to exit and restore direct output.
 - **Skins**: Settings › **Skin** recolours the window: Graphite (default), Slate, Pine, Plum or Mono.

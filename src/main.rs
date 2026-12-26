@@ -172,8 +172,8 @@ const METER_SCALE: [(f32, &str); 8] = [
 // OUT colours: amber above -6 dBFS, red above -2 dBFS
 const ZONES: [(f32, f32, Color32); 3] = [(-60.0, -6.0, OK), (-6.0, -2.0, WARN), (-2.0, 0.0, ERR)];
 
-/// The menu bar popover, in egui points: one row of controls and the EQ graph.
-const POP_SIZE: [f32; 2] = [520.0, 290.0];
+/// The menu bar popover, in egui points: one row of controls, the EQ graph and the usage line.
+const POP_SIZE: [f32; 2] = [520.0, 312.0];
 /// Full editor size on first open, also its minimum, in screen points.
 const FULL_SIZE: [f32; 2] = [860.0, 560.0];
 /// Side of the hidden window: Metal keeps drawables of the window's size, about 15 MB for the full editor.
@@ -3159,11 +3159,14 @@ impl Shared {
             }
             self.notes(ui);
             let rate = self.active_rate(st);
-            // 14 is the graph's own top and bottom margin
-            let height = (ui.available_height() - 14.0).max(60.0);
+            // 14 is the graph's own top and bottom margin, 22 the usage line and its gap
+            let height = (ui.available_height() - 14.0 - 22.0).max(60.0);
             if self.curve(ui, height, rate) {
                 self.touch();
             }
+            let usage = RichText::new(self.usage.line()).font(mono(11.5));
+            ui.label(usage.color(skin().ink_dim))
+                .on_hover_text(format!("{USAGE_TIP}\n{}", self.usage.app_line()));
         });
     }
 

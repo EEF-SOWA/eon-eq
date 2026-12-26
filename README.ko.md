@@ -100,7 +100,7 @@ EON EQ는 독(Dock) 아이콘 없이 메뉴 바에만 상주합니다(`LSUIEleme
 
 - **아이콘 상태**: 동작 중 주황색(Amber), 바이패스 회색, 권한 미허용·중지·엔진 오류 시 빨간 점 표시.
 - **미니 게이지**: 아이콘 옆 3개 막대가 시스템 CPU, 메모리, EQ DSP 부하(약 90% 이상 빨간색)를 표시합니다. 마우스를 올리거나 우클릭하면 수치와 EON EQ 자체 점유율을 확인할 수 있습니다.
-- **좌클릭**: EQ/Bypass, Mute, 프리셋, 출력 장치, Full EQ와 바로 편집하는 EQ 그래프가 열립니다. `B`는 바이패스, `M`은 음소거, `Esc`는 닫기입니다.
+- **좌클릭**: EQ/Bypass, Mute, 프리셋, 출력 장치, Full EQ와 바로 편집하는 EQ 그래프, CPU·RAM·DSP 사용량이 열립니다. `B`는 바이패스, `M`은 음소거, `Esc`는 닫기입니다.
 - **우클릭**: macOS 기본 메뉴 열기(상태, 프리셋, EQ, Mute, Start/Stop, Open EQ Window, Troubleshooting, Quit).
 - **창 닫기 동작**: 창 닫기 버튼, `Cmd+W`, `Cmd+Q`는 창만 메뉴 바로 숨깁니다(GPU 드로어블 메모리 해제). 완전히 종료하고 직접 출력으로 되돌리려면 메뉴 바에서 **Quit EON EQ**를 선택하세요.
 - **스킨**: Settings › **Skin**에서 창 색상을 고릅니다: Graphite(기본), Slate, Pine, Plum, Mono.
