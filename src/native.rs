@@ -3,7 +3,7 @@
 
 use crate::audio::{AudioBuffer, BUFFER_FRAME_SIZE_RANGE, SCOPE_OUTPUT, find_output, rate_of};
 use crate::driver::{self, Devices, LOOPBACK_UID, Route};
-use crate::dsp::{BlockStats, Dsp, LOOKAHEAD_MS, Params, frames_in};
+use crate::dsp::{BlockStats, Dsp, Params, frames_in, lookahead_frames};
 use crate::eq::N_BANDS;
 use crate::spectrum::Ring;
 use crate::tap::{
@@ -352,13 +352,13 @@ struct Callback {
     scratch: Vec<[f32; 2]>,
     /// The tap's channels past the first two.
     others: usize,
-    /// Their last `LOOKAHEAD_MS`, interleaved: `Dsp` delays the first two by that, limiter on or off.
+    /// Their last lookahead frames, interleaved: `Dsp` delays the first two by that when the limiter is on.
     others_delay: VecDeque<f32>,
 }
 
 /// Silence for `Callback::others_delay`. Full from the start, so the callback never grows it.
-fn others_delay(others: usize, rate: f64) -> VecDeque<f32> {
-    VecDeque::from(vec![0.0; others * frames_in(LOOKAHEAD_MS, rate)])
+fn others_delay(others: usize, rate: f64, limiter: bool) -> VecDeque<f32> {
+    VecDeque::from(vec![0.0; others * lookahead_frames(rate, limiter)])
 }
 
 impl Callback {
@@ -408,8 +408,13 @@ impl Callback {
                 let (mut dst, src) = (out.next(), tap.next());
                 for ch in 2..2 + self.others {
                     let x = src.and_then(|f| f.get(ch)).map_or(0.0, |x| *x);
-                    let delayed = self.others_delay.pop_front().unwrap_or(x);
-                    self.others_delay.push_back(x);
+                    let delayed = if self.others_delay.is_empty() {
+                        x
+                    } else {
+                        let delayed = self.others_delay.pop_front().unwrap_or(x);
+                        self.others_delay.push_back(x);
+                        delayed
+                    };
                     if let Some(dst) = dst.as_mut().and_then(|f| f.get_mut(ch)) {
                         *dst = delayed * gain;
                     }
@@ -526,14 +531,20 @@ fn safe_advance(extra_input: u32, min_headroom: u32, margin: u32) -> u32 {
 
 /// Frames from playing into the driver to the speaker: the output's own latency, two buffers, the aggregate's
 /// offsets and the limiter's lookahead. Within 1 ms of what was measured.
-fn reported_latency(aggregate: ObjectId, output: ObjectId, buffer: u32, rate: u32) -> u32 {
+fn reported_latency(
+    aggregate: ObjectId,
+    output: ObjectId,
+    buffer: u32,
+    rate: u32,
+    limiter: bool,
+) -> u32 {
     let stream = get_ids(output, STREAMS, SCOPE_OUTPUT)
         .first()
         .map_or(0, |&s| property_frames(s, LATENCY, SCOPE_GLOBAL));
     let ours = 2 * buffer
         + aggregate_input_offset(aggregate)
         + property_frames(aggregate, SAFETY_OFFSET, SCOPE_OUTPUT)
-        + frames_in(LOOKAHEAD_MS, rate.into()) as u32;
+        + lookahead_frames(rate.into(), limiter) as u32;
     ours + stream + property_frames(output, LATENCY, SCOPE_OUTPUT)
 }
 
@@ -655,7 +666,7 @@ impl NativeIo {
         let [min, max] = get::<[f64; 2]>(output, BUFFER_FRAME_SIZE_RANGE, SCOPE_OUTPUT)
             .map_err(|_| "Couldn't read the output device's buffer sizes")?
             .map(|frames| frames as u32);
-        let buffer = buffer.min(max).max(min);
+        let mut buffer = buffer.min(max).max(min);
         let own_inputs =
             streams(output, SCOPE_INPUT).ok_or("Couldn't read the output's streams")?;
 
@@ -698,6 +709,11 @@ impl NativeIo {
         {
             return Err("The output device needs two Float32 channels".into());
         }
+        // the aggregate can have a higher minimum than the output it follows
+        if let Ok([min, max]) = get::<[f64; 2]>(device, BUFFER_FRAME_SIZE_RANGE, SCOPE_OUTPUT) {
+            let [min, max] = [min as u32, max as u32];
+            buffer = buffer.min(max).max(min);
+        }
         set(device, BUFFER_FRAME_SIZE, &buffer, "set the buffer size")?;
 
         ring.set_rate(rate);
@@ -712,7 +728,7 @@ impl NativeIo {
             rate: rate.into(),
             scratch: vec![[0.0; 2]; max.max(buffer).max(1) as usize],
             others,
-            others_delay: others_delay(others, rate.into()),
+            others_delay: others_delay(others, rate.into(), params.limiter),
         })));
         let overloads_before = OVERLOADS.load(Ordering::Relaxed);
         let overloads =
@@ -763,7 +779,12 @@ impl NativeIo {
             thread::sleep(MEASURE);
             let headroom = devices.headroom();
             drop(probe);
-            let base_latency = reported_latency(device, output, buffer, rate);
+            let actual_buffer = match shared.buffer.load(Ordering::Relaxed) {
+                0 => buffer,
+                actual => actual,
+            };
+            let base_latency =
+                reported_latency(device, output, actual_buffer, rate, params.limiter);
             let margin = frames_in(ADVANCE_MARGIN_MS, rate.into()) as u32;
             let mut advance = 0;
             if std::env::var_os("EONEQ_NO_ADVANCE").is_none()
@@ -1042,7 +1063,8 @@ mod tests {
         // two seconds, so the fade-in is over at the end
         const FRAMES: usize = 96_000;
         let mut cb = callback(0, 512);
-        (cb.others, cb.others_delay) = (2, others_delay(2, 48000.0));
+        cb.dsp = Dsp::new(48000.0, &Params::new(&[], 0.0, true, false, 48000.0));
+        (cb.others, cb.others_delay) = (2, others_delay(2, 48000.0, true));
         let mut tap = [0.0, 0.0, 0.25, -0.5].repeat(FRAMES);
         let mut out = vec![9.0f32; 4 * FRAMES];
         let input = [buffer(4, &mut tap)];
@@ -1053,7 +1075,7 @@ mod tests {
         assert!(out[2] < 0.001);
         assert!(out.chunks(4).is_sorted_by_key(|f| f[2]));
         // the tap's sound starts at once, so its own onset comes after the delay
-        let delay = 4 * frames_in(LOOKAHEAD_MS, 48000.0);
+        let delay = 4 * lookahead_frames(48000.0, true);
         assert!(out[..delay].iter().all(|&v| v == 0.0));
         assert!(out[delay + 2] < 0.003);
         let steps = out[delay..].chunks(4).zip(out[delay + 4..].chunks(4));
@@ -1070,7 +1092,7 @@ mod tests {
         for limiter in [true, false] {
             // blocks shorter than the delay, across two callbacks
             let mut cb = callback(0, 7);
-            (cb.others, cb.others_delay) = (2, others_delay(2, 48000.0));
+            (cb.others, cb.others_delay) = (2, others_delay(2, 48000.0, limiter));
             let capacity = cb.others_delay.capacity();
             cb.dsp = Dsp::new(48000.0, &Params::new(&[], 0.0, limiter, false, 48000.0));
             let mut tap = [0.0f32; 4 * 256];
@@ -1080,7 +1102,8 @@ mod tests {
                 // SAFETY: the buffers point at the live arrays
                 unsafe { cb.run(&[buffer(4, tap)], &[buffer(4, out)]) };
             }
-            let delay = frames_in(LOOKAHEAD_MS, 48000.0);
+            let delay = lookahead_frames(48000.0, limiter);
+            assert_eq!(delay, if limiter { 24 } else { 0 });
             for ch in 0..4 {
                 let heard: Vec<usize> = (0..256).filter(|f| out[4 * f + ch] != 0.0).collect();
                 assert_eq!(heard, [AT + delay], "channel {ch}, limiter {limiter}");

@@ -59,13 +59,21 @@ const PREAMP_MS: f64 = 25.0;
 const LIMITER_SWITCH_MS: f64 = 20.0;
 const FADE_OUT_MS: f64 = 400.0;
 const FADE_IN_MS: f64 = 100.0;
-pub const LOOKAHEAD_MS: f64 = 1.0;
+pub const LOOKAHEAD_MS: f64 = 0.5;
 const RELEASE_MS: f64 = 150.0;
 /// -0.1 dBFS, rounded down so that rounding the output to f32 can't pass it.
 const LIMIT: f64 = 0.988_553;
 
 pub fn frames_in(ms: f64, rate: f64) -> usize {
     (ms * rate / 1000.0).round() as usize
+}
+
+pub fn lookahead_frames(rate: f64, limiter: bool) -> usize {
+    if limiter {
+        frames_in(LOOKAHEAD_MS, rate)
+    } else {
+        0
+    }
 }
 
 fn db_to_gain(db: f64) -> f64 {
@@ -175,35 +183,91 @@ struct Limiter {
     peaks: VecDeque<(u64, f64)>,
     /// The gain with instant attack and slow release.
     held: f64,
-    /// The last `held` gains in units of 1 / `GAIN_ONE`; their mean is the attack ramp.
-    ramp: VecDeque<f64>,
-    ramp_sum: f64,
+    /// Two cascaded moving averages: a C1 S-curve attack ramp with the exact same total delay.
+    ramp1: Ramp,
+    ramp2: Ramp,
 }
 
 /// Whole-number gains keep the running sum exact, so it can't drift over days of playback.
 const GAIN_ONE: f64 = (1u64 << 40) as f64;
 
+/// A moving average of complete `GAIN_ONE` units.
+struct Ramp {
+    gains: VecDeque<f64>,
+    sum: f64,
+}
+
+impl Ramp {
+    fn new(len: usize) -> Ramp {
+        Ramp {
+            gains: VecDeque::from(vec![GAIN_ONE; len]),
+            sum: len as f64 * GAIN_ONE,
+        }
+    }
+
+    fn empty() -> Ramp {
+        Ramp {
+            gains: VecDeque::new(),
+            sum: 0.0,
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, gain: f64) -> f64 {
+        let newest = (gain * GAIN_ONE).floor();
+        self.sum += newest - self.gains.pop_front().unwrap_or(newest);
+        self.gains.push_back(newest);
+        self.sum / (self.gains.len() as f64 * GAIN_ONE)
+    }
+}
+
 impl Limiter {
-    fn new(rate: f64) -> Limiter {
-        let lookahead = frames_in(LOOKAHEAD_MS, rate);
+    fn new(rate: f64, enabled: bool) -> Limiter {
+        let lookahead = lookahead_frames(rate, enabled);
+        let release = 1.0 - (-1000.0 / (RELEASE_MS * rate)).exp();
+        if lookahead == 0 {
+            return Limiter {
+                lookahead: 0,
+                release,
+                frame: 0,
+                delay: VecDeque::new(),
+                peaks: VecDeque::new(),
+                held: 1.0,
+                ramp1: Ramp::empty(),
+                ramp2: Ramp::empty(),
+            };
+        }
         // a peak counts from the frame it enters the delay to the one it leaves
         let window = lookahead + 1;
+        let m1 = lookahead / 2;
+        let m2 = lookahead - m1;
         Limiter {
             lookahead: lookahead as u64,
-            release: 1.0 - (-1000.0 / (RELEASE_MS * rate)).exp(),
+            release,
             frame: 0,
             delay: VecDeque::from(vec![[0.0; 2]; lookahead]),
             peaks: VecDeque::with_capacity(window),
             held: 1.0,
-            ramp: VecDeque::from(vec![GAIN_ONE; window]),
-            ramp_sum: window as f64 * GAIN_ONE,
+            ramp1: Ramp::new(m1 + 1),
+            ramp2: Ramp::new(m2 + 1),
         }
     }
 
     /// Delays `x` by the lookahead and turns it down; `amount` 0 only delays.
     #[inline(always)]
     fn run(&mut self, x: [f64; 2], amount: f64) -> [f64; 2] {
-        let gain = 1.0 + (self.gain(x[0].abs().max(x[1].abs())) - 1.0) * amount;
+        let level = x[0].abs().max(x[1].abs());
+        if self.lookahead == 0 {
+            if amount == 0.0 {
+                self.held = 1.0;
+                return x;
+            }
+            let needed = LIMIT / level.max(LIMIT);
+            self.held = needed.min(self.held + (needed - self.held) * self.release);
+            let gain = 1.0 + (self.held - 1.0) * amount;
+            return x.map(|v| v * gain);
+        }
+        let gain = 1.0 + (self.gain(level) - 1.0) * amount;
         let delayed = self.delay.pop_front().unwrap_or(x);
         self.delay.push_back(x);
         delayed.map(|x| x * gain)
@@ -214,10 +278,7 @@ impl Limiter {
     fn gain(&mut self, level: f64) -> f64 {
         let needed = LIMIT / self.loudest(level.max(LIMIT));
         self.held = needed.min(self.held + (needed - self.held) * self.release);
-        let newest = (self.held * GAIN_ONE).floor();
-        self.ramp_sum += newest - self.ramp.pop_front().unwrap_or(newest);
-        self.ramp.push_back(newest);
-        self.ramp_sum / (self.ramp.len() as f64 * GAIN_ONE)
+        self.ramp2.push(self.ramp1.push(self.held))
     }
 
     /// The highest level of the window that ends with `level`.
@@ -255,7 +316,7 @@ impl Dsp {
             preamp_db: Glide::new([params.preamp_db]),
             preamp: db_to_gain(params.preamp_db),
             biquads: params.coeffs.map(Biquad::new),
-            limiter: Limiter::new(rate),
+            limiter: Limiter::new(rate, params.limiter),
             limiter_amount: Glide::new([f64::from(params.limiter)]),
             fade: Glide::new([0.0]),
         };
@@ -488,7 +549,7 @@ mod tests {
     #[test]
     fn limiter_lets_go_at_its_release_time() {
         for rate in [44100.0, 48000.0, 192000.0] {
-            let mut limiter = Limiter::new(rate);
+            let mut limiter = Limiter::new(rate, true);
             let mut gain = |level: f64| limiter.gain(level);
             gain(2.0 * LIMIT);
             // the peak leaves the window, which also evens the gain out
@@ -502,22 +563,125 @@ mod tests {
     }
 
     #[test]
+    fn limiter_off_passes_and_limits_in_place() {
+        let mut limiter = Limiter::new(RATE, false);
+        let loud = [8.0, -4.0];
+        let quiet = [0.5, -0.25];
+        assert_eq!(limiter.run(loud, 0.0), loud);
+        assert_eq!(limiter.held, 1.0);
+        let clamped = limiter.run(loud, 1.0);
+        assert!(clamped.iter().all(|v| v.abs() <= LIMIT));
+        assert!((clamped[0].abs() - LIMIT).abs() < 1e-12);
+        assert!(limiter.held < 1.0);
+        let mut held = limiter.held;
+        for _ in 0..1000 {
+            let y = limiter.run(quiet, 1.0);
+            assert!(limiter.held > held && limiter.held <= 1.0);
+            assert!((y[0] - quiet[0] * limiter.held).abs() < 1e-12);
+            assert!((y[1] - quiet[1] * limiter.held).abs() < 1e-12);
+            held = limiter.held;
+        }
+        let _ = limiter.run(loud, 1.0);
+        assert!(limiter.held < 1.0);
+        assert_eq!(limiter.run(quiet, 0.0), quiet);
+        assert_eq!(limiter.held, 1.0);
+        assert_eq!(limiter.run(quiet, 1.0), quiet);
+    }
+
+    #[test]
+    fn s_curve_attack_is_monotonic_and_never_overshoots() {
+        let threshold = 10f64.powf(-0.1 / 20.0);
+        for rate in [22050.0, 44100.0, 48000.0, 192000.0] {
+            let lookahead = lookahead_frames(rate, true);
+            let mut limiter = Limiter::new(rate, true);
+            let peak = 2.0 * LIMIT;
+            let mut gains = vec![limiter.gain(peak)];
+            for _ in 1..=lookahead {
+                gains.push(limiter.gain(0.0));
+            }
+            assert!(
+                gains.windows(2).all(|w| w[1] <= w[0]),
+                "not monotonic at {rate}: {gains:?}"
+            );
+            let target = LIMIT / peak;
+            assert!((gains[lookahead] - target).abs() < 1e-12, "{rate}");
+            let losses: Vec<f64> = gains.windows(2).map(|w| w[0] - w[1]).collect();
+            let steepest = losses.iter().fold(0.0f64, |m, &d| m.max(d));
+            assert!(losses[0] > 0.0, "{rate}: {losses:?}");
+            assert!(losses[0] < 0.5 * steepest, "{rate}: {losses:?}");
+            let last = *losses.last().unwrap();
+            assert!(last > 0.0, "{rate}: {losses:?}");
+            assert!(last < 0.5 * steepest, "{rate}: {losses:?}");
+            for step in [false, true] {
+                let mut limiter = Limiter::new(rate, true);
+                let mut peak_out = 0.0f64;
+                for i in 0..(2 * lookahead + 4) {
+                    let x = if step || i == 0 { [1.5; 2] } else { [0.0; 2] };
+                    let y = limiter.run(x, 1.0);
+                    peak_out = peak_out.max(y[0].abs().max(y[1].abs()));
+                }
+                assert!(peak_out <= threshold, "{step} at {rate}: {peak_out}");
+                assert!(peak_out > 0.9 * threshold, "{step} at {rate}: {peak_out}");
+            }
+        }
+        // the smallest lookahead still reaches its target and never overshoots
+        let rate = 2000.0;
+        assert_eq!(lookahead_frames(rate, true), 1);
+        let mut limiter = Limiter::new(rate, true);
+        let peak = 2.0 * LIMIT;
+        let mut gains = vec![limiter.gain(peak)];
+        gains.push(limiter.gain(0.0));
+        let target = LIMIT / peak;
+        assert!(gains.windows(2).all(|w| w[1] <= w[0]));
+        assert!((gains[1] - target).abs() < 1e-12, "{gains:?}");
+        for step in [false, true] {
+            let mut limiter = Limiter::new(rate, true);
+            let mut peak_out = 0.0f64;
+            for i in 0..6 {
+                let x = if step || i == 0 { [1.5; 2] } else { [0.0; 2] };
+                let y = limiter.run(x, 1.0);
+                peak_out = peak_out.max(y[0].abs().max(y[1].abs()));
+            }
+            assert!(peak_out <= threshold, "{step}: {peak_out}");
+            assert!(peak_out > 0.9 * threshold, "{step}: {peak_out}");
+        }
+    }
+
+    #[test]
     fn limiter_queues_never_grow() {
-        let mut limiter = Limiter::new(RATE);
-        let sizes = |l: &Limiter| (l.delay.capacity(), l.peaks.capacity(), l.ramp.capacity());
+        let sizes = |l: &Limiter| {
+            (
+                l.delay.capacity(),
+                l.peaks.capacity(),
+                l.ramp1.gains.capacity(),
+                l.ramp2.gains.capacity(),
+            )
+        };
+        let mut limiter = Limiter::new(RATE, true);
         let before = sizes(&limiter);
         // falling levels hide nothing, the most peaks the window can hold
         for i in 0..1000 {
             limiter.run([1000.0 - f64::from(i); 2], 1.0);
         }
-        assert_eq!(limiter.peaks.len(), 49);
+        assert_eq!(limiter.peaks.len(), frames_in(LOOKAHEAD_MS, RATE) + 1);
         assert_eq!(sizes(&limiter), before);
+
+        let mut off = Limiter::new(RATE, false);
+        assert_eq!(sizes(&off), (0, 0, 0, 0));
+        for i in 0..1000 {
+            let x = [1000.0 - f64::from(i); 2];
+            off.run(x, 0.0);
+            off.run(x, 1.0);
+        }
+        assert_eq!(sizes(&off), (0, 0, 0, 0));
     }
 
     #[test]
     fn flat_is_a_pure_delay() {
-        for (rate, delay) in [(44100.0, 44), (48000.0, 48), (192000.0, 192)] {
+        for (rate, delay_on) in [(44100.0, 22), (48000.0, 24), (192000.0, 96)] {
             for limiter in [true, false] {
+                let delay = lookahead_frames(rate, limiter);
+                assert_eq!(delay, if limiter { delay_on } else { 0 });
                 let mut dsp = settled(rate, &Params::new(&[], 0.0, limiter, false, rate));
                 let x = noise(0.5, 4000);
                 let mut y = x.clone();
@@ -541,7 +705,7 @@ mod tests {
         assert_eq!(s.in_sum_sq, [f64::from(0.6f32).powi(2), 0.0625]);
         assert_eq!(
             s.out_peak,
-            [(f64::from(0.6f32) * gain) as f32, x[48][1].abs()]
+            [(f64::from(0.6f32) * gain) as f32, x[0][1].abs()]
         );
         assert!((s.out_sum_sq[1] - 0.0625 * gain * gain).abs() < 1e-7);
         assert_eq!(s.clipped, 1);

@@ -81,7 +81,8 @@ fn dbfs(v: f32) -> f32 {
 /// Whether `new` needs other devices or buffers than `old`, which runs at `rate`; anything else only changes
 /// parameters.
 fn needs_restart(old: &NativeConfig, new: &NativeConfig, rate: u32) -> bool {
-    (&old.output, old.buffer, old.low_latency) != (&new.output, new.buffer, new.low_latency)
+    (&old.output, old.buffer, old.low_latency, old.limiter)
+        != (&new.output, new.buffer, new.low_latency, new.limiter)
         || (new.rate != old.rate && new.rate != rate)
 }
 
@@ -604,7 +605,8 @@ mod tests {
             f(&mut b);
             needs_restart(&a, &b, 96000)
         };
-        assert!(!edit(|c| (c.preamp, c.limiter) = (-6.0, true)));
+        assert!(!edit(|c| c.preamp = -6.0));
+        assert!(edit(|c| c.limiter = true));
         assert!(!edit(|c| c.bands = crate::eq::default_bands()));
         assert!(edit(|c| c.output = "Other".into()));
         assert!(edit(|c| c.rate = 44100));

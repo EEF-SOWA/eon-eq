@@ -118,7 +118,7 @@ fn full_rect_on(sc: tray::Screen, saved: Vec2) -> Rect {
 }
 
 /// The Buffer (chunksize) choices.
-const CHUNKSIZES: [u32; 8] = [32, 64, 128, 256, 512, 1024, 2048, 4096];
+const CHUNKSIZES: [u32; 9] = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
 
 /// macOS activation can briefly unfocus a freshly shown popover; focus loss within this doesn't dismiss it.
 const POPOVER_GRACE: Duration = Duration::from_millis(250);
