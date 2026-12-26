@@ -269,6 +269,11 @@ fn parse_headroom(text: &str) -> Option<(u32, u64, u32)> {
     parts.next().is_none().then_some(parsed)
 }
 
+/// Whether a read came before its sound; not when the driver doesn't say.
+fn underran(stats: Option<(u32, u64, u32)>) -> bool {
+    stats.is_some_and(|(_, underruns, _)| underruns > 0)
+}
+
 impl Drop for Devices {
     fn drop(&mut self) {
         let _ = tap::set_text(self.plugin, ACTIVE, "");
@@ -433,7 +438,7 @@ impl Route {
             return;
         }
         // `set_advance` started the count over, so any underrun came with the advance
-        if !headroom(self.plugin).is_some_and(|(_, underruns, _)| underruns > 0) {
+        if !underran(headroom(self.plugin)) {
             return;
         }
         if tap::set_text(self.plugin, ADVANCE, "0").is_err() {
@@ -587,6 +592,17 @@ mod tests {
         for bad in ["", "on", "204,3", "204,3,132,1", "204,,132", "-1,0,0"] {
             assert_eq!(parse_headroom(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn only_an_underrun_ends_the_advance() {
+        assert!(!underran(None));
+        assert!(!underran(Some((u32::MAX, 0, 132))));
+        // no headroom left is still in time
+        assert!(!underran(Some((0, 0, 132))));
+        assert!(underran(Some((0, 1, 132))));
+        // the output started again since
+        assert!(underran(Some((u32::MAX, 2, 132))));
     }
 
     #[test]

@@ -498,3 +498,33 @@ fn headroom_counts_only_while_the_output_plays() {
     assert_eq!(advance(me(), "0"), OK);
     switch_off();
 }
+
+#[test]
+fn an_underrun_outlives_a_restart_of_the_output() {
+    let _turn = turn();
+    set_active(me(), "0");
+    assert_eq!(advance(me(), "100"), OK);
+    let underrun = || {
+        let (mut played, mut read) = ([0.5; 512], [0.0; 64]);
+        unsafe { start_io(null_mut(), id(OUT_DEVICE), 1) };
+        cycle(OUT_DEVICE, 9000.0, &mut played);
+        cycle(IN_DEVICE, 9200.0, &mut read);
+        cycle(OUT_DEVICE, 9256.0, &mut played);
+        unsafe { stop_io(null_mut(), id(OUT_DEVICE), 1) };
+    };
+    underrun();
+    assert_eq!(text(b"hdrm"), "0,1,100");
+    unsafe { start_io(null_mut(), id(OUT_DEVICE), 1) };
+    assert_eq!(text(b"hdrm"), "4294967295,1,100");
+    unsafe { stop_io(null_mut(), id(OUT_DEVICE), 1) };
+    // a new advance starts the count over
+    assert_eq!(advance(me(), "100"), OK);
+    assert_eq!(text(b"hdrm"), "4294967295,0,100");
+    underrun();
+    assert_eq!(text(b"hdrm"), "0,1,100");
+    // so does the next owner
+    switch_off();
+    set_active(me(), "0");
+    assert_eq!(text(b"hdrm"), "4294967295,0,0");
+    switch_off();
+}

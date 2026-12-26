@@ -9,12 +9,14 @@ pub struct Ring {
     frames: [AtomicU64; FRAMES as usize],
     /// Sample time after the last frame written.
     end: AtomicU64,
+    /// Everything from here to `end` was written without a gap. Only the writer uses it.
+    run_start: AtomicU64,
     /// Fewest frames that were left after a read while the writer ran; `u32::MAX` before the first.
     min_headroom: AtomicU32,
     /// Writes that came after their frames were read.
     underruns: AtomicU64,
-    /// How far reads went past `end` since the last write. Only a write into that makes it an underrun: a writer that
-    /// paused comes back later than that.
+    /// How far reads went past the `end` they saw. Only a write into that makes it an underrun: a writer that paused
+    /// comes back later than that.
     missed_end: AtomicU64,
 }
 
@@ -23,6 +25,7 @@ impl Ring {
         Ring {
             frames: [const { AtomicU64::new(0) }; FRAMES as usize],
             end: AtomicU64::new(0),
+            run_start: AtomicU64::new(0),
             min_headroom: AtomicU32::new(u32::MAX),
             underruns: AtomicU64::new(0),
             missed_end: AtomicU64::new(0),
@@ -34,13 +37,19 @@ impl Ring {
     }
 
     pub fn write(&self, start: u64, samples: &[f32]) {
+        let end = self.end.load(Ordering::Relaxed);
+        let run_start = self.run_start.load(Ordering::Relaxed);
         let missed = self.missed_end.swap(0, Ordering::Relaxed);
-        if missed > start && missed - start < FRAMES {
+        // a read during an earlier write may note its miss only after that write looked
+        let written_since = missed > run_start && missed <= end;
+        if written_since || missed > start && missed - start < FRAMES {
             self.min_headroom.store(0, Ordering::Relaxed);
             self.underruns.fetch_add(1, Ordering::Relaxed);
         }
+        if start > end || start < run_start {
+            self.run_start.store(start, Ordering::Relaxed);
+        }
         // nothing played in between, so what the ring holds there is a lap old
-        let end = self.end.load(Ordering::Relaxed);
         for at in end.max(start.saturating_sub(FRAMES))..start {
             self.slot(at).store(0, Ordering::Relaxed);
         }
@@ -78,9 +87,11 @@ impl Ring {
         }
     }
 
+    /// Forgets what was played and its headroom, but not the underruns, which nobody may have seen yet.
     pub fn clear(&self) {
         self.end.store(0, Ordering::Release);
-        self.reset_stats();
+        self.min_headroom.store(u32::MAX, Ordering::Relaxed);
+        self.missed_end.store(0, Ordering::Relaxed);
     }
 
     /// The fewest frames of headroom, `u32::MAX` when unobserved, and the underruns.
@@ -165,6 +176,57 @@ mod tests {
         // counted once
         ring.write(1128, &[0.5; 256]);
         assert_eq!(ring.stats(), (0, 1));
+    }
+
+    #[test]
+    fn a_miss_noted_after_its_write_is_an_underrun() {
+        let ring = Ring::new();
+        ring.write(0, &[0.5; 2000]);
+        ring.write(1000, &[0.5; 256]);
+        // a read of 950..1078 that saw the end at 1000 and got here only now
+        ring.missed_end.fetch_max(1078, Ordering::Relaxed);
+        assert_eq!(ring.stats(), (u32::MAX, 0));
+        ring.write(1128, &[0.5; 256]);
+        assert_eq!(ring.stats(), (0, 1));
+        // counted once
+        ring.write(1256, &[0.5; 256]);
+        assert_eq!(ring.stats(), (0, 1));
+        // later than a whole write, and with a pause after it
+        ring.missed_end.fetch_max(1200, Ordering::Relaxed);
+        ring.write(2000, &[0.5; 256]);
+        assert_eq!(ring.stats(), (0, 2));
+        // what the pause left out was never written
+        ring.missed_end.fetch_max(1900, Ordering::Relaxed);
+        ring.write(2128, &[0.5; 256]);
+        assert_eq!(ring.stats(), (0, 2));
+    }
+
+    #[test]
+    fn a_late_miss_counts_after_the_time_starts_over() {
+        let ring = Ring::new();
+        ring.write(9000, &[0.5; 200]);
+        ring.clear();
+        ring.write(0, &[0.5; 200]);
+        ring.missed_end.fetch_max(50, Ordering::Relaxed);
+        ring.write(100, &[0.5; 200]);
+        assert_eq!(ring.stats(), (0, 1));
+    }
+
+    #[test]
+    fn only_a_reset_forgets_the_underruns() {
+        let ring = Ring::new();
+        let mut out = [0.0; 256];
+        ring.write(0, &[0.5; 2000]);
+        ring.read(950, &mut out, true);
+        ring.write(1000, &[0.5; 256]);
+        ring.read(1100, &mut out, true);
+        ring.clear();
+        assert_eq!(ring.stats(), (u32::MAX, 1));
+        // the miss before the clear is gone
+        ring.write(1128, &[0.5; 256]);
+        assert_eq!(ring.stats(), (u32::MAX, 1));
+        ring.reset_stats();
+        assert_eq!(ring.stats(), (u32::MAX, 0));
     }
 
     #[test]
