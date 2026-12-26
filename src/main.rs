@@ -983,7 +983,7 @@ impl Shared {
     fn tick_into(&mut self, st: &mut Status) {
         match &self.engine {
             None => *st = Status::default(),
-            Some(e) => st.clone_from(&e.status.lock().unwrap()),
+            Some(e) => st.clone_from(&e.sh.status.lock().unwrap()),
         }
         let dsp = (st.connected && st.running).then_some(st.load);
         self.usage.sample(dsp);
@@ -2631,7 +2631,7 @@ impl Shared {
         let scope = self.s.analyzer && self.mode == ViewMode::Full;
         if scope && let Some(e) = &self.engine {
             let points = &self.curves.get(&self.s).full;
-            self.analyzer.update(&e.spectrum, points, dt);
+            self.analyzer.update(&e.sh.spectrum, points, dt);
         }
         // smooth meters while something is on them (and let a stopped spectrum finish decaying);
         // otherwise sleep until the next 2 s usage sample or an immediate wake from the engine thread

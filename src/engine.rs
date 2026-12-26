@@ -1,13 +1,12 @@
 use crate::driver;
 use crate::eq::Band;
-use crate::native_run;
-use crate::spectrum::Ring;
+use crate::native_run::{self, Shared};
 use crate::tap::{self, ObjectId};
 use std::fs::{File, TryLockError};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -84,28 +83,20 @@ pub struct Status {
 
 pub struct Engine {
     pub tx: Sender<Cmd>,
-    pub status: Arc<Mutex<Status>>,
-    stop: Arc<AtomicBool>,
-    /// Levels at ~30 Hz while the window shows active audio; ~1 Hz while hidden/stopped.
-    fast_poll: Arc<AtomicBool>,
-    /// The tapped audio for the spectrum analyzer, filled while `analyze` is set and the engine runs.
-    pub spectrum: Arc<Ring>,
-    analyze: Arc<AtomicBool>,
-    /// Wakes the UI when engine state or audio activity changes while the UI is sleeping.
-    wake_ui: WakeUi,
+    pub sh: Shared,
     thread: thread::JoinHandle<()>,
 }
 
 impl Engine {
     pub fn set_wake_ui(&self, f: impl Fn() + Send + Sync + 'static) {
-        let _ = self.wake_ui.set(Box::new(f));
+        let _ = self.sh.wake_ui.set(Box::new(f));
     }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
         // the thread fades out and closes its devices before it ends
-        self.stop.store(true, Ordering::SeqCst);
+        self.sh.stop.store(true, Ordering::SeqCst);
         let _ = self.tx.send(Cmd::Wake);
         // a CoreAudio call that hangs must not keep the app open: its end is what removes the tap
         let t0 = Instant::now();
@@ -158,13 +149,13 @@ pub fn call_apps(exclude: bool) -> Option<Vec<ObjectId>> {
 
 impl Engine {
     pub fn set_fast_poll(&self, fast: bool) {
-        if self.fast_poll.swap(fast, Ordering::Relaxed) != fast && fast {
+        if self.sh.fast_poll.swap(fast, Ordering::Relaxed) != fast && fast {
             let _ = self.tx.send(Cmd::Wake);
         }
     }
 
     pub fn set_analyze(&self, on: bool) {
-        if self.analyze.swap(on, Ordering::Relaxed) != on {
+        if self.sh.analyze.swap(on, Ordering::Relaxed) != on {
             let _ = self.tx.send(Cmd::Wake);
         }
     }
@@ -173,32 +164,11 @@ impl Engine {
         // an older version that crashed can leave its public "CamillaTap Input" behind
         tap::destroy_leftovers(tap::TAP_AGGREGATE_UID, tap::TAP_AGGREGATE_NAME);
         let (tx, rx) = channel();
-        let status = Arc::new(Mutex::new(Status::default()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let fast_poll = Arc::new(AtomicBool::new(false));
-        let spectrum = Arc::new(Ring::new());
-        let analyze = Arc::new(AtomicBool::new(false));
-        let wake_ui = WakeUi::default();
         tx.send(Cmd::RefreshDevices).ok();
-        let sh = native_run::Shared {
-            status: status.clone(),
-            stop: stop.clone(),
-            fast_poll: fast_poll.clone(),
-            analyze: analyze.clone(),
-            spectrum: spectrum.clone(),
-            wake_ui: wake_ui.clone(),
-        };
-        let thread = thread::spawn(move || native_run::run(rx, sh, mute, exclude_call_apps));
-        Engine {
-            tx,
-            status,
-            stop,
-            fast_poll,
-            spectrum,
-            analyze,
-            wake_ui,
-            thread,
-        }
+        let sh = Shared::new();
+        let shared = sh.clone();
+        let thread = thread::spawn(move || native_run::run(rx, shared, mute, exclude_call_apps));
+        Engine { tx, sh, thread }
     }
 }
 

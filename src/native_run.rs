@@ -31,13 +31,31 @@ const DRIVER_PROVEN: Duration = Duration::from_secs(600);
 /// The mute fade, so stopping and moving to another device don't click.
 const FADE: Duration = Duration::from_millis(420);
 
+/// What the UI's `Engine` and the control thread both hold.
+#[derive(Clone)]
 pub struct Shared {
     pub status: Arc<Mutex<Status>>,
     pub stop: Arc<AtomicBool>,
+    /// Levels at ~30 Hz while the window shows active audio; ~1 Hz while hidden/stopped.
     pub fast_poll: Arc<AtomicBool>,
     pub analyze: Arc<AtomicBool>,
+    /// The tapped audio for the spectrum analyzer, filled while `analyze` is set and the engine runs.
     pub spectrum: Arc<Ring>,
+    /// Wakes the UI when engine state or audio activity changes while the UI is sleeping.
     pub wake_ui: WakeUi,
+}
+
+impl Shared {
+    pub fn new() -> Shared {
+        Shared {
+            status: Default::default(),
+            stop: Default::default(),
+            fast_poll: Default::default(),
+            analyze: Default::default(),
+            spectrum: Arc::new(Ring::new()),
+            wake_ui: Default::default(),
+        }
+    }
 }
 
 struct Live {
@@ -119,6 +137,27 @@ fn retry_rate(force_rate: bool, remembered: u32, device_rate: Option<u32>) -> u3
 }
 
 impl Runner {
+    fn new(sh: Shared, mute: bool, exclude_call_apps: bool) -> Runner {
+        Runner {
+            sh,
+            mute,
+            muted_at: Instant::now(),
+            exclude_call_apps,
+            wanted: None,
+            live: None,
+            last_try: Instant::now(),
+            rate: 0,
+            force_rate: false,
+            retry: RETRY,
+            clipped_base: 0,
+            driver_after: Instant::now(),
+            driver_retry: LOW_LATENCY_RETRY,
+            asleep_before: false,
+            last_call_active: None,
+            last_call_scan: Instant::now(),
+        }
+    }
+
     fn params(&self, c: &NativeConfig, rate: u32) -> Params {
         Params::new(&c.bands, c.preamp, c.limiter, self.mute, rate as f64)
     }
@@ -503,24 +542,7 @@ fn set_levels(st: &mut Status, m: &Meters) {
 }
 
 pub fn run(rx: Receiver<Cmd>, sh: Shared, mute: bool, exclude_call_apps: bool) {
-    let mut r = Runner {
-        sh,
-        mute,
-        muted_at: Instant::now(),
-        exclude_call_apps,
-        wanted: None,
-        live: None,
-        last_try: Instant::now(),
-        rate: 0,
-        force_rate: false,
-        retry: RETRY,
-        clipped_base: 0,
-        driver_after: Instant::now(),
-        driver_retry: LOW_LATENCY_RETRY,
-        asleep_before: false,
-        last_call_active: None,
-        last_call_scan: Instant::now(),
-    };
+    let mut r = Runner::new(sh, mute, exclude_call_apps);
     let mut last_audible = Instant::now();
     let mut was_audible = false;
     let mut cmds: Vec<Cmd> = Vec::new();
@@ -731,31 +753,7 @@ mod tests {
     }
 
     fn stopped_runner() -> Runner {
-        Runner {
-            sh: Shared {
-                status: Default::default(),
-                stop: Default::default(),
-                fast_poll: Default::default(),
-                analyze: Default::default(),
-                spectrum: Arc::new(Ring::new()),
-                wake_ui: Default::default(),
-            },
-            mute: false,
-            muted_at: Instant::now(),
-            exclude_call_apps: false,
-            wanted: None,
-            live: None,
-            last_try: Instant::now(),
-            rate: 0,
-            force_rate: false,
-            retry: RETRY,
-            clipped_base: 0,
-            driver_after: Instant::now(),
-            driver_retry: LOW_LATENCY_RETRY,
-            asleep_before: false,
-            last_call_active: None,
-            last_call_scan: Instant::now(),
-        }
+        Runner::new(Shared::new(), false, false)
     }
 
     #[test]
