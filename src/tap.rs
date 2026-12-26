@@ -49,6 +49,7 @@ const PID_TO_PROCESS: u32 = fourcc(b"id2p");
 const PROCESS_LIST: u32 = fourcc(b"prs#");
 const PROCESS_BUNDLE_ID: u32 = fourcc(b"pbid");
 const PROCESS_RUNNING_INPUT: u32 = fourcc(b"piri");
+const PROCESS_RUNNING_OUTPUT: u32 = fourcc(b"piro");
 const NOMINAL_RATE: u32 = fourcc(b"nsrt");
 const TAP_LIST: u32 = fourcc(b"tps#");
 const SERVICE_RESTARTED: u32 = fourcc(b"srst");
@@ -590,6 +591,14 @@ pub fn process_objects_by_bundle_ids(bundle_ids: &[&str]) -> Option<Vec<ObjectId
 pub fn any_process_running_input(ids: &[ObjectId]) -> bool {
     ids.iter()
         .any(|&p| get::<u32>(p, PROCESS_RUNNING_INPUT, SCOPE_GLOBAL).is_ok_and(|v| v != 0))
+}
+
+/// Whether another process than ours plays to an output now, silence included; true when the list can't be read.
+pub fn others_playing() -> bool {
+    let own = process_object(std::process::id() as i32);
+    let playing = |p| get::<u32>(p, PROCESS_RUNNING_OUTPUT, SCOPE_GLOBAL).is_ok_and(|v| v != 0);
+    try_get_ids(SYSTEM_OBJECT, PROCESS_LIST, SCOPE_GLOBAL)
+        .is_none_or(|ids| ids.into_iter().any(|p| Some(p) != own && playing(p)))
 }
 
 /// coreaudiod restarted since the engine loop last looked, so every object id read before is stale.

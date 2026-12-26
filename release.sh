@@ -3,6 +3,7 @@
 #   gh release create "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" dist/EON-EQ.zip --generate-notes
 set -eu
 cd "$(dirname "$0")"
+cargo test --quiet
 ./bundle.sh
 ./driver/build.sh
 for f in "dist/EON EQ.app/Contents/MacOS/eon-eq" "dist/EON EQ.driver/Contents/MacOS/eon-eq-driver"; do

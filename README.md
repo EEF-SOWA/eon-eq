@@ -102,6 +102,7 @@ EON EQ runs as a menu bar app only (`LSUIElement`).
 - **Micro gauges**: Three bars next to the icon show system CPU, system memory, and EQ DSP load (turns red around 90%). Hover for numbers or right-click for EON EQ's own resource usage.
 - **Left-click**: EQ/Bypass, Mute, preset, output and Full EQ over the editable EQ graph, with CPU, RAM and DSP load below. `B` toggles bypass, `M` mutes, `Esc` closes it.
 - **Right-click**: Native menu with status, presets, EQ, Mute, Start/Stop, Open EQ Window, Troubleshooting and Quit.
+- **Idle**: After 5 minutes without any app playing, EON EQ closes its audio devices so the Mac can go to sleep. The next sound opens them again; its first moment plays without EQ. While muted it stays open.
 - **Window behavior**: Closing the window, `Cmd+W`, and `Cmd+Q` hide it to the menu bar (releasing GPU drawables). Use **Quit EON EQ** in the menu bar to exit and restore direct output.
 - **Skins**: Settings › **Skin** recolours the window: Graphite (default), Slate, Pine, Plum or Mono.
 - **Hidden launch**: Start silently with `--background` or enable **Start hidden in menu bar** in Settings. If the MacBook notch hides the icon, `Cmd`-drag it to the right.
@@ -115,6 +116,7 @@ Configuration and lock files live in:
 ```text
 ~/Library/Application Support/eon-eq/
 ├── settings.json   # EQ bands, presets, buffer size, and options
+├── muted-outputs   # Outputs muted for the app while no route is open
 └── tap.lock        # Single-instance lock file
 ```
 

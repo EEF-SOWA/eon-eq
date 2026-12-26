@@ -39,7 +39,7 @@ main() {
 
   codesign --verify --strict "$new/EON EQ.app"
   [ ! -d "$APP" ] || mv "$APP" "$tmp/old.app"
-  mv "$new/EON EQ.app" "$APP"
+  mv "$new/EON EQ.app" "$APP" || { [ ! -d "$APP" ] || mv "$APP" "$tmp/partial.app"; [ ! -d "$tmp/old.app" ] || mv "$tmp/old.app" "$APP"; fail "Couldn't install EON EQ"; }
   [ "${1:-}" != --driver ] || sh "$new/install-driver.sh"
   open "$APP"
   echo "EON EQ is installed and open; look for its icon in the menu bar"

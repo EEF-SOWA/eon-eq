@@ -934,7 +934,7 @@ impl NativeIo {
             let heard =
                 || devices.set_rate(rate).is_ok() && shared.in_peak[0].load(Ordering::Relaxed) != 0;
             if !settles(heard) {
-                // CoreAudio may fail to stop a callback that isn't running right, as in `abandon`
+                // CoreAudio may fail to stop a callback that isn't running right, as `CallbackPtr` handles
                 std::mem::forget(callback);
                 return Err(if runs() { NO_SOUND } else { ASLEEP }.into());
             }
@@ -1085,10 +1085,6 @@ impl NativeIo {
     pub fn buffer(&self) -> u32 {
         self.shared.buffer.load(Ordering::Relaxed)
     }
-
-    /// Closes a broken one; the callback is freed only if CoreAudio confirms the IOProc stopped and was
-    /// destroyed, otherwise it is left leaked so a still-running callback can't touch freed memory.
-    pub fn abandon(self) {}
 
     /// Drops it without touching CoreAudio objects, whose ids are stale after coreaudiod restarted.
     pub fn forget(self) {

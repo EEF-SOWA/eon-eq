@@ -229,15 +229,20 @@ fn drops_bands(s: &Settings) -> bool {
     s.bands.len() > N_BANDS || s.presets.values().any(|p| p.bands.len() > N_BANDS)
 }
 
-/// Writes `bytes` to a fresh sibling backup next to `path` without overwriting an earlier one.
-fn backup_settings(path: &Path, bytes: &[u8], suffix: &str) -> Result<std::path::PathBuf, String> {
-    let backup = (0..)
+/// `settings.json.<suffix>`, then `.<suffix>.1`, `.2`, …: the first that doesn't replace an earlier backup.
+fn free_backup_path(path: &Path, suffix: &str) -> std::path::PathBuf {
+    (0..)
         .map(|i| match i {
             0 => path.with_extension(format!("json.{suffix}")),
             i => path.with_extension(format!("json.{suffix}.{i}")),
         })
         .find(|p| !p.exists())
-        .unwrap();
+        .unwrap()
+}
+
+/// Writes `bytes` to a fresh sibling backup next to `path` without overwriting an earlier one.
+fn backup_settings(path: &Path, bytes: &[u8], suffix: &str) -> Result<std::path::PathBuf, String> {
+    let backup = free_backup_path(path, suffix);
     std::fs::write(&backup, bytes)
         .map_err(|e| format!("couldn't write {}: {e}", backup.display()))?;
     Ok(backup)
@@ -276,14 +281,7 @@ pub fn load_settings(path: &Path) -> (Settings, String, bool) {
             (s, note, false)
         }
         Err(e) => {
-            // never replace an earlier backup: settings.json.bad, then .bad.1, .bad.2, …
-            let bad = (0..)
-                .map(|i| match i {
-                    0 => path.with_extension("json.bad"),
-                    i => path.with_extension(format!("json.bad.{i}")),
-                })
-                .find(|p| !p.exists())
-                .unwrap();
+            let bad = free_backup_path(path, "bad");
             match std::fs::rename(path, &bad) {
                 Ok(()) => {
                     let note = format!(

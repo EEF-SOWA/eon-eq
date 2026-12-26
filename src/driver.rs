@@ -1,12 +1,13 @@
 //! The app's side of EON EQ.driver: a virtual output that macOS plays into and a hidden input that plays the
 //! same samples back. It replaces the process tap, which costs about 50 ms on macOS 15.
 
-use crate::audio::{SCOPE_OUTPUT, rate_of};
+use crate::audio::{SCOPE_OUTPUT, find_output, rate_of};
 use crate::tap::{
     self, IoProcGuard, ListenerGuard, ObjectId, TccStatus, fourcc, get, set_nominal_rate,
 };
 use std::cell::Cell;
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
@@ -289,6 +290,74 @@ fn volume(id: ObjectId) -> Option<f32> {
 
 fn mute(id: ObjectId) -> Option<u32> {
     get(id, MUTE, SCOPE_OUTPUT).ok()
+}
+
+/// The real outputs we muted ourselves because the app is muted and no route is open to do it. A mute outlives the
+/// app, so the names are in a file until it's taken back: a crash or an output that was unplugged can't leave one.
+#[derive(Default)]
+pub struct GapMutes {
+    file: PathBuf,
+    names: Vec<String>,
+}
+
+impl GapMutes {
+    pub fn load(file: PathBuf) -> GapMutes {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        GapMutes {
+            file,
+            names: text.lines().map(String::from).collect(),
+        }
+    }
+
+    fn save(&self) -> std::io::Result<()> {
+        std::fs::write(&self.file, self.names.join("\n"))
+    }
+
+    /// Mutes `output`, unless it has no mute control or someone else muted it, which must then stay.
+    pub fn hold(&mut self, output: &str) {
+        if self.names.iter().any(|n| n == output) {
+            return;
+        }
+        let Some(id) = find_output(output).ok().flatten() else {
+            return;
+        };
+        if mute(id) != Some(0) {
+            return;
+        }
+        self.names.push(output.into());
+        // no mute that couldn't be taken back after a crash
+        let held =
+            self.save().is_ok() && tap::set_in(id, MUTE, SCOPE_OUTPUT, &1u32, "set mute").is_ok();
+        if !held {
+            self.names.pop();
+            let _ = self.save();
+        }
+    }
+
+    /// Takes back every mute but that of `keep`. False when one can't be yet: it stays
+    /// listed for the next call.
+    pub fn release(&mut self, keep: Option<&str>) -> bool {
+        let before = self.names.len();
+        self.names
+            .retain(|n| Some(n.as_str()) == keep || !unmute(n));
+        if self.names.len() != before {
+            let _ = self.save();
+        }
+        self.names.iter().all(|n| Some(n.as_str()) == keep)
+    }
+}
+
+/// Whether `output` is there and not muted any more.
+fn unmute(output: &str) -> bool {
+    let Ok(Some(id)) = find_output(output) else {
+        return false;
+    };
+    let mirrored = REAL.load(Ordering::Acquire) == id;
+    if mirrored && mute(VIRTUAL.load(Ordering::Acquire)) == Some(0) && mute(id) == Some(1) {
+        // our mute is still on its way to the virtual output, and would come back as someone's change
+        return false;
+    }
+    tap::set_in(id, MUTE, SCOPE_OUTPUT, &0u32, "set mute").is_ok()
 }
 
 fn level(id: ObjectId) -> Level {
@@ -634,6 +703,46 @@ pub fn forget() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gap_file(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("eon-eq-{name}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn a_mute_of_an_unplugged_output_is_not_forgotten() {
+        let file = gap_file("unplugged");
+        std::fs::write(&file, "No such output").unwrap();
+        let mut gap = GapMutes::load(file.clone());
+        gap.hold("Another missing output");
+        gap.release(None);
+        assert_eq!(gap.names, ["No such output"]);
+        assert_eq!(GapMutes::load(file.clone()).names, gap.names);
+        std::fs::remove_file(file).unwrap();
+        assert!(GapMutes::load(gap_file("none")).names.is_empty());
+    }
+
+    /// Mutes the macOS output for a moment; quit EON EQ first.
+    #[test]
+    #[ignore]
+    fn a_gap_mute_is_taken_back_even_after_a_crash() {
+        let id = real_output(tap::default_output().unwrap());
+        let name = tap::get_string(id, tap::OBJECT_NAME).unwrap();
+        assert_eq!(mute(id), Some(0), "{name} is muted or has no mute control");
+        let file = gap_file("crash");
+        let mut gap = GapMutes::load(file.clone());
+        gap.hold(&name);
+        gap.release(Some(&name));
+        assert_eq!(mute(id), Some(1));
+        // someone else's mute stays
+        let mut other = GapMutes::load(gap_file("other"));
+        other.hold(&name);
+        assert!(other.names.is_empty());
+        // the next launch
+        let mut next = GapMutes::load(file.clone());
+        next.release(None);
+        assert_eq!((mute(id), next.names.len()), (Some(0), 0));
+        std::fs::remove_file(file).unwrap();
+    }
 
     /// The real output's `real` on its way to the virtual one at `virt`.
     fn writing(real: (f32, u32), virt: (f32, u32)) -> Echoes {

@@ -3,7 +3,7 @@ use crate::eq::Band;
 use crate::native_run::{self, Shared};
 use crate::tap::{self, ObjectId};
 use std::fs::{File, TryLockError};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, OnceLock};
@@ -53,6 +53,8 @@ pub struct Status {
     pub connected: bool,
     /// Sound goes through the EQ: the engine has its tap or driver and the output open.
     pub running: bool,
+    /// Nothing plays, so the devices are closed until something does.
+    pub resting: bool,
     pub load: f32,
     pub capture_rate: Option<u32>,
     /// Milliseconds from an app playing a sound to the speaker on the low latency path; None on the tap, whose
@@ -93,6 +95,12 @@ impl Drop for Engine {
         let t0 = Instant::now();
         while !self.thread.is_finished() && t0.elapsed() < Duration::from_secs(3) {
             thread::sleep(Duration::from_millis(10));
+        }
+        // a mute of the output would stay after the app is gone
+        if !self.thread.is_finished()
+            && let Ok(mut gap) = self.sh.gap_mutes.try_lock()
+        {
+            gap.release(None);
         }
     }
 }
@@ -150,10 +158,12 @@ impl Engine {
         }
     }
 
-    pub fn start(mute: bool, exclude_call_apps: bool) -> Engine {
+    /// `gap_file` remembers the outputs muted for the app, see `GapMutes`.
+    pub fn start(mute: bool, exclude_call_apps: bool, gap_file: PathBuf) -> Engine {
         let (tx, rx) = channel();
         tx.send(Cmd::RefreshDevices).ok();
         let sh = Shared::new();
+        *sh.gap_mutes.lock().unwrap() = driver::GapMutes::load(gap_file);
         let shared = sh.clone();
         let thread = thread::spawn(move || native_run::run(rx, shared, mute, exclude_call_apps));
         Engine { tx, sh, thread }

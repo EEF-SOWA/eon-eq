@@ -32,6 +32,11 @@ const DRIVER_PROVEN: Duration = Duration::from_secs(600);
 /// The mute fade, so stopping and moving to another device don't click.
 const FADE: Duration = Duration::from_millis(420);
 
+/// The devices close after nothing played for this long: while they run, macOS doesn't go to sleep by itself.
+const REST_AFTER: Duration = Duration::from_secs(300);
+/// How often a resting engine looks for an app that plays again.
+const REST_POLL: Duration = Duration::from_millis(250);
+
 /// What the UI's `Engine` and the control thread both hold.
 #[derive(Clone)]
 pub struct Shared {
@@ -44,6 +49,7 @@ pub struct Shared {
     pub spectrum: Arc<Ring>,
     /// Wakes the UI when engine state or audio activity changes while the UI is sleeping.
     pub wake_ui: WakeUi,
+    pub gap_mutes: Arc<Mutex<driver::GapMutes>>,
 }
 
 impl Shared {
@@ -55,6 +61,7 @@ impl Shared {
             analyze: Default::default(),
             spectrum: Arc::new(Ring::new()),
             wake_ui: Default::default(),
+            gap_mutes: Default::default(),
         }
     }
 }
@@ -122,6 +129,13 @@ struct Runner {
     pending_apply: Option<DeferredApply>,
     /// A source change (driver/tap) requested while muted, applied on unmute.
     source_pending: bool,
+    /// When to try again to take back a mute of an output.
+    gap_retry: Instant,
+    /// The route is closed because nothing plays.
+    resting: bool,
+    /// When another app was last seen playing, and when that was last looked up.
+    last_playing: Instant,
+    last_play_scan: Instant,
 }
 
 const AUDIBLE_DBFS: f32 = -60.0;
@@ -189,6 +203,10 @@ impl Runner {
             last_call_scan: Instant::now(),
             pending_apply: None,
             source_pending: false,
+            gap_retry: Instant::now(),
+            resting: false,
+            last_playing: Instant::now(),
+            last_play_scan: Instant::now(),
         }
     }
 
@@ -242,10 +260,43 @@ impl Runner {
             if restarted {
                 l.io.forget();
             } else {
-                l.io.abandon();
+                drop(l.io);
             }
         }
         self.sh.status.lock().unwrap().low_latency = "";
+    }
+
+    /// Before a route that will be replaced closes while muted, or the apps would be heard in between.
+    fn hold_mute(&self, output: &str) {
+        if self.mute {
+            self.sh.gap_mutes.lock().unwrap().hold(output);
+        }
+    }
+
+    /// Mutes the wanted output itself while the app is muted without a route, and takes back what isn't needed.
+    fn sync_gap_mute(&mut self) {
+        let wanted = self.wanted.as_ref().filter(|_| self.live.is_none());
+        let keep = wanted.filter(|_| self.mute).map(|c| c.output.as_str());
+        if let Some(output) = keep {
+            self.hold_mute(output);
+        }
+        // an unplugged output can stay listed for days: don't look for it 30 times a second
+        if Instant::now() >= self.gap_retry && !self.sh.gap_mutes.lock().unwrap().release(keep) {
+            self.gap_retry = Instant::now() + Duration::from_secs(1);
+        }
+    }
+
+    /// Closes the route once nothing has played for a while; `recover` opens it again. Not while muted: the next
+    /// sound would be heard until then.
+    fn rest_when_idle(&mut self) {
+        self.last_play_scan = Instant::now();
+        if keeps_awake(self.mute, tap::others_playing) {
+            self.last_playing = Instant::now();
+        } else if rest_due(self.last_playing.elapsed()) {
+            self.close();
+            self.retry = RETRY;
+            self.resting = true;
+        }
     }
 
     /// Whether `c` can play through the driver at `rate` now; says why not in the status.
@@ -299,6 +350,7 @@ impl Runner {
     /// Starts `wanted` at `rate`, through the driver if possible.
     fn open(&mut self, rate: u32) -> Result<(), String> {
         self.last_try = Instant::now();
+        (self.resting, self.last_playing) = (false, self.last_try);
         self.rate = rate;
         self.scan_call_apps();
         let Some(c) = &self.wanted else {
@@ -401,17 +453,24 @@ impl Runner {
         if on_driver == self.driver_ready(c, l.rate) && !revoked {
             return Ok(());
         }
-        let rate = l.rate;
+        let (rate, output) = (l.rate, c.output.clone());
         if defer && self.mute {
             self.source_pending = true;
             return Ok(());
         }
         self.source_pending = false;
+        self.hold_mute(&output);
         self.close();
         self.open(rate)
     }
 
     fn apply(&mut self, c: NativeConfig) -> Result<(), String> {
+        // nothing plays: `recover` opens the route with it when something does
+        let unchanged = |old: &NativeConfig| !needs_restart(old, &c, self.rate);
+        if self.resting && self.wanted.as_ref().is_some_and(unchanged) {
+            self.wanted = Some(c);
+            return Ok(());
+        }
         let keep = match (&self.live, &self.wanted) {
             (Some(l), Some(old)) => !needs_restart(old, &c, l.rate),
             _ => false,
@@ -449,13 +508,15 @@ impl Runner {
             self.push_params();
             return Ok(());
         }
-        let live = self.live.as_ref().map(|l| l.rate);
+        let resting = self.resting.then_some(self.rate);
+        let live = self.live.as_ref().map(|l| l.rate).or(resting);
         let kept = kept_rate(self.wanted.as_ref().zip(live), &c);
         let rate = kept.unwrap_or(c.rate);
         self.start_route(c, rate, kept.is_none())
     }
 
     fn start_route(&mut self, c: NativeConfig, rate: u32, force_rate: bool) -> Result<(), String> {
+        self.hold_mute(&c.output);
         self.close();
         self.retry = RETRY;
         self.wanted = Some(c);
@@ -531,10 +592,14 @@ impl Runner {
         if health == Some(Health::Running) {
             return Ok(false);
         }
+        if self.resting && !keeps_awake(self.mute, tap::others_playing) {
+            return Ok(false);
+        }
         self.promote_pending();
         let Some(wanted) = &self.wanted else {
             return Ok(false);
         };
+        let output = wanted.output.clone();
         let rate = match &self.live {
             None if self.last_try.elapsed() < self.retry => return Ok(false),
             None => retry_rate(
@@ -552,6 +617,7 @@ impl Runner {
                     }
                     // it mutes the Mac as long as it's open, so give the plain sound back before trying again
                     self.retry = next_retry(self.retry, self.last_try.elapsed());
+                    self.hold_mute(&output);
                     self.close();
                     self.last_try = Instant::now();
                     return Err(match bad {
@@ -561,6 +627,7 @@ impl Runner {
                 }
             },
         };
+        self.hold_mute(&output);
         self.close();
         let opened = self.open(rate);
         if opened.as_ref().is_err_and(|e| e == MONO) {
@@ -583,8 +650,8 @@ impl Runner {
             .as_ref()
             .map(|l| (l.io.meters(), l.io.clipped(), l.rate, l.io.latency()));
         let mut st = self.sh.status.lock().unwrap();
-        let mut changed = st.running != live.is_some();
-        st.running = live.is_some();
+        let mut changed = (st.running, st.resting) != (live.is_some(), self.resting);
+        (st.running, st.resting) = (live.is_some(), self.resting);
         if let Some(e) = error
             && st.error != e
         {
@@ -626,6 +693,16 @@ fn fades_on_close(restarted: bool, health: Health) -> bool {
 /// What is left of a `fade` that began `ago`; all of it when it begins now.
 fn fade_left(fade: Duration, ago: Option<Duration>) -> Duration {
     fade.saturating_sub(ago.unwrap_or_default())
+}
+
+/// Whether the route has to stay open, or open again when it rests.
+fn keeps_awake(mute: bool, playing: impl FnOnce() -> bool) -> bool {
+    mute || playing()
+}
+
+/// Whether a route may close after nothing played for `quiet`.
+fn rest_due(quiet: Duration) -> bool {
+    quiet >= REST_AFTER
 }
 
 /// The wait after a driver that ran for `ran` failed; `next` is what the last failure left.
@@ -684,6 +761,7 @@ pub fn run(rx: Receiver<Cmd>, sh: Shared, mute: bool, exclude_call_apps: bool) {
                 Cmd::Stop => {
                     r.close();
                     r.wanted = None;
+                    r.resting = false;
                     r.asleep_before = false;
                     r.last_call_active = None;
                     r.pending_apply = None;
@@ -727,6 +805,7 @@ pub fn run(rx: Receiver<Cmd>, sh: Shared, mute: bool, exclude_call_apps: bool) {
         }
         if r.sh.stop.load(Ordering::SeqCst) {
             r.close();
+            r.sh.gap_mutes.lock().unwrap().release(None);
             // the next engine starts with a tap
             driver::wait_until_gone();
             return;
@@ -743,10 +822,14 @@ pub fn run(rx: Receiver<Cmd>, sh: Shared, mute: bool, exclude_call_apps: bool) {
                 error = Some(e);
             }
         }
+        if r.live.is_some() && r.last_play_scan.elapsed() >= CALL_APP_SCAN {
+            r.rest_when_idle();
+        }
         if let Some(l) = &r.live {
             l.io.sync_route();
             l.io.set_analyze(r.sh.analyze.load(Ordering::Relaxed));
         }
+        r.sync_gap_mute();
         let (changed, audible) = r.publish(error);
         if audible {
             last_audible = Instant::now();
@@ -759,12 +842,14 @@ pub fn run(rx: Receiver<Cmd>, sh: Shared, mute: bool, exclude_call_apps: bool) {
         was_audible = audible;
         let fast = r.sh.fast_poll.load(Ordering::Relaxed) && r.live.is_some();
         let sleep = poll_sleep(fast, last_audible.elapsed() >= SILENT_AFTER);
+        let sleep = if r.resting { REST_POLL } else { sleep };
         debug_assert!(sleep >= Duration::from_millis(FAST_POLL_MS));
         match rx.recv_timeout(sleep) {
             Ok(cmd) => cmds.push(cmd),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 r.close();
+                r.sh.gap_mutes.lock().unwrap().release(None);
                 return;
             }
         }
@@ -811,6 +896,40 @@ mod tests {
         ] {
             assert!(!fades_on_close(false, bad));
         }
+    }
+
+    #[test]
+    fn a_route_rests_only_after_a_long_quiet_and_never_while_muted() {
+        assert!(!rest_due(REST_AFTER - Duration::from_secs(1)));
+        assert!(rest_due(REST_AFTER));
+        assert!(keeps_awake(true, || false));
+        assert!(keeps_awake(false, || true));
+        assert!(!keeps_awake(false, || false));
+    }
+
+    #[test]
+    fn an_edit_while_resting_waits_and_keeps_the_followed_rate() {
+        let mut r = stopped_runner();
+        let config = NativeConfig {
+            output: "No such output".into(),
+            rate: 48_000,
+            ..NativeConfig::default()
+        };
+        (r.wanted, r.rate, r.resting) = (Some(config.clone()), 96_000, true);
+        let edited = NativeConfig {
+            preamp: -3.0,
+            ..config.clone()
+        };
+        assert_eq!(r.apply(edited.clone()), Ok(()));
+        assert_eq!(r.wanted, Some(edited));
+        assert!(r.resting && r.rate == 96_000 && !r.force_rate);
+        // another buffer needs the devices, so this one opens, and fails
+        let buffer = NativeConfig {
+            buffer: 512,
+            ..config
+        };
+        assert!(r.apply(buffer).is_err());
+        assert!(!r.resting && r.rate == 96_000 && !r.force_rate);
     }
 
     #[test]

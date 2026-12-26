@@ -259,7 +259,7 @@ impl Tray {
             running,
             s.bypass,
             st.connected,
-            st.running,
+            st.running || st.resting,
             !st.error.is_empty(),
             tcc_ok,
         );
@@ -293,7 +293,10 @@ impl Tray {
             c.preset.push_str(&s.preset);
         }
         set_check(&i.eq, &mut c.eq, !s.bypass, menu_dirty);
-        set_check(&i.mute, &mut c.mute, s.mute, menu_dirty);
+        set_check(&i.mute, &mut c.mute, s.mute && running, menu_dirty);
+        if i.mute.is_enabled() != running {
+            i.mute.set_enabled(running);
+        }
         let start_label = if running {
             "Stop Processing"
         } else {
@@ -860,6 +863,9 @@ mod tests {
         st.running = false;
         assert_eq!(status_line(&st, false), "Stopped");
         assert_eq!(status_line(&st, true), "Inactive");
+        st.resting = true;
+        assert_eq!(status_line(&st, true), "Idle");
+        st.resting = false;
         assert_eq!(status_line(&st, false), "Stopped");
         st.running = true;
         assert_eq!(engine_error(&st), None);

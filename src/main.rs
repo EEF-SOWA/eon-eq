@@ -326,13 +326,15 @@ const LATENCY_TIP: &str = "From an app playing a sound to the output playing it,
 const TAP_LATENCY_TIP: &str = "The process tap adds about 54 ms at a buffer of 128 frames, more with a larger one. \
                                macOS doesn't report it, so it isn't measured live. Low latency in Settings needs \
                                EON EQ.driver.";
-const STATE_TIP: &str = "Engine status: grey while starting or stopped, green when running. After you start \
+const STATE_TIP: &str = "Engine status: grey while starting, stopped or idle, green when running. Idle means \
+                         nothing played for 5 minutes, so the Mac may sleep; the next sound wakes it. After you start \
                          processing, device errors are retried, and a device sample-rate change is followed.";
 const RATE_TIP: &str = "The rate the output runs at; should match the configured sample rate";
 const UNDERRUN_TIP: &str =
     "IO cycles missed since the engine started. If rising, increase Buffer (chunksize).";
 const EQ_TIP: &str = "A/B compare (B key). Bypass keeps the preamp so loudness stays matched.";
 const MUTE_TIP: &str = "Toggle mute (M key, 400 ms fade)";
+const MUTE_OFF_TIP: &str = "Mute works while EON EQ is processing: press Start first";
 
 fn eq_button(bypass: bool, size: Vec2) -> egui::Button<'static> {
     if bypass {
@@ -921,8 +923,6 @@ struct Shared {
     /// macOS default output at the last check.
     default_output: Option<String>,
     output_checked: Instant,
-    /// The rate the engine last reported running at, for live curves and preamp matching DSP.
-    capture_rate: Option<u32>,
     /// The last parsed EqAPO import text and its warning, so typing doesn't reparse every frame.
     import_parsed: Option<ImportParsed>,
     /// A save error waiting for Retry or Quit without saving.
@@ -953,6 +953,8 @@ struct Shared {
     /// Another window covers ours or it's minimized, so eframe draws nothing; read in `App::logic`.
     covered: bool,
     popover_opened_at: Option<Instant>,
+    /// The zoom factor the popover's window was sized for.
+    popover_zoom: f32,
     /// Where the full editor goes when it replaces the popover: centered on the popover's screen, in screen
     /// points (egui points times the zoom factor).
     full_at: Option<Rect>,
@@ -967,7 +969,11 @@ impl Shared {
         s.presets
             .values_mut()
             .for_each(|p| eq::fit_bands(&mut p.bands));
-        let engine = Engine::start(s.mute, s.exclude_call_apps);
+        let engine = Engine::start(
+            s.mute,
+            s.exclude_call_apps,
+            data_dir().join("muted-outputs"),
+        );
         Shared::with(s, note, save_blocked, Some(engine))
     }
 
@@ -1002,7 +1008,6 @@ impl Shared {
             dragging: None,
             default_output,
             output_checked: Instant::now(),
-            capture_rate: None,
             import_parsed: None,
             quit_error: None,
             status_buf: Status::default(),
@@ -1022,6 +1027,7 @@ impl Shared {
             window_visible: true,
             covered: false,
             popover_opened_at: None,
+            popover_zoom: 1.0,
             full_at: None,
             saved_full_size: FULL_SIZE.into(),
         }
@@ -1047,26 +1053,21 @@ impl Shared {
         }
     }
 
-    fn live_rate(&self, capture_rate: Option<u32>) -> u32 {
-        if self.running {
-            capture_rate.unwrap_or(self.s.samplerate)
-        } else {
-            self.s.samplerate
-        }
-    }
-
+    /// The rate the engine runs at, for live curves and preamp matching DSP.
     fn active_rate(&self, st: &Status) -> u32 {
-        self.live_rate(st.capture_rate)
+        st.capture_rate
+            .filter(|_| self.running)
+            .unwrap_or(self.s.samplerate)
     }
 
     fn apply(&mut self) {
-        let rate = self.live_rate(self.capture_rate);
         self.send(Cmd::Apply(engine::NativeConfig {
             output: self.s.playback.clone(),
             rate: self.s.samplerate,
             buffer: self.s.chunksize,
             bands: self.s.bands.clone(),
-            preamp: eq::effective_preamp_at(&self.s, f64::from(rate)),
+            // the engine works out an auto preamp itself, for the rate it really runs at
+            preamp: self.s.preamp.clamp(eq::PREAMP_MIN, 0.0),
             auto_preamp: self.s.auto_preamp,
             bypass: self.s.bypass,
             limiter: self.s.limiter,
@@ -1139,7 +1140,6 @@ impl Shared {
             None => *st = Status::default(),
             Some(e) => st.clone_from(&e.sh.status.lock().unwrap()),
         }
-        self.capture_rate = st.capture_rate;
         let dsp = (st.connected && st.running).then_some(st.load);
         self.usage.sample(dsp);
         if let Some(request) = self.tcc_requesting.take_if(|t| t.is_finished()) {
@@ -1385,6 +1385,7 @@ impl Shared {
                 self.window_visible = true;
                 self.ui_awake.store(true, Ordering::Relaxed);
                 self.popover_opened_at = Some(Instant::now());
+                self.popover_zoom = zoom;
                 // lists earbuds connected since the last scan in the popover's output picker
                 self.send(Cmd::RefreshDevices);
                 tray::activate_app();
@@ -1660,13 +1661,8 @@ impl Shared {
         ui.separator();
         let changed = self.preamp(ui, self.active_rate(st));
         ui.add_space(2.0);
-        let b = mute_button(self.s.mute, Vec2::new(ui.available_width(), 30.0));
-        let muted = ui
-            .vertical_centered_justified(|ui| ui.add(b).on_hover_text(MUTE_TIP).clicked())
-            .inner;
-        if muted {
-            self.toggle_mute();
-        }
+        let size = Vec2::new(ui.available_width(), 30.0);
+        ui.vertical_centered_justified(|ui| self.mute_switch(ui, size));
         self.clip_counter(ui, st);
         changed
     }
@@ -1765,7 +1761,23 @@ impl Shared {
         self.touch();
     }
 
+    /// The Mute button; off while stopped, when nothing could keep the apps silent.
+    fn mute_switch(&mut self, ui: &mut egui::Ui, size: Vec2) {
+        let b = mute_button(self.s.mute && self.running, size);
+        if ui
+            .add_enabled(self.running, b)
+            .on_hover_text(MUTE_TIP)
+            .on_disabled_hover_text(MUTE_OFF_TIP)
+            .clicked()
+        {
+            self.toggle_mute();
+        }
+    }
+
     fn toggle_mute(&mut self) {
+        if !self.running {
+            return;
+        }
         self.s.mute = !self.s.mute;
         self.send(Cmd::Mute(self.s.mute));
         self.save_soon();
@@ -1952,31 +1964,10 @@ impl Shared {
     fn toolbar(&mut self, ui: &mut egui::Ui) -> bool {
         let mut changed = false;
         ui.horizontal(|ui| {
-            let modified = self.s.preset_modified();
-            let shown = match (self.s.preset.as_str(), modified) {
-                ("", _) if self.s.presets.is_empty() => "No presets yet".to_string(),
-                ("", _) => "Choose a preset".to_string(),
-                (n, true) => format!("{n} *"),
-                (n, false) => n.to_string(),
-            };
             ui.label(cap("PRESET"));
-            ui.add_enabled_ui(!self.s.presets.is_empty(), |ui| {
-                egui::ComboBox::from_id_salt("preset")
-                    // gives way in a zoomed-in window, so the buttons beside it don't overlap
-                    .width((ui.available_width() - 310.0).clamp(120.0, 200.0))
-                    .selected_text(shown)
-                    .show_ui(ui, |ui| {
-                        let names: Vec<String> = self.s.presets.keys().cloned().collect();
-                        for n in names {
-                            if ui.selectable_label(self.s.preset == n, &n).clicked() {
-                                self.load_named_preset(&n);
-                            }
-                        }
-                    })
-                    .response
-                    .on_hover_text("Switch saved EQ curves; '*' marks unsaved changes")
-                    .on_disabled_hover_text("Save the current EQ to make the first preset");
-            });
+            // gives way in a zoomed-in window, so the buttons beside it don't overlap
+            let width = (ui.available_width() - 310.0).clamp(120.0, 200.0);
+            self.preset_combo(ui, "preset", width);
             // the preset is the one framed control here
             quiet(ui);
             egui::containers::menu::MenuButton::new("Save")
@@ -2030,6 +2021,32 @@ impl Shared {
             });
         });
         changed
+    }
+
+    /// The saved presets, '*' marking unsaved changes of the loaded one.
+    fn preset_combo(&mut self, ui: &mut egui::Ui, id: &str, width: f32) {
+        let shown = match (self.s.preset.as_str(), self.s.preset_modified()) {
+            ("", _) if self.s.presets.is_empty() => "No presets yet".to_string(),
+            ("", _) => "Choose a preset".to_string(),
+            (n, true) => format!("{n} *"),
+            (n, false) => n.to_string(),
+        };
+        ui.add_enabled_ui(!self.s.presets.is_empty(), |ui| {
+            egui::ComboBox::from_id_salt(id)
+                .width(width)
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    let names: Vec<String> = self.s.presets.keys().cloned().collect();
+                    for n in names {
+                        if ui.selectable_label(self.s.preset == n, &n).clicked() {
+                            self.load_named_preset(&n);
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Switch saved EQ curves; '*' marks unsaved changes")
+                .on_disabled_hover_text("Save the current EQ to make the first preset");
+        });
     }
 
     /// Name field and button under Save; the loaded preset's name is filled in, so saving again updates it.
@@ -2088,19 +2105,23 @@ impl Shared {
             self.selected = None;
             changed = true;
         }
-        if ui
-            .add_enabled(
-                !self.s.preset.is_empty(),
-                egui::Button::new("Delete preset"),
-            )
+        ui.add_enabled_ui(!self.s.preset.is_empty(), |ui| {
+            // Undo doesn't bring a preset back, so it takes a second click
+            ui.menu_button("Delete preset", |ui| {
+                if ui
+                    .button(format!("Delete \"{}\"", self.s.preset))
+                    .on_hover_text("This can't be undone")
+                    .clicked()
+                {
+                    self.s.presets.remove(&self.s.preset);
+                    self.s.preset.clear();
+                    let _ = self.persist();
+                }
+            })
+            .response
             .on_hover_text("Delete the loaded preset")
-            .on_disabled_hover_text("No preset loaded")
-            .clicked()
-        {
-            self.s.presets.remove(&self.s.preset);
-            self.s.preset.clear();
-            let _ = self.persist();
-        }
+            .on_disabled_hover_text("No preset loaded");
+        });
         ui.separator();
         if ui
             .button("Troubleshooting…")
@@ -2829,6 +2850,7 @@ fn engine_state(st: &Status, running: bool) -> (Color32, &'static str) {
     match (st.connected, st.running) {
         (false, _) => (skin().off, "Starting…"),
         (true, true) => (OK, "Running"),
+        (true, false) if running && st.resting => (skin().off, "Idle"),
         (true, false) if !running => (skin().off, "Stopped"),
         (true, false) => (WARN, "Inactive"),
     }
@@ -3143,6 +3165,16 @@ impl Shared {
 
     /// The menu bar popover: the everyday controls in one row over the EQ graph, which gives up height to a warning.
     fn popover_ui(&mut self, ui: &mut egui::Ui, st: &Status) {
+        let zoom = ui.ctx().zoom_factor();
+        if self.window_visible && zoom != self.popover_zoom {
+            self.popover_zoom = zoom;
+            for size in [
+                egui::ViewportCommand::MinInnerSize(POP_SIZE.into()),
+                egui::ViewportCommand::InnerSize(POP_SIZE.into()),
+            ] {
+                ui.ctx().send_viewport_cmd(size);
+            }
+        }
         let frame = Frame::new()
             .fill(skin().bg)
             .stroke(Stroke::new(1.0, skin().line))
@@ -3186,13 +3218,7 @@ impl Shared {
             {
                 self.toggle_bypass();
             }
-            if ui
-                .add(mute_button(self.s.mute, Vec2::new(60.0, 28.0)))
-                .on_hover_text(MUTE_TIP)
-                .clicked()
-            {
-                self.toggle_mute();
-            }
+            self.mute_switch(ui, Vec2::new(60.0, 28.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .button("Full EQ ↗")
@@ -3216,16 +3242,7 @@ impl Shared {
                 {
                     self.pick_output(output);
                 }
-                let names: Vec<String> = self.s.presets.keys().cloned().collect();
-                let mut preset = self.s.preset.clone();
-                if ui
-                    .allocate_ui(size, |ui| {
-                        device_combo(ui, "pop_preset", &mut preset, &names, w, "Load a preset")
-                    })
-                    .inner
-                {
-                    self.load_named_preset(&preset);
-                }
+                ui.allocate_ui(size, |ui| self.preset_combo(ui, "pop_preset", w));
             });
         });
     }
@@ -4033,6 +4050,17 @@ mod tests {
         assert_eq!(sh.selected, Some(1));
         assert!(sh.s.bands[1].gain > tuned().bands[1].gain + 1.0);
         assert!(sh.dirty_save.is_some());
+    }
+
+    /// Nothing mutes the apps while stopped, so the app doesn't claim it.
+    #[test]
+    fn mute_only_switches_while_processing() {
+        let mut sh = shared(tuned());
+        sh.toggle_mute();
+        assert!(sh.s.mute);
+        sh.running = false;
+        sh.toggle_mute();
+        assert!(sh.s.mute);
     }
 
     /// Long names are cut short instead of pushing the popover's controls over each other.
