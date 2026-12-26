@@ -173,11 +173,32 @@ fn autostart_now(checked: &mut bool, enabled: bool, ready: bool, tcc: tap::TccSt
 }
 
 /// Saves unless `blocked`, when the file couldn't be read and saving would destroy it.
-fn save_unless_blocked(path: &Path, s: &Settings, blocked: bool) -> Result<(), String> {
+fn save_unless_blocked(path: &Path, s: &mut Settings, blocked: bool) -> Result<(), String> {
     if blocked {
         return Err("Not saving: settings.json couldn't be read and would be overwritten".into());
     }
     eq::save_settings(path, s)
+}
+
+/// Turning Auto preamp off keeps the current level by starting the manual value there.
+fn manual_preamp_from_auto(effective: f64) -> f64 {
+    effective.clamp(eq::PREAMP_MIN, 0.0)
+}
+
+/// Clamps a finite edit to `range`, and rejects a non-finite one by keeping `old`.
+fn clamp_edit(old: f64, new: f64, min: f64, max: f64) -> f64 {
+    if new.is_finite() {
+        new.clamp(min, max)
+    } else if old.is_finite() {
+        old
+    } else {
+        min
+    }
+}
+
+/// Whether the cached device list is still empty although the default output is a real device.
+fn needs_device_rescan(devices: &[String], default_out: Option<&str>) -> bool {
+    devices.is_empty() && default_out.is_some_and(|d| !is_virtual(d))
 }
 
 /// One window, two looks: the compact menu bar popover or the full editor.
@@ -468,12 +489,13 @@ fn plot_mesh(
     ppp: f32,
     c: &mut CurveCache,
     s: &Settings,
+    rate: u32,
     selected: Option<usize>,
 ) -> egui::Mesh {
     let selected = selected.filter(|&i| s.bands[i].on);
-    c.get(s);
+    c.get(s, rate);
     if let Some(i) = selected {
-        c.band(s, i);
+        c.band(s, i, rate);
     }
     let c = &*c;
     let mut shapes = Vec::new();
@@ -668,10 +690,11 @@ impl History {
 }
 
 /// EQ response for the Full plot (400 points) and the popover (96) and the effective preamp, kept until the
-/// settings they read change, since redrawing every frame would otherwise recompute them each time.
+/// settings or the active sample rate they read change, since redrawing every frame would otherwise recompute
+/// them each time.
 #[derive(Default)]
 struct CurveCache {
-    /// (bands, samplerate, auto_preamp, preamp) they were computed from.
+    /// (bands, active rate, auto_preamp, preamp) they were computed from.
     key: Option<(Vec<Band>, u32, bool, f64)>,
     /// Bumped on every recompute, so meshes built from these curves know when they're stale.
     version: u64,
@@ -689,29 +712,35 @@ struct CurveCache {
 }
 
 impl CurveCache {
-    fn get(&mut self, s: &Settings) -> &Self {
-        let stale = self.key.as_ref().is_none_or(|(bands, rate, auto, pre)| {
-            *bands != s.bands || *rate != s.samplerate || *auto != s.auto_preamp || *pre != s.preamp
-        });
+    fn get(&mut self, s: &Settings, rate: u32) -> &Self {
+        let stale = self
+            .key
+            .as_ref()
+            .is_none_or(|(bands, cached_rate, auto, pre)| {
+                *bands != s.bands
+                    || *cached_rate != rate
+                    || *auto != s.auto_preamp
+                    || *pre != s.preamp
+            });
         if stale {
-            let fs = s.samplerate as f64;
+            let fs = rate as f64;
             self.full = eq::response(&s.bands, fs, 400);
             self.full_x = self.full.iter().map(|p| norm_x(p[0])).collect();
             self.mini = eq::response(&s.bands, fs, 96);
-            self.pre = eq::effective_preamp(s);
+            self.pre = eq::effective_preamp_at(s, fs);
             // an auto preamp covers the boost, so it isn't computed again
-            self.limiting = !s.auto_preamp && eq::boost_exceeds_preamp(s);
-            self.key = Some((s.bands.clone(), s.samplerate, s.auto_preamp, s.preamp));
+            self.limiting = !s.auto_preamp && eq::boost_exceeds_preamp_at(s, fs);
+            self.key = Some((s.bands.clone(), rate, s.auto_preamp, s.preamp));
             self.version += 1;
         }
         self
     }
 
     /// Band `i`'s own response at the `full` frequencies, recomputed only when the curves or `i` change.
-    fn band(&mut self, s: &Settings, i: usize) -> &[f64] {
-        self.get(s);
+    fn band(&mut self, s: &Settings, i: usize, rate: u32) -> &[f64] {
+        self.get(s, rate);
         if self.band_key != Some((self.version, i)) {
-            let fs = s.samplerate as f64;
+            let fs = rate as f64;
             let b = &s.bands[i];
             self.band_db = self
                 .full
@@ -745,6 +774,14 @@ impl<K: PartialEq> PlotCache<K> {
         }
         Arc::clone(&self.mesh)
     }
+}
+
+/// Cached result of parsing the import window's text.
+struct ImportParsed {
+    text: String,
+    bands: Vec<Band>,
+    preamp: Option<f64>,
+    warning: Option<String>,
 }
 
 /// Everything the window and the menu bar share; the menu bar's timer keeps it ticking while the window is hidden.
@@ -783,6 +820,12 @@ struct Shared {
     /// macOS default output at the last check.
     default_output: Option<String>,
     output_checked: Instant,
+    /// The rate the engine last reported running at, for live curves and preamp matching DSP.
+    capture_rate: Option<u32>,
+    /// The last parsed EqAPO import text and its warning, so typing doesn't reparse every frame.
+    import_parsed: Option<ImportParsed>,
+    /// A save error waiting for Retry or Quit without saving.
+    quit_error: Option<String>,
     /// Reusable buffer for `tick_into`, so reading engine status allocates nothing per frame.
     status_buf: Status,
     /// Shared with the engine thread's UI-wake callback so hidden windows aren't woken unnecessarily.
@@ -861,6 +904,9 @@ impl Shared {
             dragging: None,
             default_output,
             output_checked: Instant::now(),
+            capture_rate: None,
+            import_parsed: None,
+            quit_error: None,
             status_buf: Status::default(),
             ui_awake: Arc::new(AtomicBool::new(true)),
             hold: Default::default(),
@@ -886,16 +932,17 @@ impl Shared {
     }
 
     /// Saves now. A write error stays in `note` until a later save works.
-    fn persist(&mut self) {
+    fn persist(&mut self) -> Result<(), String> {
         self.dirty_save = None;
-        let saved = save_unless_blocked(&settings_path(), &self.s, self.save_blocked);
+        let saved = save_unless_blocked(&settings_path(), &mut self.s, self.save_blocked);
         let failed_before = std::mem::replace(&mut self.save_failed, saved.is_err());
-        match saved {
+        match &saved {
             // any other note, e.g. about a broken settings.json, stays
             Ok(()) if failed_before => self.note.clear(),
             Ok(()) => {}
-            Err(e) => self.note = e,
+            Err(e) => self.note = e.clone(),
         }
+        saved
     }
 
     fn send(&self, cmd: Cmd) {
@@ -904,17 +951,28 @@ impl Shared {
         }
     }
 
+    fn live_rate(&self, capture_rate: Option<u32>) -> u32 {
+        if self.running {
+            capture_rate.unwrap_or(self.s.samplerate)
+        } else {
+            self.s.samplerate
+        }
+    }
+
+    fn active_rate(&self, st: &Status) -> u32 {
+        self.live_rate(st.capture_rate)
+    }
+
     fn apply(&mut self) {
+        let rate = self.live_rate(self.capture_rate);
         self.send(Cmd::Apply(engine::NativeConfig {
             output: self.s.playback.clone(),
             rate: self.s.samplerate,
             buffer: self.s.chunksize,
-            bands: if self.s.bypass {
-                Vec::new()
-            } else {
-                self.s.bands.clone()
-            },
-            preamp: eq::effective_preamp(&self.s),
+            bands: self.s.bands.clone(),
+            preamp: eq::effective_preamp_at(&self.s, f64::from(rate)),
+            auto_preamp: self.s.auto_preamp,
+            bypass: self.s.bypass,
             limiter: self.s.limiter,
             low_latency: self.s.low_latency,
         }));
@@ -960,7 +1018,7 @@ impl Shared {
         if self.running {
             self.apply();
         }
-        self.persist();
+        let _ = self.persist();
     }
 
     /// Sends due EQ edits to the engine and writes due saves.
@@ -973,7 +1031,7 @@ impl Shared {
             }
         }
         if due(self.dirty_save, SAVE_EVERY) {
-            self.persist();
+            let _ = self.persist();
         }
     }
 
@@ -985,6 +1043,7 @@ impl Shared {
             None => *st = Status::default(),
             Some(e) => st.clone_from(&e.sh.status.lock().unwrap()),
         }
+        self.capture_rate = st.capture_rate;
         let dsp = (st.connected && st.running).then_some(st.load);
         self.usage.sample(dsp);
         if let Some(request) = self.tcc_requesting.take_if(|t| t.is_finished()) {
@@ -1027,6 +1086,10 @@ impl Shared {
                 }
                 self.commit();
             }
+            // an empty initial cache left autostart dormant; the default output now proves one exists
+            if needs_device_rescan(&st.playback_devices, self.default_output.as_deref()) {
+                self.send(Cmd::RefreshDevices);
+            }
         }
         if autostart_now(
             &mut self.autostart_checked,
@@ -1043,11 +1106,14 @@ impl Shared {
         self.sync_poll_rate(st.connected && st.running);
     }
 
-    /// The user picked an output: macOS plays there too, and the sample rate follows the device.
-    fn pick_output(&mut self) {
-        if let Err(e) = audio::set_default_output_by_name(&self.s.playback) {
+    /// The user picked an output: macOS plays there too, and the sample rate follows the device. The choice
+    /// is only stored and applied once macOS accepted the switch.
+    fn pick_output(&mut self, target: String) {
+        if let Err(e) = audio::set_default_output_by_name(&target) {
             self.notice = Some((e, Instant::now()));
+            return;
         }
+        self.s.playback = target;
         tap::DEFAULT_OUTPUT_CHANGED.store(false, Ordering::Release);
         let (_, name, rate) = audio::default_output_info();
         self.default_output = name;
@@ -1138,12 +1204,24 @@ impl Shared {
             }
             tray::MUTE => self.toggle_mute(),
             tray::START if self.running => self.stop(),
-            tray::START => self.start(),
-            tray::OPEN | tray::HELP => self.open_full(ctx, id == tray::HELP),
-            tray::QUIT => {
-                self.quit();
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            tray::START => {
+                // the native menu can be clicked before the periodic tray update disabled it
+                let connected = self
+                    .engine
+                    .as_ref()
+                    .is_some_and(|e| e.sh.status.lock().unwrap().connected);
+                self.recheck_tcc();
+                match start_disabled_reason(
+                    connected,
+                    &self.s.playback,
+                    self.tcc == tap::TccStatus::Granted,
+                ) {
+                    Some(why) => self.notice = Some((why.into(), Instant::now())),
+                    None => self.start(),
+                }
             }
+            tray::OPEN | tray::HELP => self.open_full(ctx, id == tray::HELP),
+            tray::QUIT => self.request_quit(ctx),
             _ => {
                 if let Some(n) = id.strip_prefix("preset:") {
                     self.load_named_preset(n);
@@ -1273,14 +1351,73 @@ impl Shared {
         self.sync_poll_rate(false);
     }
 
-    /// Saves, stops our engine and removes the tap. Safe to call again: later calls do nothing.
-    fn quit(&mut self) {
-        if self.dirty_save.is_some() || self.save_failed {
-            self.persist();
-        }
+    /// Stops our engine and removes the tap. Safe to call again: later calls do nothing.
+    fn finish_quit(&mut self) {
         // Drop fades out and closes the devices, which destroys the tap
         self.engine = None;
+        self.dirty_save = None;
+        self.save_failed = false;
+        self.quit_error = None;
         self.allow_quit = true;
+    }
+
+    /// Explicit Quit: save first; a failed save keeps the app open with Retry / Quit without saving.
+    fn request_quit(&mut self, ctx: &egui::Context) {
+        let result = if self.dirty_save.is_some() || self.save_failed {
+            self.persist()
+        } else {
+            Ok(())
+        };
+        match result {
+            Ok(()) => {
+                self.finish_quit();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(e) => {
+                self.quit_error = Some(e);
+                self.open_full(ctx, false);
+            }
+        }
+    }
+
+    /// Exit path (on_exit): save best effort, stop the engine and let the app close.
+    fn quit(&mut self) {
+        if self.dirty_save.is_some() || self.save_failed {
+            let _ = self.persist();
+        }
+        self.finish_quit();
+    }
+
+    /// Shown over the window when an explicit Quit couldn't save.
+    fn quit_error_window(&mut self, ctx: &egui::Context) {
+        let Some(err) = self.quit_error.clone() else {
+            return;
+        };
+        let (mut retry, mut discard) = (false, false);
+        egui::Window::new("Couldn't save settings")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(RichText::new(err).color(ERR));
+                ui.label("Your edits are still open. Retry saving, or quit without saving them.");
+                ui.horizontal(|ui| {
+                    retry = ui.button("Retry save").clicked();
+                    discard = ui.button("Quit without saving").clicked();
+                });
+            });
+        if retry {
+            match self.persist() {
+                Ok(()) => {
+                    self.finish_quit();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Err(e) => self.quit_error = Some(e),
+            }
+        } else if discard {
+            self.finish_quit();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 
     fn header(&mut self, ui: &mut egui::Ui, st: &Status) {
@@ -1431,7 +1568,7 @@ impl Shared {
             self.readout,
         );
         ui.separator();
-        let changed = self.preamp(ui);
+        let changed = self.preamp(ui, self.active_rate(st));
         ui.add_space(2.0);
         let b = mute_button(self.s.mute, Vec2::new(ui.available_width(), 30.0));
         let muted = ui
@@ -1445,9 +1582,9 @@ impl Shared {
     }
 
     /// Preamp value, its auto switch, the limiter switch and whether the peak limiter has to hold the EQ's boost back.
-    fn preamp(&mut self, ui: &mut egui::Ui) -> bool {
+    fn preamp(&mut self, ui: &mut egui::Ui, rate: u32) -> bool {
         let mut changed = false;
-        let curves = self.curves.get(&self.s);
+        let curves = self.curves.get(&self.s, rate);
         let (pre, limiter) = (curves.pre, curves.limiting && !self.s.bypass);
         ui.horizontal(|ui| {
             let name = ui.label(cap("PREAMP")).id;
@@ -1455,7 +1592,7 @@ impl Shared {
                 if self.s.auto_preamp {
                     ui.label(RichText::new(format!("{pre:.1} dB")).monospace().color(INK));
                 } else {
-                    changed |= ui
+                    let manual = ui
                         .add(
                             egui::DragValue::new(&mut self.s.preamp)
                                 .range(eq::PREAMP_MIN..=0.0)
@@ -1463,16 +1600,27 @@ impl Shared {
                                 .suffix(" dB"),
                         )
                         .labelled_by(name)
-                        .on_hover_text("Manual preamp (-30 to 0 dB)")
-                        .changed();
+                        .on_hover_text("Manual preamp (-30 to 0 dB)");
+                    if manual.changed() && !self.s.preamp.is_finite() {
+                        self.s.preamp = if pre.is_finite() { pre } else { 0.0 };
+                    }
+                    changed |= manual.changed();
                 }
             });
         });
-        changed |= switch(ui, &mut self.s.auto_preamp, "Auto")
+        let was_auto = self.s.auto_preamp;
+        let auto_changed = switch(ui, &mut self.s.auto_preamp, "Auto")
             .on_hover_text(
                 "Turn everything down by the largest EQ boost, so the limiter has little to do",
             )
             .changed();
+        if auto_changed {
+            if was_auto && !self.s.auto_preamp {
+                // keep playback level where Auto had it instead of jumping to 0 dB
+                self.s.preamp = manual_preamp_from_auto(pre);
+            }
+            changed = true;
+        }
         let (text, color, tip) = if !self.s.limiter {
             (
                 "Limiter off",
@@ -1532,7 +1680,7 @@ impl Shared {
     /// The Settings window's content. Returns true if a setting changed.
     fn setup(&mut self, ui: &mut egui::Ui, st: &Status) -> bool {
         let mut changed = false;
-        let mut picked = false;
+        let mut picked = None;
         ui.label(cap("AUDIO"));
         egui::Grid::new("dev")
             .num_columns(2)
@@ -1558,15 +1706,18 @@ impl Shared {
                 });
                 ui.end_row();
                 ui.label("Output (speakers/DAC)");
-                picked = device_combo(
+                let mut choice = self.s.playback.clone();
+                if device_combo(
                     ui,
                     "pb",
-                    &mut self.s.playback,
+                    &mut choice,
                     &st.playback_devices,
                     240.0,
                     "Real output that plays the EQ'd audio (speakers, headphones or DAC); also becomes the macOS \
                      output",
-                );
+                ) {
+                    picked = Some(choice);
+                }
                 ui.end_row();
                 ui.label("Sample rate");
                 egui::ComboBox::from_id_salt("sr")
@@ -1649,16 +1800,22 @@ impl Shared {
         });
         ui.add_space(8.0);
         ui.label(cap("STARTUP"));
-        changed |= switch(
+        if switch(
             ui,
             &mut self.s.autostart,
             "Start processing when the app opens",
         )
         .on_hover_text("Start processing at launch once Audio Capture is granted.")
-        .changed();
-        changed |= switch(ui, &mut self.s.start_hidden, "Start hidden in menu bar")
+        .changed()
+        {
+            self.save_soon();
+        }
+        if switch(ui, &mut self.s.start_hidden, "Start hidden in menu bar")
             .on_hover_text("Open in the menu bar without showing this window.")
-            .changed();
+            .changed()
+        {
+            self.save_soon();
+        }
         ui.add_space(8.0);
         ui.label(
             RichText::new(
@@ -1668,8 +1825,8 @@ impl Shared {
             .small()
             .weak(),
         );
-        if picked {
-            self.pick_output();
+        if let Some(target) = picked {
+            self.pick_output(target);
         }
         changed
     }
@@ -1764,7 +1921,7 @@ impl Shared {
             {
                 self.s.presets.insert(name.clone(), self.s.to_preset());
                 self.s.preset = name;
-                self.persist();
+                let _ = self.persist();
                 ui.close();
             }
         });
@@ -1809,7 +1966,7 @@ impl Shared {
         {
             self.s.presets.remove(&self.s.preset);
             self.s.preset.clear();
-            self.persist();
+            let _ = self.persist();
         }
         ui.separator();
         if ui
@@ -1823,8 +1980,8 @@ impl Shared {
     }
 
     /// Response curve with draggable band handles. Returns true if the EQ changed.
-    fn curve(&mut self, ui: &mut egui::Ui, height: f32) -> bool {
-        let fs = self.s.samplerate as f64;
+    fn curve(&mut self, ui: &mut egui::Ui, height: f32, rate: u32) -> bool {
+        let fs = f64::from(rate);
         let mut changed = false;
         let mut scroll_q = false;
 
@@ -1946,7 +2103,7 @@ impl Shared {
             }
             // grid and curves are tessellated once per change, then repainted as one mesh
             let ppp = ui.ctx().pixels_per_point();
-            let version = self.curves.get(&self.s).version;
+            let version = self.curves.get(&self.s, rate).version;
             let selected = self.selected;
             let key = (
                 rect_bits(r),
@@ -1958,7 +2115,7 @@ impl Shared {
             );
             let (curves, s) = (&mut self.curves, &self.s);
             if s.analyzer && self.analyzer.moving() {
-                let c = curves.get(s);
+                let c = curves.get(s, rate);
                 // its own scale, like the meters: full scale at the top, -RANGE_DB at the bottom
                 let at = |x: f32, db: f64| {
                     let down = (-db as f32 / spectrum::RANGE_DB).clamp(-1.0, 2.0);
@@ -1992,7 +2149,7 @@ impl Shared {
             // clipped to the graph: curves past ±15 dB leave it instead of running along its edge
             ui.painter_at(r).add(Shape::Mesh(
                 self.plot
-                    .get(key, || plot_mesh(r, ppp, curves, s, selected)),
+                    .get(key, || plot_mesh(r, ppp, curves, s, rate, selected)),
             ));
             for (i, b) in self.s.bands.iter().enumerate() {
                 let Some(p) = handle(b) else {
@@ -2029,8 +2186,8 @@ impl Shared {
 
     /// One column per band: the numbered lamp switches it, the glyph picks its filter type, and frequency, gain and Q
     /// are edited in place. Returns true if the EQ changed.
-    fn band_strip(&mut self, ui: &mut egui::Ui) -> bool {
-        let fs = self.s.samplerate as f64;
+    fn band_strip(&mut self, ui: &mut egui::Ui, rate: u32) -> bool {
+        let fs = f64::from(rate);
         let mut changed = false;
         let (strip, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), STRIP_H), Sense::hover());
@@ -2241,13 +2398,16 @@ fn field(
         .on_hover_text(tip);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, ui.is_enabled(), name()));
     if resp.changed() {
-        // egui leaves arrow keys and VoiceOver steps unclamped then
-        *value = value.clamp(*range.start(), *range.end());
+        // egui leaves arrow keys and VoiceOver steps unclamped then; TextEdit can also produce NaN/inf
+        *value = clamp_edit(old, *value, *range.start(), *range.end());
     }
     // egui reads the text back when the focus leaves, which would round or clamp a number nobody edited
     let shown = text(old).parse::<f64>();
     if resp.lost_focus() && shown.is_ok_and(|v| v.clamp(*range.start(), *range.end()) == *value) {
         *value = old;
+    }
+    if !value.is_finite() {
+        *value = clamp_edit(old, *value, *range.start(), *range.end());
     }
     let changed = *value != old;
     (resp, changed)
@@ -2468,18 +2628,23 @@ fn device_combo(
     width: f32,
     tip: &str,
 ) -> bool {
-    let mut changed = false;
+    let mut picked = false;
     egui::ComboBox::from_id_salt(id)
         .width(width)
         .selected_text(value.as_str())
         .show_ui(ui, |ui| {
             for o in options {
-                changed |= ui.selectable_value(value, o.clone(), o).changed();
+                let selected = value == o;
+                if ui.selectable_label(selected, o).clicked() {
+                    *value = o.clone();
+                    picked = true;
+                    ui.close();
+                }
             }
         })
         .response
         .on_hover_text(tip);
-    changed
+    picked
 }
 
 /// Measured capture rate differing from the configured rate by more than 1% means the devices disagree.
@@ -2630,7 +2795,8 @@ impl Shared {
         }
         let scope = self.s.analyzer && self.mode == ViewMode::Full;
         if scope && let Some(e) = &self.engine {
-            let points = &self.curves.get(&self.s).full;
+            let rate = self.active_rate(st);
+            let points = &self.curves.get(&self.s, rate).full;
             self.analyzer.update(&e.sh.spectrum, points, dt);
         }
         // smooth meters while something is on them (and let a stopped spectrum finish decaying);
@@ -2675,8 +2841,9 @@ impl Shared {
                     self.notes(ui);
                     // the graph takes whatever height the band strip leaves; 24 is the graph frame and the gap
                     let plot_h = (ui.available_height() - STRIP_H - 24.0).max(150.0);
-                    changed |= self.curve(ui, plot_h);
-                    changed |= self.band_strip(ui);
+                    let rate = self.active_rate(st);
+                    changed |= self.curve(ui, plot_h, rate);
+                    changed |= self.band_strip(ui, rate);
                 });
             });
 
@@ -2695,6 +2862,12 @@ impl Shared {
         if let Some(text) = &mut self.import_text {
             let mut open = true;
             let mut done = false;
+            let mut parsed = self.import_parsed.take().unwrap_or(ImportParsed {
+                text: String::new(),
+                bands: Vec::new(),
+                preamp: None,
+                warning: None,
+            });
             egui::Window::new("Import EqAPO filters")
                 .open(&mut open)
                 .default_width(520.0)
@@ -2706,23 +2879,33 @@ impl Shared {
                             .code_editor()
                             .desired_width(f32::INFINITY),
                     );
-                    let (mut bands, preamp) = eq::parse_apo(text);
-                    let more = if bands.iter().filter(|b| b.on).count() > eq::N_BANDS {
+                    if parsed.text != *text {
+                        let (bands, preamp) = eq::parse_apo(text);
+                        let warning = eq::apo_warning_parsed(text, &bands, preamp);
+                        parsed = ImportParsed {
+                            text: text.clone(),
+                            bands,
+                            preamp,
+                            warning,
+                        };
+                    }
+                    let more = if parsed.bands.iter().filter(|b| b.on).count() > eq::N_BANDS {
                         " — only the first 8 are used"
                     } else {
                         ""
                     };
-                    ui.label(format!("{} filters found{more}", bands.len()));
-                    if let Some(w) = eq::apo_warning(text) {
+                    ui.label(format!("{} filters found{more}", parsed.bands.len()));
+                    if let Some(w) = &parsed.warning {
                         ui.colored_label(WARN, w);
                     }
                     if ui
-                        .add_enabled(!bands.is_empty(), egui::Button::new("Replace EQ"))
+                        .add_enabled(!parsed.bands.is_empty(), egui::Button::new("Replace EQ"))
                         .clicked()
                     {
+                        let mut bands = parsed.bands.clone();
                         eq::fit_bands(&mut bands);
                         self.s.bands = bands;
-                        if let Some(p) = preamp {
+                        if let Some(p) = parsed.preamp {
                             self.s.auto_preamp = false;
                             self.s.preamp = p.clamp(eq::PREAMP_MIN, 0.0);
                         }
@@ -2733,6 +2916,9 @@ impl Shared {
                 });
             if done || !open {
                 self.import_text = None;
+                self.import_parsed = None;
+            } else {
+                self.import_parsed = Some(parsed);
             }
         }
 
@@ -2765,6 +2951,8 @@ impl Shared {
                     self.notice = Some((format!("open failed: {e}"), Instant::now()));
                 }
             });
+
+        self.quit_error_window(&ctx);
 
         if changed {
             self.touch();
@@ -2936,7 +3124,8 @@ impl Shared {
             .corner_radius(6)
             .inner_margin(Margin::same(6))
             .show(ui, |ui| {
-                mini_curve(ui, &self.s, &mut self.curves, &mut self.mini_plot)
+                let rate = self.live_rate(st.capture_rate);
+                mini_curve(ui, &self.s, rate, &mut self.curves, &mut self.mini_plot)
             });
 
         hmeter(
@@ -2977,21 +3166,26 @@ impl Shared {
             }
         });
 
-        let picked = ui.horizontal(|ui| {
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-            ui.label("Output");
-            let w = ui.available_width();
-            device_combo(
-                ui,
-                "pop_pb",
-                &mut self.s.playback,
-                &st.playback_devices,
-                w,
-                "Real output that plays the EQ'd audio (speakers, headphones or DAC)",
-            )
-        });
-        if picked.inner {
-            self.pick_output();
+        let current = self.s.playback.clone();
+        let (picked, choice) = ui
+            .horizontal(|ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                ui.label("Output");
+                let w = ui.available_width();
+                let mut choice = current;
+                let picked = device_combo(
+                    ui,
+                    "pop_pb",
+                    &mut choice,
+                    &st.playback_devices,
+                    w,
+                    "Real output that plays the EQ'd audio (speakers, headphones or DAC)",
+                );
+                (picked, choice)
+            })
+            .inner;
+        if picked {
+            self.pick_output(choice);
         }
     }
 
@@ -3007,8 +3201,7 @@ impl Shared {
                     .on_hover_text("Save, stop the engine and remove the tap")
                     .clicked()
                 {
-                    self.quit();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.request_quit(ctx);
                 }
                 if ui.button("?").on_hover_text("Troubleshooting").clicked() {
                     self.open_full(ctx, true);
@@ -3029,12 +3222,13 @@ impl Shared {
 fn mini_curve(
     ui: &mut egui::Ui,
     s: &Settings,
+    rate: u32,
     curves: &mut CurveCache,
     cache: &mut PlotCache<MiniKey>,
 ) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 64.0), Sense::hover());
     let ppp = ui.ctx().pixels_per_point();
-    let c = curves.get(s);
+    let c = curves.get(s, rate);
     let key = (rect_bits(rect), ppp.to_bits(), c.version, s.bypass);
     let mesh = cache.get(key, || {
         let zero = y_of_db(rect, 0.0);
@@ -3685,10 +3879,10 @@ mod tests {
     fn blocked_saves_leave_the_settings_file_alone() {
         let path = std::env::temp_dir().join(format!("eoneq-save-{}.json", std::process::id()));
         std::fs::write(&path, "unreadable").unwrap();
-        let s = Settings::default();
-        assert!(save_unless_blocked(&path, &s, true).is_err());
+        let mut s = Settings::default();
+        assert!(save_unless_blocked(&path, &mut s, true).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "unreadable");
-        save_unless_blocked(&path, &s, false).unwrap();
+        save_unless_blocked(&path, &mut s, false).unwrap();
         let saved = std::fs::read(&path).unwrap();
         assert!(serde_json::from_slice::<Settings>(&saved).is_ok());
         std::fs::remove_file(&path).unwrap();
@@ -3917,7 +4111,7 @@ mod tests {
         let mut c = CurveCache::default();
         let fresh = |c: &mut CurveCache, s: &Settings| {
             let fs = s.samplerate as f64;
-            let g = c.get(s);
+            let g = c.get(s, s.samplerate);
             assert_eq!(g.full, eq::response(&s.bands, fs, 400));
             assert_eq!(g.mini, eq::response(&s.bands, fs, 96));
             assert_eq!(g.pre, eq::effective_preamp(s));
@@ -3939,8 +4133,13 @@ mod tests {
     fn curve_cache_versions_and_keeps_the_selected_band() {
         let mut s = Settings::default();
         let mut c = CurveCache::default();
-        let v = c.get(&s).version;
-        assert_eq!(c.get(&s).version, v, "unchanged settings keep the version");
+        let rate = s.samplerate;
+        let v = c.get(&s, rate).version;
+        assert_eq!(
+            c.get(&s, rate).version,
+            v,
+            "unchanged settings keep the version"
+        );
         assert_eq!(c.full_x.len(), c.full.len());
         assert!(c.full_x[0].abs() < 1e-6 && (c.full_x[399] - 1.0).abs() < 1e-6);
         let fs = s.samplerate as f64;
@@ -3955,15 +4154,19 @@ mod tests {
         }
         s.bands[2].on = true;
         s.bands[2].gain = 4.0;
-        assert_eq!(c.band(&s, 2), own(&s, 2));
+        assert_eq!(c.band(&s, 2, rate), own(&s, 2));
         assert_eq!(c.version, v + 1);
         // same curves and band: the cached values come back without a recompute
         c.band_db[0] = 99.0;
-        assert_eq!(c.band(&s, 2)[0], 99.0);
-        assert_eq!(c.band(&s, 3), own(&s, 3));
+        assert_eq!(c.band(&s, 2, rate)[0], 99.0);
+        assert_eq!(c.band(&s, 3, rate), own(&s, 3));
         s.bands[2].gain = -2.0;
-        assert_eq!(c.band(&s, 2), own(&s, 2));
+        assert_eq!(c.band(&s, 2, rate), own(&s, 2));
         assert_eq!(c.version, v + 2);
+        // the live rate changes the curves too
+        let c9600 = c.get(&s, 96000);
+        assert_eq!(c9600.version, v + 3);
+        assert_eq!(c9600.full, eq::response(&s.bands, 96000.0, 400));
     }
 
     #[test]
@@ -3997,7 +4200,7 @@ mod tests {
         let r = Rect::from_min_size(pos2(30.0, 6.0), Vec2::new(600.0, 300.0));
         let mut c = CurveCache::default();
         for selected in [None, Some(2), Some(0)] {
-            let mesh = plot_mesh(r, 2.0, &mut c, &s, selected);
+            let mesh = plot_mesh(r, 2.0, &mut c, &s, s.samplerate, selected);
             assert!(!mesh.is_empty() && mesh.is_valid());
             assert!(mesh.vertices.iter().all(|v| v.pos.is_finite()));
             // the -30 dB preamp line and the -24 dB cuts run below the frame, where the painter clips them
@@ -4083,5 +4286,49 @@ mod tests {
             Some("Select an output device in Settings first")
         );
         assert_eq!(start_disabled_reason(true, "DAC", true), None);
+    }
+
+    #[test]
+    fn turning_auto_preamp_off_starts_at_its_level() {
+        assert_eq!(manual_preamp_from_auto(-6.4), -6.4);
+        assert_eq!(manual_preamp_from_auto(3.0), 0.0);
+        assert_eq!(manual_preamp_from_auto(-40.0), eq::PREAMP_MIN);
+        // a real curve at 44.1 kHz would otherwise jump up several dB
+        let mut s = tuned();
+        s.auto_preamp = true;
+        s.bands[2].gain = 10.0;
+        let prior = eq::effective_preamp(&s);
+        let manual = manual_preamp_from_auto(prior);
+        assert_eq!(manual, prior);
+    }
+
+    #[test]
+    fn band_edits_reject_non_finite_and_clamp() {
+        assert_eq!(clamp_edit(2.0, f64::NAN, -24.0, 12.0), 2.0);
+        assert_eq!(clamp_edit(2.0, f64::INFINITY, -24.0, 12.0), 2.0);
+        assert_eq!(clamp_edit(2.0, f64::NEG_INFINITY, -24.0, 12.0), 2.0);
+        assert_eq!(clamp_edit(2.0, 50.0, -24.0, 12.0), 12.0);
+        assert_eq!(clamp_edit(2.0, -50.0, -24.0, 12.0), -24.0);
+        assert_eq!(clamp_edit(f64::NAN, f64::NAN, -24.0, 12.0), -24.0);
+    }
+
+    #[test]
+    fn empty_device_cache_rescans_when_a_real_default_appears() {
+        let none: &[String] = &[];
+        assert!(needs_device_rescan(none, Some("DAC")));
+        assert!(!needs_device_rescan(none, Some("BlackHole 2ch")));
+        assert!(!needs_device_rescan(none, None));
+        let listed = ["DAC".to_string()];
+        assert!(!needs_device_rescan(&listed, Some("DAC")));
+    }
+
+    #[test]
+    fn a_failed_explicit_save_keeps_quit_open() {
+        let mut sh = shared(tuned());
+        sh.save_blocked = true;
+        sh.dirty_save = Some(Instant::now());
+        let err = sh.persist().unwrap_err();
+        assert!(err.contains("Not saving"), "{err}");
+        assert!(sh.quit_error.is_none() && !sh.allow_quit);
     }
 }
