@@ -365,6 +365,51 @@ unsafe extern "C" fn on_volume(
     0
 }
 
+/// How far the advance guard got in turning the advance off and restoring the reported latency.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdvanceGuard {
+    Off,
+    Active,
+    RestoreLatency,
+}
+
+impl AdvanceGuard {
+    fn start(advance: u32) -> Self {
+        if advance > 0 { Self::Active } else { Self::Off }
+    }
+
+    fn step(
+        self,
+        underran: impl FnOnce() -> bool,
+        clear_advance: impl FnOnce() -> Result<(), String>,
+        restore_latency: impl FnOnce() -> Result<(), String>,
+    ) -> Self {
+        match self {
+            Self::Off => Self::Off,
+            Self::Active => {
+                if !underran() {
+                    return Self::Active;
+                }
+                if clear_advance().is_err() {
+                    return Self::Active;
+                }
+                if restore_latency().is_ok() {
+                    Self::Off
+                } else {
+                    Self::RestoreLatency
+                }
+            }
+            Self::RestoreLatency => {
+                if restore_latency().is_ok() {
+                    Self::Off
+                } else {
+                    Self::RestoreLatency
+                }
+            }
+        }
+    }
+}
+
 /// Sends what plays to the real output through the virtual one, and keeps their volumes the same, so the volume
 /// keys work and nothing gets louder when it ends.
 pub struct Route {
@@ -378,7 +423,7 @@ pub struct Route {
     plugin: ObjectId,
     /// What the output reports without an advance.
     base_latency: u32,
-    advance: Cell<u32>,
+    advance: Cell<AdvanceGuard>,
 }
 
 impl Route {
@@ -419,7 +464,7 @@ impl Route {
             off_since: Cell::new(None),
             plugin: devices.plugin,
             base_latency,
-            advance: Cell::new(advance),
+            advance: Cell::new(AdvanceGuard::start(advance)),
         };
         route.take_over()?;
         Ok(route)
@@ -432,21 +477,16 @@ impl Route {
         Ok(())
     }
 
-    /// Gives up the advance for good once a read came before its sound.
+    /// Gives up the advance once a read came before its sound, and retries restoring the latency it changed.
     fn guard_advance(&self) {
-        if self.advance.get() == 0 {
-            return;
-        }
-        // `set_advance` started the count over, so any underrun came with the advance
-        if !underran(headroom(self.plugin)) {
-            return;
-        }
-        if tap::set_text(self.plugin, ADVANCE, "0").is_err() {
-            // tried again at the next `sync`
-            return;
-        }
-        let _ = tap::set_text(self.plugin, ACTIVE, &self.base_latency.to_string());
-        self.advance.set(0);
+        let base_latency = self.base_latency;
+        let next = self.advance.get().step(
+            // `set_advance` started the count over, so any underrun came with the advance
+            || underran(headroom(self.plugin)),
+            || tap::set_text(self.plugin, ADVANCE, "0"),
+            || tap::set_text(self.plugin, ACTIVE, &base_latency.to_string()),
+        );
+        self.advance.set(next);
     }
 
     /// Takes over the default output whenever it's the real one, and undoes a rate someone set on the virtual one.
@@ -603,6 +643,121 @@ mod tests {
         assert!(underran(Some((0, 1, 132))));
         // the output started again since
         assert!(underran(Some((u32::MAX, 2, 132))));
+    }
+
+    #[test]
+    fn off_advance_calls_nothing() {
+        let (mut checked, mut cleared, mut restored) = (0, 0, 0);
+        let next = AdvanceGuard::Off.step(
+            || {
+                checked += 1;
+                true
+            },
+            || {
+                cleared += 1;
+                Ok(())
+            },
+            || {
+                restored += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(next, AdvanceGuard::Off);
+        assert_eq!((checked, cleared, restored), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_quiet_advance_stays_active() {
+        let (mut cleared, mut restored) = (0, 0);
+        let next = AdvanceGuard::Active.step(
+            || false,
+            || {
+                cleared += 1;
+                Ok(())
+            },
+            || {
+                restored += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(next, AdvanceGuard::Active);
+        assert_eq!((cleared, restored), (0, 0));
+    }
+
+    #[test]
+    fn a_failed_advance_clear_retries_before_restoring_latency() {
+        let mut restored = 0;
+        let next = AdvanceGuard::Active.step(
+            || true,
+            || Err("no".to_string()),
+            || {
+                restored += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(next, AdvanceGuard::Active);
+        assert_eq!(restored, 0);
+    }
+
+    #[test]
+    fn a_failed_latency_restore_retries_alone() {
+        let next = AdvanceGuard::Active.step(|| true, || Ok(()), || Err("no".to_string()));
+        assert_eq!(next, AdvanceGuard::RestoreLatency);
+
+        let (mut checked, mut cleared, mut restored) = (0, 0, 0);
+        let still = next.step(
+            || {
+                checked += 1;
+                true
+            },
+            || {
+                cleared += 1;
+                Ok(())
+            },
+            || {
+                restored += 1;
+                Err("no".to_string())
+            },
+        );
+        assert_eq!(still, AdvanceGuard::RestoreLatency);
+        assert_eq!((checked, cleared, restored), (0, 0, 1));
+
+        let done = still.step(
+            || {
+                checked += 1;
+                true
+            },
+            || {
+                cleared += 1;
+                Ok(())
+            },
+            || {
+                restored += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(done, AdvanceGuard::Off);
+        assert_eq!((checked, cleared, restored), (0, 0, 2));
+    }
+
+    #[test]
+    fn an_advance_turns_off_once_cleared_and_latency_restored() {
+        let (mut cleared, mut restored) = (0, 0);
+        let next = AdvanceGuard::Active.step(
+            || true,
+            || {
+                cleared += 1;
+                Ok(())
+            },
+            || {
+                restored += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(next, AdvanceGuard::Off);
+        assert_eq!((cleared, restored), (1, 1));
+        assert_eq!(AdvanceGuard::start(0), AdvanceGuard::Off);
+        assert_eq!(AdvanceGuard::start(132), AdvanceGuard::Active);
     }
 
     #[test]
