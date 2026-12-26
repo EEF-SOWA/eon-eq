@@ -643,7 +643,7 @@ pub struct NativeIo {
     rate: u32,
     /// Our process object, always left out of the tap.
     own: ObjectId,
-    /// `OVERLOADS` at the start.
+    /// `OVERLOADS` once the setup was over.
     overloads_before: u64,
 }
 
@@ -766,7 +766,6 @@ impl NativeIo {
             others,
             others_delay: others_delay(others, rate.into(), params.limiter),
         })));
-        let overloads_before = OVERLOADS.load(Ordering::Relaxed);
         let overloads =
             ListenerGuard::new(device, PROCESSOR_OVERLOAD, SCOPE_GLOBAL, tap::on_overload)?;
         // the last local, so an error below stops it before anything it uses goes away
@@ -850,7 +849,8 @@ impl NativeIo {
             output,
             rate,
             own,
-            overloads_before,
+            // the probe and the latency change above miss cycles before any app plays into it
+            overloads_before: OVERLOADS.load(Ordering::Relaxed),
         })
     }
 
