@@ -275,22 +275,20 @@ fn switch(ui: &mut egui::Ui, on: &mut bool, text: impl Into<egui::WidgetText>) -
     resp.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *on, galley.text())
     });
-    if ui.is_rect_visible(r) {
-        let p = ui.painter();
-        let lamp = pos2(r.left() + 7.0, r.center().y);
-        let lively = resp.hovered() || resp.has_focus();
-        if *on {
-            p.circle_filled(lamp, 4.5, ACCENT);
-        } else {
-            let ring = if lively { INK_DIM } else { OFF };
-            p.circle_stroke(lamp, 4.0, Stroke::new(1.0, ring));
-        }
-        let ink = if *on || lively { INK } else { INK_DIM };
-        let at = pos2(r.left() + 18.0, r.center().y - galley.size().y / 2.0);
-        p.galley(at, galley, ink);
-        if resp.has_focus() {
-            p.rect_stroke(r, 4.0, Stroke::new(1.0, ACCENT), egui::StrokeKind::Outside);
-        }
+    let p = ui.painter();
+    let lamp = pos2(r.left() + 7.0, r.center().y);
+    let lively = resp.hovered() || resp.has_focus();
+    if *on {
+        p.circle_filled(lamp, 4.5, ACCENT);
+    } else {
+        let ring = if lively { INK_DIM } else { OFF };
+        p.circle_stroke(lamp, 4.0, Stroke::new(1.0, ring));
+    }
+    let ink = if *on || lively { INK } else { INK_DIM };
+    let at = pos2(r.left() + 18.0, r.center().y - galley.size().y / 2.0);
+    p.galley(at, galley, ink);
+    if resp.has_focus() {
+        p.rect_stroke(r, 4.0, Stroke::new(1.0, ACCENT), egui::StrokeKind::Outside);
     }
     resp
 }
@@ -1366,10 +1364,8 @@ impl Shared {
                 );
             }
         }
-        if let Some(ms) = st.latency_ms {
-            item(ui, &format!("{ms:.1} ms"), false).on_hover_text(LATENCY_TIP);
-        } else if st.running {
-            item(ui, "tap ~54 ms", false).on_hover_text(TAP_LATENCY_TIP);
+        if let Some((text, tip)) = latency(st) {
+            item(ui, &text, false).on_hover_text(tip);
         }
         if st.underruns > 0 {
             item(ui, &format!("underruns {}", st.underruns), false).on_hover_text(
@@ -2149,12 +2145,12 @@ impl Shared {
                 egui::UiBuilder::new()
                     .id_salt(i)
                     .max_rect(rows)
-                    .layout(egui::Layout::top_down(egui::Align::Center)),
+                    .layout(egui::Layout::top_down_justified(egui::Align::Center)),
             );
             if !b.on {
                 ui.visuals_mut().override_text_color = Some(INK_DIM);
             }
-            let (n, width) = (i + 1, rows.width());
+            let n = i + 1;
             // never finer than the 0.1 Hz the value is rounded to, or an arrow key's step would round back
             let speed = (b.freq * 0.005).max(0.1);
             let freq = field(
@@ -2163,7 +2159,6 @@ impl Shared {
                 "Center or corner frequency (drag, or double-click to type)",
                 &mut b.freq,
                 eq::FREQ_MIN..=eq::freq_max(fs),
-                width,
                 |v| {
                     v.speed(speed)
                         .suffix(" Hz")
@@ -2180,7 +2175,6 @@ impl Shared {
                     "Boost or cut (-24 to +12 dB)",
                     &mut b.gain,
                     eq::GAIN_MIN..=eq::GAIN_MAX,
-                    width,
                     // one step is the 0.1 dB the value is rounded to, so an arrow key always moves it
                     |v| {
                         v.speed(0.1)
@@ -2195,7 +2189,7 @@ impl Shared {
                 gain
             } else {
                 ui.add_sized(
-                    [width, FIELD_H],
+                    [rows.width(), FIELD_H],
                     egui::Label::new(RichText::new("—").monospace().color(OFF)),
                 )
                 .on_hover_text("Pass filters have no gain")
@@ -2206,7 +2200,6 @@ impl Shared {
                 "Filter width: low = wide, high = narrow. Scrolling over the graph changes it too.",
                 &mut b.q,
                 eq::Q_MIN..=eq::Q_MAX,
-                width,
                 |v| v.speed(0.01).prefix("Q ").fixed_decimals(2),
             );
             if q.changed() {
@@ -2237,19 +2230,15 @@ fn field(
     tip: &str,
     value: &mut f64,
     range: std::ops::RangeInclusive<f64>,
-    width: f32,
     number: impl for<'a> FnOnce(egui::DragValue<'a>) -> egui::DragValue<'a>,
 ) -> egui::Response {
     let resp = ui
-        .add_sized(
-            [width, FIELD_H],
-            number(
-                // showing a value must not change it: a lower sample rate shrinks the range for a while
-                egui::DragValue::new(value)
-                    .range(range.clone())
-                    .clamp_existing_to_range(false),
-            ),
-        )
+        .add(number(
+            // showing a value must not change it: a lower sample rate shrinks the range for a while
+            egui::DragValue::new(value)
+                .range(range.clone())
+                .clamp_existing_to_range(false),
+        ))
         .on_hover_text(tip);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, ui.is_enabled(), name()));
     if resp.changed() {
@@ -2500,6 +2489,14 @@ fn engine_state(st: &Status, running: bool) -> (Color32, &'static str) {
         (true, true) => (OK, "Running"),
         (true, false) if !running => (OFF, "Stopped"),
         (true, false) => (WARN, "Inactive"),
+    }
+}
+
+/// The latency to show and its tip; None while nothing plays through the engine.
+fn latency(st: &Status) -> Option<(String, &'static str)> {
+    match st.latency_ms {
+        Some(ms) => Some((format!("{ms:.1} ms"), LATENCY_TIP)),
+        None => st.running.then(|| ("tap ~54 ms".into(), TAP_LATENCY_TIP)),
     }
 }
 
@@ -2836,11 +2833,7 @@ impl Shared {
                     };
                     parts.push((format!("{rate} Hz"), c));
                 }
-                match st.latency_ms {
-                    Some(ms) => parts.push((format!("{ms:.1} ms"), INK_DIM)),
-                    None if st.running => parts.push(("tap ~54 ms".into(), INK_DIM)),
-                    None => {}
-                }
+                parts.extend(latency(st).map(|(text, _)| (text, INK_DIM)));
                 if st.underruns > 0 {
                     parts.push((format!("underruns {}", st.underruns), INK_DIM));
                 }
@@ -3485,15 +3478,7 @@ mod tests {
         ctx.enable_accesskit();
         let mut gain = 3.0;
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            field(
-                ui,
-                || "Gain".into(),
-                "",
-                &mut gain,
-                -24.0..=12.0,
-                80.0,
-                |v| v,
-            );
+            field(ui, || "Gain".into(), "", &mut gain, -24.0..=12.0, |v| v);
         });
         // egui panics when texture uploads are dropped unseen
         out.textures_delta.clear();
@@ -3588,15 +3573,7 @@ mod tests {
                         ..Default::default()
                     };
                     let mut out = ctx.run_ui(input, |ui| {
-                        field(
-                            ui,
-                            || "Gain".into(),
-                            "",
-                            &mut gain,
-                            -24.0..=12.0,
-                            80.0,
-                            |v| v,
-                        );
+                        field(ui, || "Gain".into(), "", &mut gain, -24.0..=12.0, |v| v);
                     });
                     out.textures_delta.clear();
                 }
