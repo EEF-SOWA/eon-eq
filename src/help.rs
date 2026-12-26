@@ -38,7 +38,7 @@ pub const SECTIONS: &[(&str, &[&str])] = &[
             "With Low latency on (Settings) and EON EQ.driver installed, the driver is read directly, without the tap.",
             "It needs the Microphone permission (System Settings > Privacy & Security > Microphone). Without the driver, the tap is used.",
             "While the EQ runs, macOS shows EON EQ as the output; its volume and mute follow your real output.",
-            "An app set to a particular output (often a DAW) skips the EQ. To turn it off, untick Low latency.",
+            "An app set to a particular output (often a DAW) skips the EQ. To turn it off, switch Low latency off.",
         ],
     ),
     (

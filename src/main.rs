@@ -26,37 +26,41 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-// Cool slate surfaces; amber is the only accent, band hues share one lightness.
-const BG: Color32 = Color32::from_rgb(0x15, 0x16, 0x1a);
-const RAISED: Color32 = Color32::from_rgb(0x1f, 0x21, 0x27);
-const WELL: Color32 = Color32::from_rgb(0x0e, 0x0f, 0x12);
-const LINE: Color32 = Color32::from_rgb(0x2d, 0x30, 0x38);
-const INK: Color32 = Color32::from_rgb(0xec, 0xee, 0xf2);
-const INK_DIM: Color32 = Color32::from_rgb(0x9a, 0x9f, 0xac);
-const OFF: Color32 = Color32::from_rgb(0x5a, 0x5f, 0x6b);
-const ACCENT: Color32 = Color32::from_rgb(0xf0, 0xa4, 0x3a);
-const ACCENT_DIM: Color32 = Color32::from_rgb(0x4d, 0x38, 0x1b);
-const OK: Color32 = Color32::from_rgb(0x7f, 0xc4, 0x8c);
-const WARN: Color32 = Color32::from_rgb(0xe8, 0xc1, 0x4a);
-const ERR: Color32 = Color32::from_rgb(0xe5, 0x60, 0x4d);
-const ERR_DIM: Color32 = Color32::from_rgb(0x4a, 0x22, 0x1c);
+// Warm graphite faceplate, tuned in OKLCH around hue 70; amber is the only accent, band hues share one lightness.
+const BG: Color32 = Color32::from_rgb(0x19, 0x17, 0x14);
+const RAISED: Color32 = Color32::from_rgb(0x25, 0x22, 0x1f);
+const HOVER: Color32 = Color32::from_rgb(0x30, 0x2d, 0x2a);
+const PRESS: Color32 = Color32::from_rgb(0x3e, 0x3a, 0x36);
+const WELL: Color32 = Color32::from_rgb(0x0e, 0x0c, 0x0a);
+const LINE: Color32 = Color32::from_rgb(0x37, 0x33, 0x30);
+const INK: Color32 = Color32::from_rgb(0xeb, 0xe7, 0xdf);
+const INK_DIM: Color32 = Color32::from_rgb(0xa2, 0x9e, 0x96);
+const OFF: Color32 = Color32::from_rgb(0x67, 0x63, 0x5d);
+const ACCENT: Color32 = Color32::from_rgb(0xf5, 0xae, 0x39);
+const ACCENT_DIM: Color32 = Color32::from_rgb(0x52, 0x37, 0x09);
+const OK: Color32 = Color32::from_rgb(0x7c, 0xcd, 0x8e);
+const WARN: Color32 = Color32::from_rgb(0xe9, 0xd2, 0x5b);
+const ERR: Color32 = Color32::from_rgb(0xf3, 0x63, 0x56);
+const ERR_DIM: Color32 = Color32::from_rgb(0x4c, 0x1d, 0x19);
 const PALETTE: [Color32; 8] = [
-    Color32::from_rgb(0xe8, 0x80, 0x6f),
-    Color32::from_rgb(0xde, 0xa5, 0x5a),
-    Color32::from_rgb(0xb9, 0xbf, 0x5e),
-    Color32::from_rgb(0x73, 0xc4, 0x8f),
-    Color32::from_rgb(0x56, 0xc1, 0xc2),
-    Color32::from_rgb(0x6f, 0xb0, 0xea),
-    Color32::from_rgb(0xa5, 0x9c, 0xf0),
-    Color32::from_rgb(0xd4, 0x8f, 0xd6),
+    Color32::from_rgb(0xf5, 0x96, 0x96),
+    Color32::from_rgb(0xed, 0xa0, 0x6a),
+    Color32::from_rgb(0xc5, 0xb6, 0x5a),
+    Color32::from_rgb(0x84, 0xc8, 0x86),
+    Color32::from_rgb(0x44, 0xcb, 0xc4),
+    Color32::from_rgb(0x6a, 0xbe, 0xf6),
+    Color32::from_rgb(0xad, 0xaa, 0xfb),
+    Color32::from_rgb(0xde, 0x99, 0xd7),
 ];
 /// The graphs show ±15 dB.
 const DB_RANGE: f64 = 15.0;
 const GRAB_PX: f32 = 14.0;
 const BAND_NUMBERS: [&str; eq::N_BANDS] = ["1", "2", "3", "4", "5", "6", "7", "8"];
 
-const METER_HEAD: f32 = 18.0;
-const METER_FOOT: f32 = 30.0;
+const METER_HEAD: f32 = 38.0;
+const METER_FOOT: f32 = 18.0;
+/// Height of the band strip under the graph.
+const STRIP_H: f32 = 104.0;
 const HOLD_S: f32 = 2.0;
 const DECAY_DB_S: f32 = 15.0;
 // meter bars fall 20 dB in 0.3 s (exponential in amplitude): fast enough to follow music, slow enough to stay smooth
@@ -196,11 +200,12 @@ fn mono(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
 }
 
+/// A small legend in capitals, like the print on a faceplate.
 fn cap(text: &str) -> RichText {
     RichText::new(text)
-        .font(strong(11.5))
+        .font(strong(10.5))
         .color(INK_DIM)
-        .extra_letter_spacing(0.8)
+        .extra_letter_spacing(1.0)
 }
 
 /// Label of the main Start, Stop, EQ and Mute buttons.
@@ -237,12 +242,52 @@ fn mute_button(mute: bool, size: Vec2) -> egui::Button<'static> {
     .min_size(size)
 }
 
-/// The raised surface that groups controls.
-fn card() -> Frame {
-    Frame::new()
-        .fill(RAISED)
-        .corner_radius(8)
-        .inner_margin(Margin::same(10))
+/// Controls in `ui` show no frame until hovered, so the toolbar and the band strip stay quiet around the graph.
+fn quiet(ui: &mut egui::Ui) {
+    let w = &mut ui.visuals_mut().widgets;
+    w.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    w.inactive.bg_fill = Color32::TRANSPARENT;
+    w.inactive.bg_stroke = Stroke::NONE;
+}
+
+/// A lamp and its word: lit when on, a hollow ring when off. `changed()` after a click.
+fn switch(ui: &mut egui::Ui, on: &mut bool, text: impl Into<egui::WidgetText>) -> egui::Response {
+    let galley = text.into().into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Body,
+    );
+    let size = Vec2::new(
+        22.0 + galley.size().x,
+        ui.spacing().interact_size.y.max(galley.size().y),
+    );
+    let (r, mut resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *on, galley.text())
+    });
+    if ui.is_rect_visible(r) {
+        let p = ui.painter();
+        let lamp = pos2(r.left() + 7.0, r.center().y);
+        let lively = resp.hovered() || resp.has_focus();
+        if *on {
+            p.circle_filled(lamp, 4.5, ACCENT);
+        } else {
+            let ring = if lively { INK_DIM } else { OFF };
+            p.circle_stroke(lamp, 4.0, Stroke::new(1.0, ring));
+        }
+        let ink = if *on || lively { INK } else { INK_DIM };
+        let at = pos2(r.left() + 18.0, r.center().y - galley.size().y / 2.0);
+        p.galley(at, galley, ink);
+        if resp.has_focus() {
+            p.rect_stroke(r, 4.0, Stroke::new(1.0, ACCENT), egui::StrokeKind::Outside);
+        }
+    }
+    resp
 }
 
 fn theme(ctx: &egui::Context) {
@@ -284,9 +329,9 @@ fn theme(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
     ctx.style_mut_of(egui::Theme::Dark, |st| {
         st.text_styles = [
-            (TextStyle::Heading, strong(17.0)),
-            (TextStyle::Body, FontId::proportional(13.5)),
-            (TextStyle::Button, FontId::proportional(13.5)),
+            (TextStyle::Heading, strong(16.0)),
+            (TextStyle::Body, FontId::proportional(13.0)),
+            (TextStyle::Button, FontId::proportional(13.0)),
             (TextStyle::Small, FontId::proportional(11.5)),
             (TextStyle::Monospace, mono(12.0)),
         ]
@@ -295,7 +340,7 @@ fn theme(ctx: &egui::Context) {
         st.spacing.item_spacing = Vec2::new(8.0, 6.0);
         st.spacing.button_padding = Vec2::new(9.0, 4.0);
         st.spacing.interact_size.y = 24.0;
-        // never pop tooltips mid-drag on the graph handles or the fader
+        // never pop tooltips mid-drag on the graph handles or a number
         st.interaction.tooltip_delay = 0.45;
         st.interaction.show_tooltips_only_when_still = true;
 
@@ -303,8 +348,8 @@ fn theme(ctx: &egui::Context) {
         v.panel_fill = BG;
         v.window_fill = RAISED;
         v.window_stroke = Stroke::new(1.0, LINE);
-        v.window_corner_radius = CornerRadius::same(10);
-        v.menu_corner_radius = CornerRadius::same(8);
+        v.window_corner_radius = CornerRadius::same(8);
+        v.menu_corner_radius = CornerRadius::same(6);
         v.extreme_bg_color = WELL;
         v.faint_bg_color = RAISED;
         v.weak_text_color = Some(INK_DIM);
@@ -313,21 +358,19 @@ fn theme(ctx: &egui::Context) {
         v.error_fg_color = ERR;
         v.selection.bg_fill = ACCENT_DIM;
         v.selection.stroke = Stroke::new(1.0, ACCENT);
-        v.slider_trailing_fill = true;
-        v.handle_shape = egui::style::HandleShape::Circle;
         let w = &mut v.widgets;
         for (wv, fill, edge) in [
             (&mut w.noninteractive, RAISED, LINE),
-            (&mut w.inactive, Color32::from_rgb(0x2a, 0x2d, 0x35), LINE),
-            (&mut w.hovered, Color32::from_rgb(0x35, 0x39, 0x43), INK_DIM),
-            (&mut w.active, Color32::from_rgb(0x40, 0x45, 0x51), ACCENT),
-            (&mut w.open, Color32::from_rgb(0x2a, 0x2d, 0x35), ACCENT),
+            (&mut w.inactive, RAISED, LINE),
+            (&mut w.hovered, HOVER, OFF),
+            (&mut w.active, PRESS, ACCENT),
+            (&mut w.open, HOVER, ACCENT),
         ] {
             wv.bg_fill = fill;
             wv.weak_bg_fill = fill;
             wv.bg_stroke = Stroke::new(1.0, edge);
             wv.fg_stroke = Stroke::new(1.0, INK);
-            wv.corner_radius = CornerRadius::same(6);
+            wv.corner_radius = CornerRadius::same(4);
             wv.expansion = 0.0;
         }
     });
@@ -784,7 +827,12 @@ impl Shared {
             .values_mut()
             .for_each(|p| eq::fit_bands(&mut p.bands));
         let engine = Engine::start(s.mute, s.exclude_call_apps);
-        // the editor below the graph starts on a band that's in use
+        Shared::with(s, note, save_blocked, Some(engine))
+    }
+
+    /// The UI state for settings `s`; tests pass no engine.
+    fn with(s: Settings, note: String, save_blocked: bool, engine: Option<Engine>) -> Shared {
+        // the band whose own curve the graph shows starts on one that's in use
         let selected = s.bands.iter().position(|b| b.on);
         // DEFAULT_OUTPUT_CHANGED stays set: the first tick then follows what changed while the app was closed, before
         // autostart opens the saved output at the saved rate
@@ -793,7 +841,7 @@ impl Shared {
             new_preset: s.preset.clone(),
             history: History::new(&s),
             s,
-            engine: Some(engine),
+            engine,
             running: false,
             dirty_eq: None,
             dirty_save: None,
@@ -895,7 +943,7 @@ impl Shared {
         }
     }
 
-    /// Marks the config changed; it's sent at most every 100 ms so slider drags don't flood the engine.
+    /// Marks the config changed; it's sent at most every 100 ms so drags don't flood the engine.
     fn touch(&mut self) {
         self.dirty_eq.get_or_insert(Instant::now());
         self.save_soon();
@@ -1237,74 +1285,30 @@ impl Shared {
 
     fn header(&mut self, ui: &mut egui::Ui, st: &Status) {
         ui.horizontal(|ui| {
-            let (lamp, state) = engine_state(st, self.running);
-            let state_tip = "Engine status: grey while starting or stopped, green when running. \
-                             After you start processing, device errors are retried, and a device \
-                             sample-rate change is followed.";
-            let (r, lamp_resp) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-            lamp_resp.on_hover_text(state_tip);
-            ui.painter().circle_filled(r.center(), 4.0, lamp);
-            ui.label(RichText::new(state).font(strong(16.0)))
-                .on_hover_text(state_tip);
-            // only the rate mismatch warns here
-            let mut rate_warn = false;
-            if st.connected {
-                let mut first = true;
-                let mut item = |ui: &mut egui::Ui, text: &str, warn: bool| {
-                    if !std::mem::take(&mut first) {
-                        // with item spacing, about the three monospace spaces the joined string used
-                        ui.add_space(14.0);
-                    }
-                    let color = if warn { WARN } else { INK_DIM };
-                    ui.label(RichText::new(text).monospace().color(color))
-                };
-                let configured = self.s.samplerate;
-                // tips that quote live values are only formatted while shown
-                if let Some(rate) = st.capture_rate {
-                    if rate_mismatch(rate, configured) {
-                        rate_warn = true;
-                        item(ui, &format!("{rate} Hz ≠ {configured} Hz"), true).on_hover_ui(|ui| {
-                            ui.label(format!(
-                                "The output runs at {rate} Hz but the configured rate is {configured} Hz. \
-                                 The EQ follows the output; pick {rate} Hz as Sample rate, or turn on Follow \
-                                 macOS default output."
-                            ));
-                        });
-                    } else {
-                        item(ui, &format!("{rate} Hz"), false).on_hover_text(
-                            "The rate the output runs at; should match the configured sample rate",
-                        );
-                    }
-                }
-                item(ui, self.usage.line(), false).on_hover_text(USAGE_TIP);
-                if st.underruns > 0 {
-                    item(ui, &format!("underruns {}", st.underruns), false).on_hover_text(
-                        "IO cycles missed since the engine started. If rising, increase Buffer (chunksize).",
-                    );
-                }
-            }
-            if rate_warn {
-                self.help_button(ui);
-            }
+            // the buttons take their room first, so a long status line is cut short instead of running under them
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let size = Vec2::new(86.0, 30.0);
+                let size = Vec2::new(84.0, 28.0);
                 let start = egui::Button::new(big("Start", BG)).fill(ACCENT);
                 let stop = egui::Button::new(big("Stop", INK));
                 self.start_stop(ui, st, start.min_size(size), stop.min_size(size));
                 if ui
-                    .add(eq_button(self.s.bypass, Vec2::new(104.0, 30.0)))
+                    .add(eq_button(self.s.bypass, Vec2::new(104.0, 28.0)))
                     .on_hover_text(EQ_TIP)
                     .clicked()
                 {
                     self.toggle_bypass();
                 }
                 if ui
-                    .add(egui::Button::new("Settings").min_size(Vec2::new(0.0, 30.0)))
+                    .add(egui::Button::new("Settings").min_size(Vec2::new(0.0, 28.0)))
                     .on_hover_text("Output, sample rate, buffer and startup")
                     .clicked()
                 {
                     self.show_settings = !self.show_settings;
                 }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    self.status_line(ui, st);
+                });
             });
         });
         if let Some(e) = engine_error(st) {
@@ -1317,6 +1321,52 @@ impl Shared {
         if let Some(hint) = self.virtual_output_hint() {
             ui.colored_label(WARN, hint);
         }
+    }
+
+    /// Engine lamp and state, then the output rate, the usage line and the underrun count.
+    fn status_line(&mut self, ui: &mut egui::Ui, st: &Status) {
+        let (lamp, state) = engine_state(st, self.running);
+        let state_tip = "Engine status: grey while starting or stopped, green when running. \
+                         After you start processing, device errors are retried, and a device \
+                         sample-rate change is followed.";
+        let (r, lamp_resp) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+        lamp_resp.on_hover_text(state_tip);
+        ui.painter().circle_filled(r.center(), 4.5, lamp);
+        ui.label(RichText::new(state).font(strong(16.0)).color(INK))
+            .on_hover_text(state_tip);
+        if !st.connected {
+            return;
+        }
+        let item = |ui: &mut egui::Ui, text: &str, warn: bool| {
+            ui.add_space(6.0);
+            let color = if warn { WARN } else { INK_DIM };
+            ui.label(RichText::new(text).monospace().color(color))
+        };
+        let configured = self.s.samplerate;
+        // tips that quote live values are only formatted while shown
+        if let Some(rate) = st.capture_rate {
+            // only the rate mismatch warns here
+            if rate_mismatch(rate, configured) {
+                item(ui, &format!("{rate} Hz ≠ {configured} Hz"), true).on_hover_ui(|ui| {
+                    ui.label(format!(
+                        "The output runs at {rate} Hz but the configured rate is {configured} Hz. \
+                         The EQ follows the output; pick {rate} Hz as Sample rate, or turn on Follow \
+                         macOS default output."
+                    ));
+                });
+                self.help_button(ui);
+            } else {
+                item(ui, &format!("{rate} Hz"), false).on_hover_text(
+                    "The rate the output runs at; should match the configured sample rate",
+                );
+            }
+        }
+        if st.underruns > 0 {
+            item(ui, &format!("underruns {}", st.underruns), false).on_hover_text(
+                "IO cycles missed since the engine started. If rising, increase Buffer (chunksize).",
+            );
+        }
+        item(ui, self.usage.line(), false).on_hover_text(USAGE_TIP);
     }
 
     /// Shows `stop` while processing, else `start`, greyed out with the reason while it can't run.
@@ -1364,9 +1414,10 @@ impl Shared {
         }
     }
 
-    /// Right-hand channel strip: in/out meters, preamp, clip counter, mute. Returns true if the preamp changed.
+    /// Right-hand output section: in/out meters, preamp, mute, clip counter. Returns true if the preamp changed.
     fn io_strip(&mut self, ui: &mut egui::Ui, st: &Status) -> bool {
-        let h = (ui.available_height() - 158.0).max(120.0);
+        // what the preamp rows, Mute and the clip counter need below the meters
+        let h = (ui.available_height() - 176.0).max(120.0);
         meters(
             ui,
             h,
@@ -1376,13 +1427,10 @@ impl Shared {
             ],
             self.readout,
         );
-        let changed = card()
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                self.preamp(ui)
-            })
-            .inner;
-        let b = mute_button(self.s.mute, Vec2::new(ui.available_width(), 32.0));
+        ui.separator();
+        let changed = self.preamp(ui);
+        ui.add_space(2.0);
+        let b = mute_button(self.s.mute, Vec2::new(ui.available_width(), 30.0));
         let muted = ui
             .vertical_centered_justified(|ui| ui.add(b).on_hover_text(MUTE_TIP).clicked())
             .inner;
@@ -1398,17 +1446,11 @@ impl Shared {
         let mut changed = false;
         let curves = self.curves.get(&self.s);
         let (pre, limiter) = (curves.pre, curves.limiting && !self.s.bypass);
-        let name = ui.label(cap("Preamp")).id;
         ui.horizontal(|ui| {
-            changed |= ui
-                .checkbox(&mut self.s.auto_preamp, "Auto")
-                .on_hover_text(
-                    "Turn everything down by the largest EQ boost, so the limiter has little to do",
-                )
-                .changed();
+            let name = ui.label(cap("PREAMP")).id;
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.s.auto_preamp {
-                    ui.label(RichText::new(format!("{pre:.1} dB")).monospace());
+                    ui.label(RichText::new(format!("{pre:.1} dB")).monospace().color(INK));
                 } else {
                     changed |= ui
                         .add(
@@ -1423,6 +1465,11 @@ impl Shared {
                 }
             });
         });
+        changed |= switch(ui, &mut self.s.auto_preamp, "Auto")
+            .on_hover_text(
+                "Turn everything down by the largest EQ boost, so the limiter has little to do",
+            )
+            .changed();
         let (text, color, tip) = if !self.s.limiter {
             (
                 "Limiter off",
@@ -1439,15 +1486,11 @@ impl Shared {
         } else {
             (
                 "Limiter ready",
-                INK_DIM,
+                INK,
                 "The preamp covers the EQ's boost, so only a rare peak of a loud song is turned down.",
             )
         };
-        changed |= ui
-            .checkbox(
-                &mut self.s.limiter,
-                RichText::new(text).small().color(color),
-            )
+        changed |= switch(ui, &mut self.s.limiter, RichText::new(text).color(color))
             .on_hover_text(tip)
             .changed();
         changed
@@ -1487,98 +1530,141 @@ impl Shared {
     fn setup(&mut self, ui: &mut egui::Ui, st: &Status) -> bool {
         let mut changed = false;
         let mut picked = false;
-        egui::Grid::new("dev").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                    ui.label("Input");
-                    ui.horizontal(|ui| {
-                        ui.label(if st.running { "System audio (active)" } else { "System audio (off)" })
-                            .on_hover_text("Every app's audio, from the process tap or from EON EQ.driver with Low latency");
-                        if ui.button("Rescan").on_hover_text("Refresh the output list").clicked() {
-                            self.send(Cmd::RefreshDevices);
-                        }
-                    });
-                    ui.end_row();
-                    ui.label("Output (speakers/DAC)");
-                    picked = device_combo(ui, "pb", &mut self.s.playback, &st.playback_devices, 240.0, "Real output that plays the EQ'd audio (speakers, headphones or DAC); also becomes the macOS output");
-                    ui.end_row();
-                    ui.label("Sample rate");
-                    egui::ComboBox::from_id_salt("sr")
-                        .selected_text(self.s.samplerate.to_string())
-                        .show_ui(ui, |ui| {
-                            for r in [44100, 48000, 88200, 96000] {
-                                changed |= ui.selectable_value(&mut self.s.samplerate, r, r.to_string()).changed();
-                            }
-                        })
-                        .response
-                        .on_hover_text("Processing rate; follows the output device when you pick it or with Follow macOS default output");
-                    ui.end_row();
-                    ui.label("Buffer (chunksize)");
-                    egui::ComboBox::from_id_salt("cs")
-                        .selected_text(self.s.chunksize.to_string())
-                        .show_ui(ui, |ui| {
-                            for c in CHUNKSIZES {
-                                changed |= ui.selectable_value(&mut self.s.chunksize, c, c.to_string()).changed();
-                            }
-                        })
-                        .response
-                        .on_hover_text("IO buffer in frames; smaller means lower latency. Raise it if underruns occur.");
-                    ui.end_row();
+        ui.label(cap("AUDIO"));
+        egui::Grid::new("dev")
+            .num_columns(2)
+            .spacing([16.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Input");
+                ui.horizontal(|ui| {
+                    let input = if st.running {
+                        "System audio (active)"
+                    } else {
+                        "System audio (off)"
+                    };
+                    ui.label(input).on_hover_text(
+                        "Every app's audio, from the process tap or from EON EQ.driver with Low latency",
+                    );
+                    if ui
+                        .button("Rescan")
+                        .on_hover_text("Refresh the output list")
+                        .clicked()
+                    {
+                        self.send(Cmd::RefreshDevices);
+                    }
                 });
-        let follow = ui
-            .checkbox(
-                &mut self.s.follow_default_output,
-                "Follow macOS default output",
-            )
-            .on_hover_text(
-                "Output and sample rate track the macOS default output (checked every 2 s).",
-            )
-            .changed();
+                ui.end_row();
+                ui.label("Output (speakers/DAC)");
+                picked = device_combo(
+                    ui,
+                    "pb",
+                    &mut self.s.playback,
+                    &st.playback_devices,
+                    240.0,
+                    "Real output that plays the EQ'd audio (speakers, headphones or DAC); also becomes the macOS \
+                     output",
+                );
+                ui.end_row();
+                ui.label("Sample rate");
+                egui::ComboBox::from_id_salt("sr")
+                    .width(240.0)
+                    .selected_text(format!("{} Hz", self.s.samplerate))
+                    .show_ui(ui, |ui| {
+                        for r in [44100, 48000, 88200, 96000] {
+                            changed |= ui
+                                .selectable_value(&mut self.s.samplerate, r, format!("{r} Hz"))
+                                .changed();
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "Processing rate; follows the output device when you pick it or with Follow macOS default \
+                         output",
+                    );
+                ui.end_row();
+                ui.label("Buffer (chunksize)");
+                egui::ComboBox::from_id_salt("cs")
+                    .width(240.0)
+                    .selected_text(format!("{} frames", self.s.chunksize))
+                    .show_ui(ui, |ui| {
+                        for c in CHUNKSIZES {
+                            changed |= ui
+                                .selectable_value(&mut self.s.chunksize, c, format!("{c} frames"))
+                                .changed();
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "IO buffer in frames; smaller means lower latency. Raise it if underruns occur.",
+                    );
+                ui.end_row();
+            });
+        ui.add_space(8.0);
+        ui.label(cap("ROUTING"));
+        let follow = switch(
+            ui,
+            &mut self.s.follow_default_output,
+            "Follow macOS default output",
+        )
+        .on_hover_text("Output and sample rate track the macOS default output (checked every 2 s).")
+        .changed();
         if follow {
             // take the rate it has now, too
             self.last_default_rate = None;
             changed = true;
         }
-        if ui
-            .checkbox(
-                &mut self.s.exclude_call_apps,
-                "Exclude call apps (FaceTime, Zoom, KakaoTalk...)",
-            )
-            .on_hover_text(
-                "Call audio skips the EQ and plays directly, so echo cancellation keeps working. \
-                 With Low latency on, EON EQ switches to the tap while a call app uses the microphone, \
-                 and back afterwards.",
-            )
-            .changed()
+        if switch(
+            ui,
+            &mut self.s.exclude_call_apps,
+            "Exclude call apps (FaceTime, Zoom, KakaoTalk...)",
+        )
+        .on_hover_text(
+            "Call audio skips the EQ and plays directly, so echo cancellation keeps working. \
+             With Low latency on, EON EQ switches to the tap while a call app uses the microphone, \
+             and back afterwards.",
+        )
+        .changed()
         {
             self.send(Cmd::SetExcludeCallApps(self.s.exclude_call_apps));
             self.save_soon();
         }
-        changed |= ui
-            .checkbox(&mut self.s.low_latency, "Low latency (needs EON EQ.driver)")
+        ui.horizontal(|ui| {
+            changed |= switch(
+                ui,
+                &mut self.s.low_latency,
+                "Low latency (needs EON EQ.driver)",
+            )
             .on_hover_text(
                 "macOS plays into a virtual output that EON EQ reads directly: about 12 ms instead of 54. \
                  Apps set to a particular output skip the EQ. With Exclude call apps on, EON EQ switches to the tap \
                  while a call app uses the microphone, and back afterwards; otherwise call apps go through the EQ too.",
             )
             .changed();
-        if !st.low_latency.is_empty() {
-            ui.label(cap(st.low_latency));
-        }
-        changed |= ui
-            .checkbox(&mut self.s.autostart, "Start processing when the app opens")
-            .on_hover_text("Start processing at launch once Audio Capture is granted.")
-            .changed();
-        changed |= ui
-            .checkbox(&mut self.s.start_hidden, "Start hidden in menu bar")
+            if !st.low_latency.is_empty() {
+                ui.label(RichText::new(st.low_latency).small().color(INK_DIM));
+            }
+        });
+        ui.add_space(8.0);
+        ui.label(cap("STARTUP"));
+        changed |= switch(
+            ui,
+            &mut self.s.autostart,
+            "Start processing when the app opens",
+        )
+        .on_hover_text("Start processing at launch once Audio Capture is granted.")
+        .changed();
+        changed |= switch(ui, &mut self.s.start_hidden, "Start hidden in menu bar")
             .on_hover_text("Open in the menu bar without showing this window.")
             .changed();
+        ui.add_space(8.0);
         ui.label(
-                    RichText::new(
-                        "System audio comes from a Core Audio Process Tap (macOS 14.2+), or from EON EQ.driver. \
-                         Grant Audio Capture once; after Stop or Quit audio plays directly again.",
-                    )
-                    .small()
-                    .weak(),
-                );
+            RichText::new(
+                "System audio comes from a Core Audio Process Tap (macOS 14.2+), or from EON EQ.driver. \
+                 Grant Audio Capture once; after Stop or Quit audio plays directly again.",
+            )
+            .small()
+            .weak(),
+        );
         if picked {
             self.pick_output();
         }
@@ -1596,6 +1682,7 @@ impl Shared {
                 (n, true) => format!("{n} *"),
                 (n, false) => n.to_string(),
             };
+            ui.label(cap("PRESET"));
             ui.add_enabled_ui(!self.s.presets.is_empty(), |ui| {
                 egui::ComboBox::from_id_salt("preset")
                     .width(200.0)
@@ -1611,12 +1698,16 @@ impl Shared {
                     .response
                     .on_hover_text("Switch saved EQ curves; '*' marks unsaved changes");
             });
-            egui::containers::menu::MenuButton::new("Save preset")
+            // the preset is the one framed control here
+            quiet(ui);
+            egui::containers::menu::MenuButton::new("Save")
                 .config(
                     egui::containers::menu::MenuConfig::new()
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
                 )
-                .ui(ui, |ui| self.save_preset(ui));
+                .ui(ui, |ui| self.save_preset(ui))
+                .0
+                .on_hover_text("Save the current EQ as a preset");
             for (redo, label, tip) in [
                 (false, "Undo", "Take back the last EQ change (Cmd+Z)"),
                 (true, "Redo", "Put the EQ change back (Shift+Cmd+Z)"),
@@ -1636,12 +1727,10 @@ impl Shared {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.menu_button("More", |ui| changed |= self.more_menu(ui));
-                if ui
-                    .add(egui::Button::selectable(self.s.analyzer, "Analyzer"))
+                if switch(ui, &mut self.s.analyzer, "Analyzer")
                     .on_hover_text(ANALYZER_TIP)
-                    .clicked()
+                    .changed()
                 {
-                    self.s.analyzer = !self.s.analyzer;
                     self.save_soon();
                 }
             });
@@ -1649,7 +1738,7 @@ impl Shared {
         changed
     }
 
-    /// Name field and button under Save preset; the loaded preset's name is filled in, so saving again updates it.
+    /// Name field and button under Save; the loaded preset's name is filled in, so saving again updates it.
     fn save_preset(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.add(
@@ -1737,11 +1826,11 @@ impl Shared {
 
         let well = Frame::new()
             .fill(WELL)
-            .corner_radius(8)
+            .corner_radius(6)
             .inner_margin(Margin {
                 left: 6,
                 right: 16,
-                top: 6,
+                top: 8,
                 bottom: 6,
             });
         well.show(ui, |ui| {
@@ -1904,23 +1993,17 @@ impl Shared {
                 let Some(p) = handle(b) else {
                     continue;
                 };
-                let c = if b.on { band_color(i) } else { INK_DIM };
-                let radius = if selected == Some(i) { 9.0 } else { 6.0 };
-                // hollow = band off
-                if b.on {
-                    painter.circle_filled(p, radius + 2.0, WELL);
-                    painter.circle_filled(p, radius, c);
+                let radius = if selected == Some(i) { 10.0 } else { 8.0 };
+                // the number rides in the dot, so neighbours never cover each other's label; hollow = band off
+                painter.circle_filled(p, radius + 2.0, WELL);
+                let ink = if b.on {
+                    painter.circle_filled(p, radius, band_color(i));
+                    WELL
                 } else {
-                    painter.circle_stroke(p, radius, Stroke::new(1.0, c));
-                }
-                // fixed pixel gap, so labels clear the dots on a short graph
-                painter.text(
-                    p - Vec2::new(0.0, 15.0),
-                    Align2::CENTER_CENTER,
-                    BAND_NUMBERS[i],
-                    mono(11.5),
-                    c,
-                );
+                    painter.circle_stroke(p, radius, Stroke::new(1.0, INK_DIM));
+                    INK_DIM
+                };
+                painter.text(p, Align2::CENTER_CENTER, BAND_NUMBERS[i], strong(12.0), ink);
             }
             if let Some(p) = resp.hover_pos() {
                 painter.text(
@@ -1939,226 +2022,261 @@ impl Shared {
         changed
     }
 
-    /// One chip per band: click selects it for the editor below, its number switches it. Returns true if the EQ changed.
-    fn band_chips(&mut self, ui: &mut egui::Ui) -> bool {
-        const GAP: f32 = 6.0;
-        let mut changed = false;
-        let n = eq::N_BANDS as f32;
-        let size = Vec2::new((ui.available_width() - GAP * (n - 1.0)) / n, 64.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = GAP;
-            for (i, b) in self.s.bands.iter_mut().enumerate() {
-                let (r, resp) = ui.allocate_exact_size(size, Sense::click());
-                let dot = r.left_top() + Vec2::splat(18.0);
-                let switch = ui
-                    .interact(
-                        Rect::from_center_size(dot, Vec2::splat(28.0)),
-                        resp.id.with("on"),
-                        Sense::click(),
-                    )
-                    .on_hover_text("Switch this band on or off");
-                let name = format!("Band {} {}", i + 1, b.kind.label());
-                switch.widget_info(|| {
-                    egui::WidgetInfo::selected(egui::Role::CheckBox, true, b.on, &name)
-                });
-                let selected = self.selected == Some(i);
-                resp.widget_info(|| {
-                    egui::WidgetInfo::selected(egui::Role::Button, true, selected, &name)
-                });
-                if switch.clicked() {
-                    b.on = !b.on;
-                    changed = true;
-                }
-                if switch.clicked() || resp.clicked() {
-                    self.selected = Some(i);
-                }
-
-                let color = band_color(i);
-                let p = ui.painter();
-                let fill = if resp.hovered() || switch.hovered() {
-                    Color32::from_rgb(0x2a, 0x2d, 0x35)
-                } else {
-                    RAISED
-                };
-                p.rect_filled(r, 8.0, fill);
-                if self.selected == Some(i) {
-                    p.rect_stroke(r, 8.0, Stroke::new(1.5, color), egui::StrokeKind::Inside);
-                }
-                // hollow = band off, as on the graph
-                let num = if b.on {
-                    p.circle_filled(dot, 9.5, color);
-                    BG
-                } else {
-                    p.circle_stroke(dot, 9.0, Stroke::new(1.0, OFF));
-                    INK_DIM
-                };
-                p.text(
-                    dot,
-                    Align2::CENTER_CENTER,
-                    BAND_NUMBERS[i],
-                    strong(13.0),
-                    num,
-                );
-                let ink = if b.on { INK } else { INK_DIM };
-                let glyph =
-                    Rect::from_center_size(pos2(r.right() - 24.0, dot.y), Vec2::new(28.0, 14.0));
-                p.add(kind_glyph(b, glyph, if b.on { color } else { OFF }));
-                let line = |y: f32, text: String, ink: Color32| {
-                    let at = pos2(r.left() + 9.0, r.top() + y);
-                    p.text(at, Align2::LEFT_CENTER, text, mono(11.5), ink);
-                };
-                line(38.0, format!("{} Hz", freq_text(b.freq)), ink);
-                if b.kind.has_gain() {
-                    line(53.0, format!("{:+.1} dB", b.gain), INK_DIM);
-                } else {
-                    line(53.0, format!("Q {:.2}", b.q), INK_DIM);
-                }
-            }
-        });
-        changed
-    }
-
-    /// Filter type, frequency, gain and Q of the selected band. Returns true if the EQ changed.
-    fn band_editor(&mut self, ui: &mut egui::Ui) -> bool {
+    /// One column per band: the numbered lamp switches it, the glyph picks its filter type, and frequency, gain and Q
+    /// are edited in place. Returns true if the EQ changed.
+    fn band_strip(&mut self, ui: &mut egui::Ui) -> bool {
         let fs = self.s.samplerate as f64;
-        let selected = self.selected;
-        let bands = &mut self.s.bands;
         let mut changed = false;
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.set_height(56.0);
-            let Some(i) = selected else {
-                ui.centered_and_justified(|ui| {
-                    ui.label(
-                        RichText::new("Click a band to edit it, or drag its dot on the graph")
-                            .color(INK_DIM),
-                    );
-                });
-                return;
-            };
-            let b = &mut bands[i];
-            ui.columns(4, |c| {
-                let ui = &mut c[0];
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("Band {}", i + 1))
-                            .font(strong(15.0))
-                            .color(band_color(i)),
-                    );
-                    changed |= ui
-                        .checkbox(&mut b.on, "On")
-                        .on_hover_text("Off bands are left out of the engine config")
-                        .changed();
-                });
-                egui::ComboBox::from_id_salt("kind")
-                    .width(ui.available_width())
-                    .selected_text(b.kind.label())
-                    .show_ui(ui, |ui| {
-                        for k in Kind::ALL {
-                            changed |= ui
-                                .selectable_value(&mut b.kind, k, k.label())
-                                .on_hover_text(kind_tooltip(k))
-                                .changed();
-                        }
-                    })
-                    .response
-                    .on_hover_text(kind_tooltip(b.kind));
+        let (strip, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), STRIP_H), Sense::hover());
+        let w = strip.width() / eq::N_BANDS as f32;
+        let p = ui.painter().clone();
+        // styled once for all the numbers: no frame until hovered, units in the digits' own face, and rows short
+        // enough for three in a column
+        let numbers = &mut ui.new_child(egui::UiBuilder::new().max_rect(strip));
+        quiet(numbers);
+        numbers.style_mut().override_font_id = Some(mono(12.0));
+        let sp = numbers.spacing_mut();
+        (sp.item_spacing.y, sp.button_padding, sp.interact_size.y) =
+            (0.0, Vec2::new(2.0, 2.0), FIELD_H);
+        for (i, b) in self.s.bands.iter_mut().enumerate() {
+            let col = Rect::from_min_size(
+                strip.min + Vec2::new(i as f32 * w, 0.0),
+                Vec2::new(w, STRIP_H),
+            );
+            let id = ui.scope_id().with(("band", i));
+            let resp = ui.interact(col, id, Sense::click());
+            let lamp = col.left_top() + Vec2::new(17.0, 21.0);
+            let switch = ui
+                .interact(
+                    Rect::from_center_size(lamp, Vec2::splat(26.0)),
+                    id.with("on"),
+                    Sense::click(),
+                )
+                .on_hover_text("Switch this band on or off");
+            // starts right of the lamp even in a column that zoom made narrow
+            let glyph = Rect::from_x_y_ranges(
+                (col.right() - 44.0).max(col.left() + 32.0)..=col.right() - 6.0,
+                lamp.y - 12.0..=lamp.y + 12.0,
+            );
+            let kind = ui
+                .interact(glyph, id.with("kind"), Sense::click())
+                .on_hover_text(kind_tooltip(b.kind));
+            let selected = self.selected == Some(i);
+            resp.widget_info(|| {
+                let name = format!("Band {}", i + 1);
+                egui::WidgetInfo::selected(egui::Role::Button, true, selected, name)
+            });
+            switch.widget_info(|| {
+                let name = format!("Band {} on", i + 1);
+                egui::WidgetInfo::selected(egui::Role::CheckBox, true, b.on, name)
+            });
+            kind.widget_info(|| {
+                let name = format!("Band {} filter type: {}", i + 1, b.kind.label());
+                egui::WidgetInfo::labeled(egui::Role::Button, true, name)
+            });
+            if switch.clicked() {
+                b.on = !b.on;
+                changed = true;
+            }
 
-                let speed = b.freq * 0.005;
-                let range = eq::FREQ_MIN..=eq::freq_max(fs);
-                if knob(
-                    &mut c[1],
-                    "Frequency",
-                    "Center or corner frequency (drag, or double-click the number to type)",
-                    &mut b.freq,
-                    range.clone(),
-                    true,
-                    |v| {
-                        v.speed(speed)
-                            .suffix(" Hz")
-                            .custom_formatter(|f, _| freq_text(f))
-                    },
-                ) {
-                    b.freq = (b.freq * 10.0).round() / 10.0;
-                    changed = true;
-                }
-                c[2].add_enabled_ui(b.kind.has_gain(), |ui| {
-                    if knob(
-                        ui,
-                        "Gain",
-                        "Boost or cut (-24 to +12 dB); pass filters have none",
-                        &mut b.gain,
-                        eq::GAIN_MIN..=eq::GAIN_MAX,
-                        false,
-                        |v| v.speed(0.05).suffix(" dB").max_decimals(1),
-                    ) {
-                        b.gain = (b.gain * 10.0).round() / 10.0;
+            let color = band_color(i);
+            if selected {
+                p.rect_filled(col, 0.0, RAISED);
+            }
+            // the band's colour runs along the top of its column while it is on
+            let rule = if b.on { color } else { LINE };
+            p.hline(
+                col.x_range().shrink(1.0),
+                col.top() + 1.0,
+                Stroke::new(2.0, rule),
+            );
+            // hollow = band off, as on the graph
+            let num = if b.on {
+                p.circle_filled(lamp, 9.5, color);
+                WELL
+            } else {
+                p.circle_stroke(lamp, 9.0, Stroke::new(1.0, OFF));
+                INK_DIM
+            };
+            p.text(
+                lamp,
+                Align2::CENTER_CENTER,
+                BAND_NUMBERS[i],
+                strong(13.0),
+                num,
+            );
+            if kind.hovered() || kind.has_focus() {
+                p.rect_filled(glyph, 4.0, HOVER);
+            }
+            if switch.hovered() || switch.has_focus() {
+                let ring = if switch.has_focus() { ACCENT } else { OFF };
+                p.circle_stroke(lamp, 12.0, Stroke::new(1.0, ring));
+            }
+            if resp.has_focus() {
+                p.rect_stroke(col, 0.0, Stroke::new(1.0, ACCENT), egui::StrokeKind::Inside);
+            }
+            let curve = Rect::from_center_size(
+                glyph.center(),
+                Vec2::new((glyph.width() - 10.0).min(28.0), 13.0),
+            );
+            p.add(kind_glyph(b, curve, if b.on { color } else { OFF }));
+            egui::Popup::menu(&kind).show(|ui| {
+                for k in Kind::ALL {
+                    if kind_row(ui, k, b, color) {
+                        b.kind = k;
                         changed = true;
+                        ui.close();
                     }
-                });
-                if knob(
-                    &mut c[3],
-                    "Q",
-                    "Filter width: low = wide, high = narrow. Scrolling over the graph changes it too.",
-                    &mut b.q,
-                    eq::Q_MIN..=eq::Q_MAX,
-                    true,
-                    |v| v.speed(0.01).max_decimals(2),
-                ) {
-                    b.q = (b.q * 100.0).round() / 100.0;
-                    changed = true;
                 }
             });
-        });
+
+            let rows = Rect::from_min_max(
+                pos2(col.left() + 4.0, col.top() + 38.0),
+                pos2(col.right() - 4.0, col.bottom()),
+            );
+            let ui = &mut numbers.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(i)
+                    .max_rect(rows)
+                    .layout(egui::Layout::top_down(egui::Align::Center)),
+            );
+            if !b.on {
+                ui.visuals_mut().override_text_color = Some(INK_DIM);
+            }
+            let (n, width) = (i + 1, rows.width());
+            // never finer than the 0.1 Hz the value is rounded to, or an arrow key's step would round back
+            let speed = (b.freq * 0.005).max(0.1);
+            let freq = field(
+                ui,
+                || format!("Band {n} frequency"),
+                "Center or corner frequency (drag, or double-click to type)",
+                &mut b.freq,
+                eq::FREQ_MIN..=eq::freq_max(fs),
+                width,
+                |v| {
+                    v.speed(speed)
+                        .suffix(" Hz")
+                        .custom_formatter(|f, _| freq_text(f))
+                },
+            );
+            if freq.changed() {
+                b.freq = (b.freq * 10.0).round() / 10.0;
+            }
+            let gain = if b.kind.has_gain() {
+                let gain = field(
+                    ui,
+                    || format!("Band {n} gain"),
+                    "Boost or cut (-24 to +12 dB)",
+                    &mut b.gain,
+                    eq::GAIN_MIN..=eq::GAIN_MAX,
+                    width,
+                    // one step is the 0.1 dB the value is rounded to, so an arrow key always moves it
+                    |v| {
+                        v.speed(0.1)
+                            .max_decimals(1)
+                            .suffix(" dB")
+                            .custom_formatter(|g, _| format!("{g:+.1}"))
+                    },
+                );
+                if gain.changed() {
+                    b.gain = (b.gain * 10.0).round() / 10.0;
+                }
+                gain
+            } else {
+                ui.add_sized(
+                    [width, FIELD_H],
+                    egui::Label::new(RichText::new("—").monospace().color(OFF)),
+                )
+                .on_hover_text("Pass filters have no gain")
+            };
+            let q = field(
+                ui,
+                || format!("Band {n} Q"),
+                "Filter width: low = wide, high = narrow. Scrolling over the graph changes it too.",
+                &mut b.q,
+                eq::Q_MIN..=eq::Q_MAX,
+                width,
+                |v| v.speed(0.01).prefix("Q ").fixed_decimals(2),
+            );
+            if q.changed() {
+                b.q = (b.q * 100.0).round() / 100.0;
+            }
+            let fields = [&freq, &gain, &q];
+            changed |= fields.iter().any(|r| r.changed());
+            let touched = |r: &&egui::Response| r.clicked() || r.drag_started() || r.gained_focus();
+            if resp.clicked() || switch.clicked() || kind.clicked() || fields.iter().any(touched) {
+                self.selected = Some(i);
+            }
+        }
+        for i in 1..eq::N_BANDS {
+            let x = strip.left() + i as f32 * w;
+            p.vline(x, strip.y_range().shrink(8.0), Stroke::new(1.0, LINE));
+        }
         changed
     }
 }
 
-/// A caption and an editable number over a full-width slider for the same value. Returns true if it changed.
-fn knob(
+/// Height of one number in the band strip.
+const FIELD_H: f32 = 21.0;
+
+/// An editable number whose accessible name is `name`. `changed()` after an edit, which stays in `range`.
+fn field(
     ui: &mut egui::Ui,
-    label: &str,
+    name: impl Fn() -> String,
     tip: &str,
     value: &mut f64,
     range: std::ops::RangeInclusive<f64>,
-    log: bool,
+    width: f32,
     number: impl for<'a> FnOnce(egui::DragValue<'a>) -> egui::DragValue<'a>,
-) -> bool {
-    let mut changed = false;
-    let name = ui.horizontal(|ui| {
-        // a number with a unit is taller than one without
-        ui.set_min_height(27.0);
-        let name = ui.label(cap(label)).id;
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            changed |= ui
-                .add(number(
-                    // showing a value must not change it: a lower sample rate shrinks the range for a while
-                    egui::DragValue::new(value)
-                        .range(range.clone())
-                        .clamp_existing_to_range(false),
-                ))
-                .labelled_by(name)
-                .on_hover_text(tip)
-                .changed();
-        });
-        name
-    });
-    ui.spacing_mut().slider_width = ui.available_width();
-    changed |= ui
-        .add(
-            egui::Slider::new(value, range.clone())
-                .logarithmic(log)
-                .clamping(egui::SliderClamping::Edits)
-                .show_value(false),
+) -> egui::Response {
+    let resp = ui
+        .add_sized(
+            [width, FIELD_H],
+            number(
+                // showing a value must not change it: a lower sample rate shrinks the range for a while
+                egui::DragValue::new(value)
+                    .range(range.clone())
+                    .clamp_existing_to_range(false),
+            ),
         )
-        .labelled_by(name.inner)
-        .on_hover_text(tip)
-        .changed();
-    if changed {
+        .on_hover_text(tip);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, ui.is_enabled(), name()));
+    if resp.changed() {
         // egui leaves arrow keys and VoiceOver steps unclamped then
         *value = value.clamp(*range.start(), *range.end());
     }
-    changed
+    resp
+}
+
+/// One filter type in a band's type menu: a lamp on the current one, its response curve and its name. Returns true
+/// when it is picked.
+fn kind_row(ui: &mut egui::Ui, k: Kind, b: &Band, color: Color32) -> bool {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(150.0, 26.0), Sense::click());
+    let on = b.kind == k;
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, k.label()));
+    let p = ui.painter();
+    if resp.hovered() || resp.has_focus() {
+        p.rect_filled(r, 4.0, HOVER);
+    }
+    let y = r.center().y;
+    if on {
+        p.circle_filled(pos2(r.left() + 9.0, y), 3.5, ACCENT);
+    }
+    let shape = Band {
+        kind: k,
+        ..b.clone()
+    };
+    let curve = Rect::from_center_size(pos2(r.left() + 36.0, y), Vec2::new(28.0, 13.0));
+    p.add(kind_glyph(&shape, curve, if on { color } else { INK_DIM }));
+    p.text(
+        pos2(r.left() + 60.0, y),
+        Align2::LEFT_CENTER,
+        k.label(),
+        FontId::proportional(13.0),
+        if on { INK } else { INK_DIM },
+    );
+    resp.on_hover_text(kind_tooltip(k)).clicked()
 }
 
 /// Precomputed normalized `(x, y)` unit curves for each `(Kind, cut)`, avoiding 168 biquad evals per frame.
@@ -2254,32 +2372,30 @@ fn fill_zones(
 }
 
 const IN_TIP: &str = "Pre-EQ capture level from the process tap. Solid bar: RMS. Bright segment: Peak. Tick: 2 s \
-                      Peak Hold. P/R: Peak and RMS (dBFS). Stuck at -inf? Grant Audio Capture permission.";
+                      Peak Hold. Number above: Peak, below: RMS (dBFS). Stuck at -inf? Grant Audio Capture permission.";
 const OUT_TIP: &str = "Post-EQ playback level sent to the DAC. Solid bar: RMS. Bright segment: Peak. Tick: 2 s \
-                       Peak Hold. P/R: Peak and RMS (dBFS). Amber above -6 dBFS, red above -2 dBFS.";
+                       Peak Hold. Number above: Peak, below: RMS (dBFS). Amber above -6 dBFS, red above -2 dBFS.";
 
-/// L/R meters for capture and playback over -60..0 dBFS: dim RMS bar, bright peak segment, peak-hold tick, and
-/// the side's (peak, RMS) readout.
+/// L/R meters for capture and playback over -60..0 dBFS around one shared scale: dim RMS bar, bright peak segment,
+/// peak-hold tick, the side's peak above and its RMS below.
 fn meters(
     ui: &mut egui::Ui,
     height: f32,
     sides: [(&[f32], &[f32], &PeakHold); 2],
     readouts: [(f32, f32); 2],
 ) {
-    let (gap, scale_w, pair_gap) = (3.0, 22.0, 10.0);
-    let pair_w = ((ui.available_width() - scale_w - pair_gap) / 2.0).max(30.0);
+    let (gap, scale_w) = (3.0, 26.0);
+    let pair_w = ((ui.available_width() - scale_w) / 2.0).max(30.0);
     let bar_w = (pair_w - gap) / 2.0;
-    let (rect, _) = ui.allocate_exact_size(
-        Vec2::new(scale_w + pair_w * 2.0 + pair_gap, height),
-        Sense::hover(),
-    );
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(scale_w + pair_w * 2.0, height), Sense::hover());
     let p = ui.painter_at(rect);
     let (top, bot) = (rect.top() + METER_HEAD, rect.bottom() - METER_FOOT);
     let y_of = |db: f32| bot - (db.clamp(-60.0, 0.0) + 60.0) / 60.0 * (bot - top);
     for (db, label) in METER_SCALE {
         p.text(
-            egui::pos2(rect.left() + scale_w - 6.0, y_of(db)),
-            Align2::RIGHT_CENTER,
+            egui::pos2(rect.center().x, y_of(db)),
+            Align2::CENTER_CENTER,
             label,
             mono(9.5),
             INK_DIM,
@@ -2287,7 +2403,7 @@ fn meters(
     }
     for (k, (label, (peaks, rms, hold))) in ["IN", "OUT"].into_iter().zip(sides).enumerate() {
         let (max_peak, max_rms) = readouts[k];
-        let x0 = rect.left() + scale_w + k as f32 * (pair_w + pair_gap);
+        let x0 = rect.left() + k as f32 * (pair_w + scale_w);
         let mid = x0 + pair_w / 2.0;
         let tip = if k == 0 { IN_TIP } else { OUT_TIP };
         let pair = egui::Rect::from_min_max(
@@ -2300,8 +2416,15 @@ fn meters(
             egui::pos2(mid, rect.top()),
             Align2::CENTER_TOP,
             label,
-            strong(11.5),
+            strong(10.5),
             INK_DIM,
+        );
+        p.text(
+            egui::pos2(mid, rect.top() + 14.0),
+            Align2::CENTER_TOP,
+            db_text(max_peak),
+            mono(13.0),
+            INK,
         );
         // an idle engine reports no channels; the bars just stay dark
         for ch in 0..2 {
@@ -2311,23 +2434,25 @@ fn meters(
             let span = |lo: f32, hi: f32| {
                 egui::Rect::from_min_max(egui::pos2(x, y_of(hi)), egui::pos2(x + bar_w, y_of(lo)))
             };
-            p.rect_filled(span(-60.0, 0.0), 1.0, RAISED);
-            fill_zones(&p, span, -60.0, level, 0.55);
-            fill_zones(&p, span, level.max(-60.0), peak, 1.0);
+            p.rect_filled(span(-60.0, 0.0), 1.0, WELL);
+            fill_zones(&p, span, -60.0, level, 0.4);
+            fill_zones(&p, span, level.max(-60.0), peak, 0.9);
             let held = hold.get(ch);
             if held > -60.0 {
                 p.hline(x..=x + bar_w, y_of(held), Stroke::new(2.0, zone(held)));
             }
         }
-        for (row, (tag, db)) in [("P", max_peak), ("R", max_rms)].into_iter().enumerate() {
-            p.text(
-                egui::pos2(mid, bot + 4.0 + row as f32 * 13.0),
-                Align2::CENTER_TOP,
-                format!("{tag} {:>5}", db_text(db)),
-                mono(9.5),
-                if row == 0 { INK } else { INK_DIM },
-            );
+        // the scale's marks cut the bars, so a level reads off them directly
+        for (db, _) in &METER_SCALE[1..7] {
+            p.hline(x0..=x0 + pair_w, y_of(*db), Stroke::new(1.0, BG));
         }
+        p.text(
+            egui::pos2(mid, bot + 5.0),
+            Align2::CENTER_TOP,
+            format!("RMS {:>5}", db_text(max_rms)),
+            mono(9.5),
+            INK_DIM,
+        );
     }
 }
 
@@ -2442,6 +2567,12 @@ impl Shared {
     fn frame(&mut self, ui: &mut egui::Ui) {
         let mut st = std::mem::take(&mut self.status_buf);
         self.tick_into(&mut st);
+        self.draw(ui, &st);
+        self.status_buf = st;
+    }
+
+    /// One frame of the popover or the full editor for the engine status `st`.
+    fn draw(&mut self, ui: &mut egui::Ui, st: &Status) {
         let mut changed = false;
 
         let ctx = ui.ctx().clone();
@@ -2502,31 +2633,25 @@ impl Shared {
                 || moving && self.running && st.connected && st.running);
 
         if self.mode == ViewMode::Popover {
-            self.popover_ui(ui, &st);
+            self.popover_ui(ui, st);
             self.flush();
             repaint(&ctx, animate, self.idle_repaint_delay());
-            self.status_buf = st;
             return;
         }
 
         egui::Panel::top("bar")
             .frame(
                 Frame::new()
-                    .fill(RAISED)
-                    .inner_margin(Margin::symmetric(14, 10)),
+                    .fill(BG)
+                    .inner_margin(Margin::symmetric(12, 10)),
             )
-            .show(ui, |ui| self.header(ui, &st));
+            .show(ui, |ui| self.header(ui, st));
+        // one faceplate: hairlines part the header, the editor and the output section
         egui::Panel::right("io")
             .resizable(false)
-            .exact_size(164.0)
-            .frame(Frame::new().fill(BG).inner_margin(Margin {
-                left: 0,
-                right: 12,
-                top: 12,
-                bottom: 12,
-            }))
-            .show_separator_line(false)
-            .show(ui, |ui| changed |= self.io_strip(ui, &st));
+            .exact_size(172.0)
+            .frame(Frame::new().fill(BG).inner_margin(Margin::same(12)))
+            .show(ui, |ui| changed |= self.io_strip(ui, st));
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG).inner_margin(Margin::same(12)))
             .show(ui, |ui| {
@@ -2535,11 +2660,10 @@ impl Shared {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     changed |= self.toolbar(ui);
                     self.notes(ui);
-                    // the graph takes whatever height the band rows leave
-                    let plot_h = (ui.available_height() - 172.0).max(150.0);
+                    // the graph takes whatever height the band strip leaves; 24 is the graph frame and the gap
+                    let plot_h = (ui.available_height() - STRIP_H - 24.0).max(150.0);
                     changed |= self.curve(ui, plot_h);
-                    changed |= self.band_chips(ui);
-                    changed |= self.band_editor(ui);
+                    changed |= self.band_strip(ui);
                 });
             });
 
@@ -2551,7 +2675,7 @@ impl Shared {
             .pivot(Align2::CENTER_CENTER)
             .default_pos(ctx.content_rect().center())
             .default_width(480.0)
-            .show(&ctx, |ui| changed |= self.setup(ui, &st));
+            .show(&ctx, |ui| changed |= self.setup(ui, st));
         self.show_settings = open;
 
         // EqAPO import window
@@ -2636,7 +2760,6 @@ impl Shared {
         }
         self.flush();
         repaint(&ctx, animate, self.idle_repaint_delay());
-        self.status_buf = st;
     }
 
     /// The compact menu bar popover: status, quick fixes, mini curve, meters, presets and the main toggles.
@@ -2782,7 +2905,6 @@ impl Shared {
                     } else {
                         INK
                     }))
-                    .corner_radius(10)
                     .truncate();
                     if active {
                         b = b.fill(ACCENT_DIM).stroke(Stroke::new(1.0, ACCENT));
@@ -2799,7 +2921,7 @@ impl Shared {
 
         Frame::new()
             .fill(WELL)
-            .corner_radius(8)
+            .corner_radius(6)
             .inner_margin(Margin::same(6))
             .show(ui, |ui| {
                 mini_curve(ui, &self.s, &mut self.curves, &mut self.mini_plot)
@@ -2827,26 +2949,19 @@ impl Shared {
         ui.columns(3, |c| {
             for (ui, (name, value, fill)) in c.iter_mut().zip(self.usage.gauges()) {
                 let fill = *fill;
-                Frame::new()
-                    .fill(RAISED)
-                    .corner_radius(8)
-                    .inner_margin(Margin::symmetric(8, 6))
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.set_width(ui.available_width());
-                        ui.label(cap(name));
-                        ui.label(RichText::new(value.as_str()).font(mono(12.5)).color(INK));
-                        let (bar, _) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 3.0),
-                            Sense::hover(),
-                        );
-                        let lit = Rect::from_min_size(bar.min, Vec2::new(bar.width() * fill, 3.0));
-                        ui.painter().rect_filled(bar, 1.0, WELL);
-                        ui.painter()
-                            .rect_filled(lit, 1.0, if fill >= 0.9 { ERR } else { INK });
-                    })
-                    .response
-                    .on_hover_text(&tip);
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(cap(name));
+                    ui.label(RichText::new(value.as_str()).font(mono(12.5)).color(INK));
+                    let (bar, _) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 2.0), Sense::hover());
+                    let lit = Rect::from_min_size(bar.min, Vec2::new(bar.width() * fill, 2.0));
+                    ui.painter().rect_filled(bar, 0.0, WELL);
+                    ui.painter()
+                        .rect_filled(lit, 0.0, if fill >= 0.9 { ERR } else { INK_DIM });
+                })
+                .response
+                .on_hover_text(&tip);
             }
         });
 
@@ -2959,15 +3074,19 @@ fn hmeter(
         egui::pos2(rect.left(), rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        strong(11.5),
+        strong(10.5),
         INK_DIM,
     );
-    p.rect_filled(bar, 1.0, RAISED);
+    p.rect_filled(bar, 1.0, WELL);
     let span = |lo: f32, hi: f32| egui::Rect::from_x_y_ranges(x_of(lo)..=x_of(hi), bar.y_range());
-    fill_zones(&p, span, -60.0, level, 0.55);
-    fill_zones(&p, span, level.max(-60.0), peak, 1.0);
+    fill_zones(&p, span, -60.0, level, 0.4);
+    fill_zones(&p, span, level.max(-60.0), peak, 0.9);
     if held > -60.0 {
         p.vline(x_of(held), bar.y_range(), Stroke::new(2.0, zone(held)));
+    }
+    // cut at the same marks as the full editor's meters
+    for (db, _) in &METER_SCALE[1..7] {
+        p.vline(x_of(*db), bar.y_range(), Stroke::new(1.0, BG));
     }
     p.text(
         egui::pos2(rect.right(), rect.center().y),
@@ -3203,23 +3322,162 @@ mod tests {
     use super::*;
     use egui::{Event, Key, Modifiers};
 
+    /// A status as the engine reports it while music plays.
+    fn playing() -> Status {
+        Status {
+            connected: true,
+            running: true,
+            load: 0.006,
+            capture_rate: Some(48000),
+            capture_peak: vec![-9.0, -11.0],
+            playback_peak: vec![-12.5, -14.0],
+            capture_rms: vec![-21.0, -22.0],
+            playback_rms: vec![-24.0, -25.5],
+            playback_devices: vec!["BOOM 3".to_string(), "MacBook Pro Speakers".to_string()].into(),
+            ..Status::default()
+        }
+    }
+
+    /// Settings with a curve like one in daily use.
+    fn tuned() -> Settings {
+        let mut s = Settings::default();
+        let bands = [
+            (false, Kind::Highpass, 30.0, 0.0, 0.71),
+            (true, Kind::Lowshelf, 39.9, 2.2, 0.67),
+            (true, Kind::Peaking, 91.6, -1.0, 1.4),
+            (true, Kind::Peaking, 600.4, -1.5, 2.0),
+            (true, Kind::Peaking, 191.2, -4.8, 4.0),
+            (true, Kind::Peaking, 1722.0, -0.7, 1.0),
+            (true, Kind::Peaking, 2195.0, -0.8, 1.2),
+            (true, Kind::Highshelf, 9780.0, 1.6, 0.7),
+        ];
+        for (b, (on, kind, freq, gain, q)) in s.bands.iter_mut().zip(bands) {
+            *b = Band {
+                on,
+                kind,
+                freq,
+                gain,
+                q,
+            };
+        }
+        s.playback = "BOOM 3".into();
+        s.samplerate = 48000;
+        s.auto_preamp = false;
+        s.preamp = -3.2;
+        for name in ["BOOM desk", "HD 650", "Flat"] {
+            s.presets.insert(name.into(), s.to_preset());
+        }
+        s.preset = "BOOM desk".into();
+        s
+    }
+
+    fn shared(s: Settings) -> Shared {
+        // save_blocked: a test must never write the real settings.json
+        let mut sh = Shared::with(s, String::new(), true, None);
+        sh.tcc = tap::TccStatus::Granted;
+        sh.tcc_checked = Instant::now();
+        sh.default_output = None;
+        sh.running = true;
+        sh.selected = Some(1);
+        sh
+    }
+
+    /// Both views lay out for a playing and an idle engine, and VoiceOver can name each band's numbers.
     #[test]
-    fn voiceover_reads_the_name_of_a_knob() {
+    fn views_draw_and_band_fields_have_names() {
+        let frame = |sh: &mut Shared, st: &Status, size: [f32; 2]| {
+            let ctx = egui::Context::default();
+            theme(&ctx);
+            ctx.enable_accesskit();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size.into())),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| sh.draw(ui, st));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.unwrap().nodes
+        };
+        let mut sh = shared(tuned());
+        sh.show_settings = true;
+        let nodes = frame(&mut sh, &playing(), FULL_SIZE);
+        let names: Vec<_> = nodes
+            .iter()
+            .filter(|(_, n)| n.role() == egui::Role::SpinButton)
+            .filter_map(|(_, n)| n.label())
+            .collect();
+        for name in ["Band 1 frequency", "Band 5 Q", "Band 8 gain"] {
+            assert!(names.contains(&name), "{name} in {names:?}");
+        }
+        // band 1 is a high pass, which has no gain
+        assert!(!names.contains(&"Band 1 gain"));
+        sh.mode = ViewMode::Popover;
+        frame(&mut sh, &Status::default(), [POP_W, 400.0]);
+    }
+
+    /// Tab reaches a band's gain, which selects the band, and an arrow key moves it one 0.1 dB step.
+    #[test]
+    fn arrow_keys_step_a_band_gain_and_select_the_band() {
         let ctx = egui::Context::default();
         theme(&ctx);
         ctx.enable_accesskit();
-        let mut gain = 0.0;
+        let (mut sh, st) = (shared(tuned()), playing());
+        sh.selected = None;
+        // the focused widget's name after a press and release of `k`
+        let press = |sh: &mut Shared, k: Key| {
+            let mut focused = None;
+            for pressed in [true, false] {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, FULL_SIZE.into())),
+                    events: vec![key(k, pressed, false, Modifiers::NONE)],
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| sh.draw(ui, &st));
+                out.textures_delta.clear();
+                let update = out.platform_output.accesskit_update.unwrap();
+                let node = update.nodes.iter().find(|(id, _)| *id == update.focus);
+                focused = node.and_then(|(_, n)| n.label().map(String::from));
+            }
+            focused
+        };
+        let reached = (0..80).any(|_| press(&mut sh, Key::Tab).as_deref() == Some("Band 2 gain"));
+        assert!(reached, "Tab never reached Band 2 gain");
+        assert_eq!(sh.selected, Some(1));
+        for want in [2.1, 2.0, 1.9] {
+            press(&mut sh, Key::ArrowDown);
+            assert_eq!(sh.s.bands[1].gain, want);
+        }
+        press(&mut sh, Key::ArrowUp);
+        assert_eq!(sh.s.bands[1].gain, 2.0);
+        // tabbing through the other numbers changed none of them
+        assert_eq!(sh.s.bands[0], tuned().bands[0]);
+    }
+
+    #[test]
+    fn voiceover_reads_the_name_and_value_of_a_field() {
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        ctx.enable_accesskit();
+        let mut gain = 3.0;
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            knob(ui, "Gain", "", &mut gain, -24.0..=12.0, false, |v| v);
+            field(
+                ui,
+                || "Gain".into(),
+                "",
+                &mut gain,
+                -24.0..=12.0,
+                80.0,
+                |v| v,
+            );
         });
         // egui panics when texture uploads are dropped unseen
         out.textures_delta.clear();
         let nodes = out.platform_output.accesskit_update.unwrap().nodes;
-        for role in [egui::Role::SpinButton, egui::Role::Slider] {
-            let (_, node) = nodes.iter().find(|(_, n)| n.role() == role).unwrap();
-            let label = nodes.iter().find(|(id, _)| *id == node.labelled_by()[0]);
-            assert_eq!(label.unwrap().1.value(), Some("Gain"), "{role:?}");
-        }
+        let spin = |(_, n): &&(_, egui::accesskit::Node)| n.role() == egui::Role::SpinButton;
+        let (_, node) = nodes.iter().find(spin).unwrap();
+        assert_eq!(
+            (node.label(), node.numeric_value()),
+            (Some("Gain"), Some(3.0))
+        );
     }
 
     #[test]
@@ -3290,7 +3548,7 @@ mod tests {
     }
 
     #[test]
-    fn a_knob_keeps_a_value_until_it_is_edited_and_edits_in_range() {
+    fn a_field_keeps_a_value_until_it_is_edited_and_edits_in_range() {
         let gain_after = |start: f64, arrow: Key| {
             let ctx = egui::Context::default();
             theme(&ctx);
@@ -3304,7 +3562,15 @@ mod tests {
                         ..Default::default()
                     };
                     let mut out = ctx.run_ui(input, |ui| {
-                        knob(ui, "Gain", "", &mut gain, -24.0..=12.0, false, |v| v);
+                        field(
+                            ui,
+                            || "Gain".into(),
+                            "",
+                            &mut gain,
+                            -24.0..=12.0,
+                            80.0,
+                            |v| v,
+                        );
                     });
                     out.textures_delta.clear();
                 }
