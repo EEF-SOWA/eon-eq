@@ -219,7 +219,7 @@ impl Runner {
         };
         // bypass drops the bands but keeps their preamp, so the level still matches
         let bands = if c.bypass { &[][..] } else { &c.bands };
-        Params::new(bands, preamp, c.limiter, self.mute, fs)
+        Params::new(bands, preamp, self.mute, fs)
     }
 
     fn push_params(&self) {
@@ -475,11 +475,6 @@ impl Runner {
             (Some(l), Some(old)) => !needs_restart(old, &c, l.rate),
             _ => false,
         };
-        let switched = keep
-            && self
-                .wanted
-                .as_ref()
-                .is_some_and(|old| old.limiter != c.limiter);
         let health = self.live.as_ref().map(|l| l.io.health());
         if !keep && apply_deferred(self.mute, health, self.wanted.as_ref(), &c) {
             let live = self.live.as_ref().map(|l| l.rate);
@@ -495,16 +490,8 @@ impl Runner {
         }
         if keep {
             self.pending_apply = None;
-            let limiter = c.limiter;
-            if switched {
-                // reopening it instead would let the sound out while muted
-                self.fade_out();
-            }
             self.retry = RETRY;
             self.wanted = Some(c);
-            if switched && let Some(l) = &self.live {
-                l.io.report_limiter_delay(limiter);
-            }
             self.push_params();
             return Ok(());
         }
@@ -874,8 +861,6 @@ mod tests {
             needs_restart(&a, &b, 96000)
         };
         assert!(!edit(|c| c.preamp = -6.0));
-        // or the sound would get out while muted
-        assert!(!edit(|c| c.limiter = true));
         assert!(!edit(|c| c.bands = crate::eq::default_bands()));
         assert!(edit(|c| c.output = "Other".into()));
         assert!(edit(|c| c.rate = 44100));
@@ -1042,7 +1027,7 @@ mod tests {
                 bypass: true,
                 ..c.clone()
             };
-            let flat = Params::new(&[], preamp, c.limiter, false, 44100.0);
+            let flat = Params::new(&[], preamp, false, 44100.0);
             assert_eq!(r.params(&bypass, 44100), flat);
         }
         let no_bands = NativeConfig {

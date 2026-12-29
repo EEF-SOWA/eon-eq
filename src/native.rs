@@ -3,7 +3,7 @@
 
 use crate::audio::{AudioBuffer, BUFFER_FRAME_SIZE_RANGE, SCOPE_OUTPUT, find_output, rate_of};
 use crate::driver::{self, Devices, LATENCY, LOOPBACK_UID, Route};
-use crate::dsp::{BlockStats, Dsp, Params, frames_in, lookahead_frames};
+use crate::dsp::{BlockStats, Dsp, Params, frames_in};
 use crate::eq::N_BANDS;
 use crate::spectrum::Ring;
 use crate::tap::{
@@ -12,7 +12,6 @@ use crate::tap::{
     get, get_ids_result, get_string, set, set_nominal_rate,
 };
 use std::cell::Cell;
-use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
@@ -192,8 +191,7 @@ impl Handoff {
             word.store(c.to_bits(), Ordering::Relaxed);
         }
         rest[0].store(p.preamp_db.to_bits(), Ordering::Relaxed);
-        let flags = u64::from(p.limiter) | u64::from(p.mute) << 1;
-        rest[1].store(flags, Ordering::Relaxed);
+        rest[1].store(u64::from(p.mute), Ordering::Relaxed);
         self.seq.store(seq.wrapping_add(2), Ordering::Release);
     }
 
@@ -209,7 +207,7 @@ impl Handoff {
             *c = f64::from_bits(word(i));
         }
         let preamp_db = f64::from_bits(word(PARAM_WORDS - 2));
-        let flags = word(PARAM_WORDS - 1);
+        let mute = word(PARAM_WORDS - 1) != 0;
         fence(Ordering::Acquire);
         if self.seq.load(Ordering::Relaxed) != seq {
             return None;
@@ -218,8 +216,7 @@ impl Handoff {
         Some(Params {
             coeffs,
             preamp_db,
-            limiter: flags & 1 != 0,
-            mute: flags & 2 != 0,
+            mute,
         })
     }
 }
@@ -389,35 +386,14 @@ struct Callback {
     scratch: Vec<[f32; 2]>,
     /// The tap's channels past the first two.
     others: usize,
-    /// Their last lookahead frames, interleaved: `Dsp` delays the first two by that when the limiter is on.
-    others_delay: VecDeque<f32>,
-}
-
-/// Silence for `Callback::others_delay`, with room for the limiter's delay even when it's off, so the callback never
-/// grows it.
-fn others_delay(others: usize, rate: f64, limiter: bool) -> VecDeque<f32> {
-    let mut delay = VecDeque::with_capacity(others * lookahead_frames(rate, true));
-    delay.resize(others * lookahead_frames(rate, limiter), 0.0);
-    delay
 }
 
 impl Callback {
-    /// Switches the limiter's delay on all channels together, so they stay aligned.
-    fn set_limiter_delay(&mut self, enabled: bool) {
-        self.dsp.set_limiter_delay(enabled);
-        let len = self.others * lookahead_frames(self.rate, enabled);
-        if self.others_delay.len() != len {
-            self.others_delay.clear();
-            self.others_delay.resize(len, 0.0);
-        }
-    }
-
     /// # Safety
     /// As for `samples`, for each buffer of both.
     unsafe fn run(&mut self, input: &[AudioBuffer], output: &[AudioBuffer]) {
         let start = self.shared.now();
         if let Some(p) = self.shared.params.read(&mut self.seen) {
-            self.set_limiter_delay(p.limiter);
             self.dsp.set(&p);
         }
         let analyze = self.shared.analyze.load(Ordering::Relaxed);
@@ -461,15 +437,8 @@ impl Callback {
                     let x = src
                         .and_then(|f| f.get(ch))
                         .map_or(0.0, |&x| if x.is_finite() { x } else { 0.0 });
-                    let delayed = if self.others_delay.is_empty() {
-                        x
-                    } else {
-                        let delayed = self.others_delay.pop_front().unwrap_or(x);
-                        self.others_delay.push_back(x);
-                        delayed
-                    };
                     if let Some(dst) = dst.as_mut().and_then(|f| f.get_mut(ch)) {
-                        *dst = delayed * gain;
+                        *dst = x * gain;
                     }
                 }
             }
@@ -613,35 +582,22 @@ fn effective_buffer(actual: u32, asked: u32) -> u32 {
     if actual == 0 { asked } else { actual }
 }
 
-/// `fixed` is what the devices add.
-fn total_latency(buffer: u32, fixed: u32, rate: u32, limiter: bool) -> u32 {
-    2 * buffer + fixed + lookahead_frames(rate.into(), limiter) as u32
-}
-
-/// `latency` with the limiter's delay as `from` switched to `to`.
-fn switched_latency(latency: u32, rate: u32, from: bool, to: bool) -> u32 {
-    let lookahead = |limiter| lookahead_frames(rate.into(), limiter) as u32;
-    latency - lookahead(from) + lookahead(to)
-}
-
-/// Frames from playing into the driver to the speaker: the output's own latency, two buffers, the aggregate's
-/// offsets and the limiter's lookahead. Within 1 ms of what was measured.
-fn reported_latency(
-    aggregate: ObjectId,
-    output: ObjectId,
-    buffer: u32,
-    rate: u32,
-    limiter: bool,
-) -> u32 {
+/// Frames the devices and aggregate add, independent of buffer size.
+fn fixed_latency(aggregate: ObjectId, output: ObjectId) -> u32 {
     let stream = get_ids_result(output, STREAMS, SCOPE_OUTPUT)
         .ok()
         .and_then(|ids| ids.first().copied())
         .map_or(0, |s| property_frames(s, LATENCY, SCOPE_GLOBAL));
-    let fixed = aggregate_input_offset(aggregate)
+    aggregate_input_offset(aggregate)
         + property_frames(aggregate, SAFETY_OFFSET, SCOPE_OUTPUT)
         + stream
-        + property_frames(output, LATENCY, SCOPE_OUTPUT);
-    total_latency(buffer, fixed, rate, limiter)
+        + property_frames(output, LATENCY, SCOPE_OUTPUT)
+}
+
+/// Frames from playing into the driver to the speaker: the output's own latency, two buffers and the aggregate's
+/// offsets. Within 1 ms of what was measured.
+fn total_latency(buffer: u32, fixed: u32) -> u32 {
+    2 * buffer + fixed
 }
 
 /// Where the sound comes from, with the aggregate that reads it.
@@ -721,7 +677,7 @@ impl BufferWatch {
         None
     }
 
-    fn dry_latency(&self, fixed: u32) -> u32 {
+    fn latency(&self, fixed: u32) -> u32 {
         2u32.saturating_mul(self.reported).saturating_add(fixed)
     }
 }
@@ -730,12 +686,10 @@ impl BufferWatch {
 /// goes last.
 pub struct NativeIo {
     route: Option<Route>,
-    /// Frames the devices and aggregate add, independent of buffer size and limiter lookahead.
+    /// Frames the devices and aggregate add, independent of buffer size.
     latency_fixed: u32,
     /// The callback buffer the reported latency was computed for, watched for runtime changes.
     buffer_watch: Cell<BufferWatch>,
-    /// Whether the limiter's delay is part of `route`'s reported latency.
-    limiter: Cell<bool>,
     _io: IoProcGuard,
     _overloads: ListenerGuard,
     source: Source,
@@ -883,7 +837,6 @@ impl NativeIo {
                 rate: rate.into(),
                 scratch: vec![[0.0; 2]; (output_range[1] as u32).max(buffer).max(1) as usize],
                 others,
-                others_delay: others_delay(others, rate.into(), params.limiter),
             })),
             reclaimed: reclaimed.clone(),
         };
@@ -904,7 +857,7 @@ impl NativeIo {
         io.start()?;
         // a slow start isn't a stall
         shared.last.fetch_max(shared.now(), Ordering::Relaxed);
-        let (mut route, mut dry_latency, mut reported_buffer) = (None, 0, 0);
+        let (mut route, mut latency_fixed, mut reported_buffer) = (None, 0, 0);
         if let Source::Loopback { devices, .. } = &source {
             // devices taken again keep the last advance, which would spoil the measurement; an old driver has none
             let _ = devices.set_advance(0);
@@ -944,9 +897,8 @@ impl NativeIo {
             drop(probe);
             let actual_buffer = effective_buffer(shared.buffer.load(Ordering::Relaxed), buffer);
             reported_buffer = actual_buffer;
-            let base_latency =
-                reported_latency(device, output, actual_buffer, rate, params.limiter);
-            dry_latency = switched_latency(base_latency, rate, params.limiter, false);
+            latency_fixed = fixed_latency(device, output);
+            let base_latency = total_latency(actual_buffer, latency_fixed);
             let margin = frames_in(ADVANCE_MARGIN_MS, rate.into()) as u32;
             let mut advance = 0;
             if let Some((min_headroom, ..)) = headroom {
@@ -975,9 +927,8 @@ impl NativeIo {
         }
         Ok(NativeIo {
             route,
-            latency_fixed: dry_latency.saturating_sub(2u32.saturating_mul(reported_buffer)),
+            latency_fixed,
             buffer_watch: Cell::new(BufferWatch::new(reported_buffer)),
-            limiter: Cell::new(params.limiter),
             _io: io,
             _overloads: overloads,
             source,
@@ -991,22 +942,7 @@ impl NativeIo {
         })
     }
 
-    /// Has the virtual output report the limiter's delay or no longer, for `set_params` that switch it. That stops
-    /// the output's IO for a moment, so this waits for it: the sound must not fade in again before.
-    pub fn report_limiter_delay(&self, enabled: bool) {
-        self.limiter.set(enabled);
-        if let Some(route) = &self.route {
-            let dry = self.buffer_watch.get().dry_latency(self.latency_fixed);
-            let base_latency = switched_latency(dry, self.rate, false, enabled);
-            let target = route.set_base_latency(base_latency);
-            // `sync_route` goes on asking when it takes longer
-            settles(|| route.reported_latency() == Some(target));
-        }
-    }
-
-    /// Switching the limiter also switches its delay, which only stays unheard once the output has faded out.
     pub fn set_params(&self, params: &Params) {
-        self.limiter.set(params.limiter);
         // the only writer: IoProcGuard's raw pointer keeps NativeIo from being Sync
         self.shared.params.write(params);
     }
@@ -1041,9 +977,7 @@ impl NativeIo {
                 .observe(self.shared.buffer.load(Ordering::Relaxed), Instant::now())
                 .is_some()
             {
-                let dry = watch.dry_latency(self.latency_fixed);
-                let base_latency = switched_latency(dry, self.rate, false, self.limiter.get());
-                route.set_base_latency(base_latency);
+                route.set_base_latency(watch.latency(self.latency_fixed));
             }
             self.buffer_watch.set(watch);
             route.sync();
@@ -1106,7 +1040,6 @@ mod tests {
         Params {
             coeffs: [[v; 5]; N_BANDS],
             preamp_db: v,
-            limiter: v % 2.0 == 1.0,
             mute: v % 2.0 == 0.0,
         }
     }
@@ -1138,13 +1071,12 @@ mod tests {
         Callback {
             shared: Arc::new(Shared::new(0)),
             ring: Arc::new(Ring::new()),
-            dsp: Dsp::new(48000.0, &Params::new(&[], 0.0, false, false, 48000.0)),
+            dsp: Dsp::new(48000.0, &Params::new(&[], 0.0, false, 48000.0)),
             seen: 0,
             tap_index,
             rate: 48000.0,
             scratch: vec![[0.0; 2]; scratch],
             others: 0,
-            others_delay: VecDeque::new(),
         }
     }
 
@@ -1262,8 +1194,8 @@ mod tests {
         // two seconds, so the fade-in is over at the end
         const FRAMES: usize = 96_000;
         let mut cb = callback(0, 512);
-        cb.dsp = Dsp::new(48000.0, &Params::new(&[], 0.0, true, false, 48000.0));
-        (cb.others, cb.others_delay) = (2, others_delay(2, 48000.0, true));
+        cb.dsp = Dsp::new(48000.0, &Params::new(&[], 0.0, false, 48000.0));
+        cb.others = 2;
         let mut tap = [0.0, 0.0, 0.25, -0.5].repeat(FRAMES);
         let mut out = vec![9.0f32; 4 * FRAMES];
         let input = [buffer(4, &mut tap)];
@@ -1273,77 +1205,12 @@ mod tests {
         // it fades in with the rest, without a jump
         assert!(out[2] < 0.001);
         assert!(out.chunks(4).is_sorted_by_key(|f| f[2]));
-        // the tap's sound starts at once, so its own onset comes after the delay
-        let delay = 4 * lookahead_frames(48000.0, true);
-        assert!(out[..delay].iter().all(|&v| v == 0.0));
-        assert!(out[delay + 2] < 0.003);
-        let steps = out[delay..].chunks(4).zip(out[delay + 4..].chunks(4));
+        let steps = out.chunks(4).zip(out[4..].chunks(4));
         assert!(steps.map(|(a, b)| b[2] - a[2]).all(|d| d < 0.001));
         // an output with other channels than the tap has no place for them
         let mut six = vec![9.0f32; 6 * FRAMES];
         unsafe { cb.run(&input, &[buffer(6, &mut six)]) };
         assert_eq!(six[six.len() - 4..], [0.0; 4]);
-    }
-
-    #[test]
-    fn native_callback_delays_the_other_channels_with_the_first_two() {
-        const AT: usize = 100;
-        for limiter in [true, false] {
-            // blocks shorter than the delay, across two callbacks
-            let mut cb = callback(0, 7);
-            (cb.others, cb.others_delay) = (2, others_delay(2, 48000.0, limiter));
-            let capacity = cb.others_delay.capacity();
-            cb.dsp = Dsp::new(48000.0, &Params::new(&[], 0.0, limiter, false, 48000.0));
-            let mut tap = [0.0f32; 4 * 256];
-            tap[4 * AT..][..4].fill(0.5);
-            let mut out = [9.0f32; 4 * 256];
-            for (tap, out) in tap.chunks_mut(4 * 128).zip(out.chunks_mut(4 * 128)) {
-                // SAFETY: the buffers point at the live arrays
-                unsafe { cb.run(&[buffer(4, tap)], &[buffer(4, out)]) };
-            }
-            let delay = lookahead_frames(48000.0, limiter);
-            assert_eq!(delay, if limiter { 24 } else { 0 });
-            for ch in 0..4 {
-                let heard: Vec<usize> = (0..256).filter(|f| out[4 * f + ch] != 0.0).collect();
-                assert_eq!(heard, [AT + delay], "channel {ch}, limiter {limiter}");
-            }
-            assert_eq!(cb.others_delay.capacity(), capacity);
-        }
-    }
-
-    #[test]
-    fn native_callback_switches_the_limiter_unheard_while_muted() {
-        const AT: usize = 100;
-        let set = |limiter, mute| Params::new(&[], 0.0, limiter, mute, 48000.0);
-        for last in [true, false] {
-            let mut cb = callback(0, 7);
-            cb.dsp = Dsp::new(48000.0, &set(true, true));
-            (cb.others, cb.others_delay) = (2, others_delay(2, 48000.0, true));
-            let capacity = cb.others_delay.capacity();
-            for limiter in [true, false, true, last] {
-                cb.shared.params.write(&set(limiter, true));
-                let (mut tap, mut out) = ([0.5f32; 4 * 128], [9.0f32; 4 * 128]);
-                // SAFETY: the buffers point at the live arrays, here and below
-                unsafe { cb.run(&[buffer(4, &mut tap)], &[buffer(4, &mut out)]) };
-                assert_eq!(out, [0.0; 4 * 128]);
-                assert_eq!(cb.others_delay.len(), if limiter { 48 } else { 0 });
-                assert_eq!(cb.others_delay.capacity(), capacity);
-            }
-            // what the delay held is gone or silent, then all channels come together
-            unsafe {
-                let (mut tap, mut out) = ([0.0f32; 4 * 128], [9.0f32; 4 * 128]);
-                cb.run(&[buffer(4, &mut tap)], &[buffer(4, &mut out)]);
-            }
-            cb.shared.params.write(&set(last, false));
-            let (mut tap, mut out) = ([0.0f32; 4 * 256], [9.0f32; 4 * 256]);
-            tap[4 * AT..][..4].fill(0.5);
-            unsafe { cb.run(&[buffer(4, &mut tap)], &[buffer(4, &mut out)]) };
-            let delay = if last { 24 } else { 0 };
-            for ch in 0..4 {
-                let heard: Vec<usize> = (0..256).filter(|f| out[4 * f + ch] != 0.0).collect();
-                assert_eq!(heard, [AT + delay], "channel {ch}, limiter {last}");
-            }
-        }
     }
 
     #[test]
@@ -1358,26 +1225,12 @@ mod tests {
     }
 
     #[test]
-    fn native_latency_counts_the_real_buffer_and_the_limiter() {
+    fn native_latency_counts_the_real_buffer() {
         assert_eq!(effective_buffer(64, 16), 64);
         assert_eq!(effective_buffer(0, 16), 16);
-        let latency =
-            |actual, limiter| total_latency(effective_buffer(actual, 16), 300, 48000, limiter);
-        assert_eq!(latency(64, false), 428);
-        assert_eq!(latency(0, false), 332);
-        assert_eq!(latency(64, true) - latency(64, false), 24);
-    }
-
-    #[test]
-    fn native_latency_follows_the_limiter_without_drift() {
-        for (start, base) in [(true, 452), (false, 428)] {
-            let dry = switched_latency(base, 48000, start, false);
-            assert_eq!(dry, 428);
-            for (limiter, want) in [(true, 452), (false, 428), (true, 452), (true, 452)] {
-                assert_eq!(switched_latency(dry, 48000, false, limiter), want);
-                assert_eq!(total_latency(64, 300, 48000, limiter), want);
-            }
-        }
+        let latency = |actual| total_latency(effective_buffer(actual, 16), 300);
+        assert_eq!(latency(64), 428);
+        assert_eq!(latency(0), 332);
     }
 
     #[test]
@@ -1386,13 +1239,12 @@ mod tests {
         let mut cb = Callback {
             shared: shared.clone(),
             ring: Arc::new(Ring::new()),
-            dsp: Dsp::new(48000.0, &Params::new(&[], 0.0, false, false, 48000.0)),
+            dsp: Dsp::new(48000.0, &Params::new(&[], 0.0, false, 48000.0)),
             seen: 0,
             tap_index: 0,
             rate: 48000.0,
             scratch: vec![[0.0; 2]; 4],
             others: 0,
-            others_delay: VecDeque::new(),
         };
         let (mut tap, mut out) = ([0.5f32; 8], [1.0f32; 8]);
         let list = |s: &mut [f32]| AudioBuffer {
@@ -1482,28 +1334,24 @@ mod tests {
 
     #[test]
     fn native_callback_sanitizes_other_channels() {
-        for limiter in [true, false] {
-            let mut cb = callback(0, 64);
-            cb.others = 2;
-            cb.others_delay = others_delay(2, 48000.0, limiter);
-            cb.dsp = Dsp::new(48000.0, &Params::new(&[], 0.0, limiter, false, 48000.0));
-            let mut tap = [0.0f32; 4 * 128];
-            for frame in tap.as_chunks_mut::<4>().0 {
-                frame[2] = f32::NAN;
-                frame[3] = f32::INFINITY;
-            }
-            let mut out = [9.0f32; 4 * 128];
-            // SAFETY: the buffers point at the live arrays
-            unsafe { cb.run(&[buffer(4, &mut tap)], &[buffer(4, &mut out)]) };
-            assert!(out.iter().all(|v| v.is_finite()));
-            assert!(
-                out.as_chunks::<4>()
-                    .0
-                    .iter()
-                    .all(|f| f[2] == 0.0 && f[3] == 0.0)
-            );
-            assert!(cb.others_delay.iter().all(|v| v.is_finite()));
+        let mut cb = callback(0, 64);
+        cb.others = 2;
+        cb.dsp = Dsp::new(48000.0, &Params::new(&[], 0.0, false, 48000.0));
+        let mut tap = [0.0f32; 4 * 128];
+        for frame in tap.as_chunks_mut::<4>().0 {
+            frame[2] = f32::NAN;
+            frame[3] = f32::INFINITY;
         }
+        let mut out = [9.0f32; 4 * 128];
+        // SAFETY: the buffers point at the live arrays
+        unsafe { cb.run(&[buffer(4, &mut tap)], &[buffer(4, &mut out)]) };
+        assert!(out.iter().all(|v| v.is_finite()));
+        assert!(
+            out.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|f| f[2] == 0.0 && f[3] == 0.0)
+        );
     }
 
     #[test]
@@ -1522,7 +1370,7 @@ mod tests {
         assert_eq!(watch.observe(96, later), Some(96));
         assert_eq!(watch.reported, 96);
         assert_eq!(watch.observe(0, later), None);
-        assert_eq!(watch.dry_latency(300), 492);
+        assert_eq!(watch.latency(300), 492);
     }
 
     const SPEAKERS: &str = "MacBook Pro Speakers";
@@ -1595,7 +1443,7 @@ mod tests {
         let own = tap::process_object(std::process::id() as i32).unwrap();
         // the rate it already runs at, so nothing is switched
         let rate = rate_of(device).unwrap();
-        let flat = Params::new(&[], 0.0, false, false, rate.into());
+        let flat = Params::new(&[], 0.0, false, rate.into());
         let ring = Arc::new(Ring::new());
         let io =
             NativeIo::open(Via::Tap(&desc), own, device, rate, 256, &flat, ring.clone()).unwrap();

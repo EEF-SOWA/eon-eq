@@ -156,8 +156,6 @@ pub struct Settings {
     /// A loaded file had more than 8 bands, so its original must be backed up before saving the fitted layout.
     #[serde(skip)]
     pub needs_lossy_backup: bool,
-    /// Turn peaks down before they clip.
-    pub limiter: bool,
     pub bands: Vec<Band>,
     /// A/B compare: drop the bands but keep the preamp so the level stays matched.
     pub bypass: bool,
@@ -208,7 +206,6 @@ impl Default for Settings {
             auto_preamp: true,
             preamp: 0.0,
             needs_lossy_backup: false,
-            limiter: true,
             bands: default_bands(),
             bypass: false,
             autostart: false,
@@ -517,7 +514,7 @@ pub fn effective_preamp_at(s: &Settings, fs: f64) -> f64 {
     }
 }
 
-/// The bands boost more than the preamp takes away, so the peak limiter turns loud passages down.
+/// The bands boost more than the preamp takes away, so peaks above 0 dBFS clip and distort.
 #[cfg(test)]
 pub fn boost_exceeds_preamp(s: &Settings) -> bool {
     boost_exceeds_preamp_at(s, s.samplerate as f64)
@@ -1201,7 +1198,7 @@ mod tests {
         assert_eq!((b3.freq, b3.gain, b3.q), (21950.0, 12.0, 0.1));
         let b4 = s.bands[3].sane(44100.0);
         assert_eq!((b4.freq, b4.q), (10.0, 20.0));
-        let p = crate::dsp::Params::new(&s.bands, 0.0, true, false, 44100.0);
+        let p = crate::dsp::Params::new(&s.bands, 0.0, false, 44100.0);
         assert!(p.coeffs.iter().flatten().all(|c| c.is_finite()));
         // the drawn curve and the auto preamp see the same clamped bands
         assert!(

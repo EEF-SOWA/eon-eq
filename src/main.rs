@@ -321,8 +321,7 @@ const USAGE_TIP: &str = "CPU and memory in use on the whole Mac, and the load of
 const ANALYZER_TIP: &str = "Live spectrum behind the curve: the filled area is the sound before the EQ, the line \
                             after it. Tilted 4.5 dB/octave so music reads flat.";
 const LATENCY_TIP: &str = "From an app playing a sound to the output playing it, as EON EQ reports it to macOS, \
-                           which delays video to match: the output's own latency, two buffers and the limiter's \
-                           lookahead.";
+                           which delays video to match: the output's own latency and two buffers.";
 const TAP_LATENCY_TIP: &str = "The process tap adds about 54 ms at a buffer of 128 frames, more with a larger one. \
                                macOS doesn't report it, so it isn't measured live. Low latency in Settings needs \
                                EON EQ.driver.";
@@ -809,8 +808,8 @@ struct CurveCache {
     /// `full`'s frequencies as 0..=1 across the log-frequency axis.
     full_x: Vec<f32>,
     pre: f64,
-    /// The preamp doesn't cover the largest boost.
-    limiting: bool,
+    /// The preamp doesn't cover the largest boost, so peaks may clip.
+    clipping: bool,
     /// (version, band) that `band_db` was computed for.
     band_key: Option<(u64, usize)>,
     /// One band's own response at the `full` frequencies.
@@ -834,7 +833,7 @@ impl CurveCache {
             self.full_x = self.full.iter().map(|p| norm_x(p[0])).collect();
             self.pre = eq::effective_preamp_at(s, fs);
             // an auto preamp covers the boost, so it isn't computed again
-            self.limiting = !s.auto_preamp && eq::boost_exceeds_preamp_at(s, fs);
+            self.clipping = !s.auto_preamp && eq::boost_exceeds_preamp_at(s, fs);
             self.key = Some((s.bands.clone(), rate, s.auto_preamp, s.preamp));
             self.version += 1;
         }
@@ -1070,7 +1069,6 @@ impl Shared {
             preamp: self.s.preamp.clamp(eq::PREAMP_MIN, 0.0),
             auto_preamp: self.s.auto_preamp,
             bypass: self.s.bypass,
-            limiter: self.s.limiter,
             low_latency: self.s.low_latency,
         }));
     }
@@ -1667,11 +1665,11 @@ impl Shared {
         changed
     }
 
-    /// Preamp value, its auto switch, the limiter switch and whether the peak limiter has to hold the EQ's boost back.
+    /// Preamp value, its auto switch and whether the preamp leaves the EQ's boost uncovered.
     fn preamp(&mut self, ui: &mut egui::Ui, rate: u32) -> bool {
         let mut changed = false;
         let curves = self.curves.get(&self.s, rate);
-        let (pre, limiter) = (curves.pre, curves.limiting && !self.s.bypass);
+        let (pre, clipping) = (curves.pre, curves.clipping && !self.s.bypass);
         ui.horizontal(|ui| {
             let name = ui.label(cap("PREAMP")).id;
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1700,9 +1698,7 @@ impl Shared {
         });
         let was_auto = self.s.auto_preamp;
         let auto_changed = switch(ui, &mut self.s.auto_preamp, "Auto")
-            .on_hover_text(
-                "Turn everything down by the largest EQ boost, so the limiter has little to do",
-            )
+            .on_hover_text("Turn everything down by the largest EQ boost, so peaks don't clip")
             .changed();
         if auto_changed {
             if was_auto && !self.s.auto_preamp {
@@ -1711,29 +1707,13 @@ impl Shared {
             }
             changed = true;
         }
-        let (text, color, tip) = if !self.s.limiter {
-            (
-                "Limiter off",
-                if limiter { ERR } else { skin().ink_dim },
-                "Peaks above 0 dB clip and distort. Use Auto or lower the preamp, or turn the limiter on.",
-            )
-        } else if limiter {
-            (
-                "Limiter active",
-                skin().accent,
-                "The EQ boosts more than the preamp takes away, so loud peaks are turned down instead of clipping. \
-                 Lower the preamp or use Auto to keep the full dynamics.",
-            )
-        } else {
-            (
-                "Limiter ready",
-                skin().ink,
-                "The preamp covers the EQ's boost, so only a rare peak of a loud song is turned down.",
-            )
-        };
-        changed |= switch(ui, &mut self.s.limiter, RichText::new(text).color(color))
-            .on_hover_text(tip)
-            .changed();
+        if clipping {
+            ui.label(RichText::new("Peaks may clip").color(ERR))
+                .on_hover_text(
+                    "The EQ boosts more than the preamp takes away, so peaks above 0 dB clip and \
+                     distort. Use Auto or lower the preamp.",
+                );
+        }
         changed
     }
 
@@ -2189,6 +2169,14 @@ impl Shared {
                 self.selected = nearest;
                 self.dragging = if resp.drag_started() { nearest } else { None };
             }
+            // the second click of a double click shouldn't undo the first
+            if resp.clicked()
+                && !resp.double_clicked()
+                && let Some(i) = nearest
+            {
+                self.s.bands[i].on = !self.s.bands[i].on;
+                changed = true;
+            }
             if resp.drag_stopped() {
                 self.dragging = None;
             }
@@ -2398,7 +2386,8 @@ impl Shared {
                 let name = format!("Band {} filter type: {}", i + 1, b.kind.label());
                 egui::WidgetInfo::labeled(egui::Role::Button, true, name)
             });
-            if switch.clicked() {
+            // the second click of a double click shouldn't undo the first
+            if switch.clicked() && !switch.double_clicked() {
                 b.on = !b.on;
                 changed = true;
             }
@@ -2560,7 +2549,7 @@ fn band_tip(i: usize, b: &Band) -> String {
     };
     let off = if b.on { "" } else { " (off)" };
     format!(
-        "Band {n}{off}: {kind}, {freq} Hz{gain}, Q {:.2}\nDrag to change {drag}. Click to select, then scroll to change Q.",
+        "Band {n}{off}: {kind}, {freq} Hz{gain}, Q {:.2}\nDrag to change {drag}. Click to switch it on or off, then scroll to change Q.",
         b.q
     )
 }
@@ -3944,7 +3933,18 @@ mod tests {
         }
 
         fn frame(&mut self, sh: &mut Shared, st: &Status, events: Vec<Event>) -> egui::FullOutput {
-            self.time += 1.0;
+            self.frame_dt(sh, st, 1.0, events)
+        }
+
+        /// Draws one frame `dt` seconds after the last.
+        fn frame_dt(
+            &mut self,
+            sh: &mut Shared,
+            st: &Status,
+            dt: f64,
+            events: Vec<Event>,
+        ) -> egui::FullOutput {
+            self.time += dt;
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 time: Some(self.time),
@@ -3967,6 +3967,18 @@ mod tests {
                 m.area_rect(tip.id)
             })
         }
+    }
+
+    /// Draws a frame with a primary-button click at `pos`, frames close enough together to count as a click.
+    fn click(h: &mut Hover, sh: &mut Shared, st: &Status, pos: Pos2) {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.frame_dt(sh, st, 0.05, vec![Event::PointerMoved(pos), button(true)]);
+        h.frame_dt(sh, st, 0.05, vec![button(false)]);
     }
 
     /// Resting the pointer on any control, enabled or not, explains it inside the window.
@@ -4050,6 +4062,70 @@ mod tests {
         assert_eq!(sh.selected, Some(1));
         assert!(sh.s.bands[1].gain > tuned().bands[1].gain + 1.0);
         assert!(sh.dirty_save.is_some());
+    }
+
+    /// Clicking a numbered dot on the graph switches its band on and off without moving it.
+    #[test]
+    fn clicking_a_band_dot_switches_it_on_and_off() {
+        let (mut sh, st) = (shared(tuned()), playing());
+        sh.mode = ViewMode::Popover;
+        let mut h = Hover::new(POP_SIZE);
+        h.frame(&mut sh, &st, vec![]);
+        let out = h.frame(&mut sh, &st, vec![]);
+        let dot = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == "2" => {
+                    Some(t.pos + t.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let (freq, gain) = (sh.s.bands[1].freq, sh.s.bands[1].gain);
+        for on in [false, true] {
+            sh.dirty_save = None;
+            click(&mut h, &mut sh, &st, dot);
+            assert_eq!(sh.s.bands[1].on, on);
+            assert_eq!(sh.selected, Some(1));
+            assert_eq!((sh.s.bands[1].freq, sh.s.bands[1].gain), (freq, gain));
+            assert!(sh.dirty_save.is_some());
+            // past the double-click window, so the next click starts fresh
+            h.frame_dt(&mut sh, &st, 0.5, vec![]);
+        }
+        // a double click toggles once instead of undoing itself
+        click(&mut h, &mut sh, &st, dot);
+        click(&mut h, &mut sh, &st, dot);
+        assert!(!sh.s.bands[1].on);
+    }
+
+    /// Double-clicking a band's numbered switch in the strip also toggles it once.
+    #[test]
+    fn double_clicking_a_band_switch_toggles_once() {
+        let (mut sh, st) = (shared(tuned()), playing());
+        let mut h = Hover::new(FULL_SIZE);
+        h.frame(&mut sh, &st, vec![]);
+        let out = h.frame(&mut sh, &st, vec![]);
+        let bounds = out
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .find_map(|(_, n)| {
+                (n.label() == Some("Band 2 on"))
+                    .then(|| n.bounds())
+                    .flatten()
+            })
+            .unwrap();
+        let pos = Pos2::new(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        click(&mut h, &mut sh, &st, pos);
+        assert!(!sh.s.bands[1].on);
+        click(&mut h, &mut sh, &st, pos);
+        assert!(!sh.s.bands[1].on);
     }
 
     /// Nothing mutes the apps while stopped, so the app doesn't claim it.

@@ -17,17 +17,16 @@ A lightweight macOS 14.2+ menu bar app for system-wide 8-band parametric EQ, wri
 
 ```text
 System audio → Core Audio Process Tap or EON EQ.driver
-             → Preamp + 8-band PEQ + 0.5 ms S-curve lookahead peak limiter
+             → Preamp + 8-band PEQ
              → Your DAC / speakers
 ```
 
-The DSP signal path runs directly inside the audio callback with zero heap allocations, locks, or syscalls, and is verified against [CamillaDSP](https://github.com/HEnquist/camilladsp) v5 (sample-accurate, difference below −150 dB with the limiter idle).
+The DSP signal path runs directly inside the audio callback with zero heap allocations, locks, or syscalls, and is verified against [CamillaDSP](https://github.com/HEnquist/camilladsp) v5 (sample-accurate, difference below −150 dB).
 
 ## Features
 
 - **8-band parametric EQ**: Peak, Low shelf, High shelf, Low pass, and High pass filters (`10 Hz`–Nyquist, `−24` to `+12 dB`, `Q 0.1–20.0`).
 - **Auto preamp & level-matched A/B bypass**: Auto preamp compensates for positive EQ gain; Bypass turns off the EQ bands while keeping the preamp active so loudness stays matched.
-- **0.5 ms S-curve peak limiter**: Smooth lookahead limiting (`−0.1 dBFS` ceiling) that toggles live without dropping the audio route or leaking muted audio; when turned off, lookahead drops to 0 frames (anything above `0 dBFS` clips).
 - **Real-time spectrum analyzer**: Pre-EQ (filled) and post-EQ (line) spectrum behind the response curve, tilted `4.5 dB/octave` on a `90 dB` scale.
 - **Presets, EqAPO & Undo/Redo**: Save/load presets, import and copy Equalizer APO text (`More › Copy as EqAPO` / `Import`), and undo/redo up to 100 edits (`Cmd+Z`, `Shift+Cmd+Z`).
 - **Automatic device & sample rate tracking**: Follows macOS default output changes (checked every 2 s), adapts automatically to hardware sample rate changes, and auto-recovers after USB DAC unplugging or sleep/wake.
@@ -40,14 +39,14 @@ The DSP signal path runs directly inside the audio callback with zero heap alloc
 ### Editor
 
 - **Header**: engine state, output sample rate, latency (low-latency mode), system CPU and RAM, and DSP load, next to **Settings**, **EQ on / Bypassed** and **Start / Stop**.
-- **Graph**: drag a numbered dot to set frequency and gain; scroll over the graph to change the selected band's Q. The amber line is the EQ curve, the dashed line is the same curve with the preamp, and the thin coloured line is the selected band alone.
+- **Graph**: click a numbered dot to switch its band on or off, drag it to set frequency and gain; scroll over the graph to change the selected band's Q. The amber line is the EQ curve, the dashed line is the same curve with the preamp, and the thin coloured line is the selected band alone.
 - **Analyzer**: the filled area is the sound before the EQ, the thin light line after it.
 - **Band strip**: click a number to switch the band on or off and the small curve to pick its filter type. Drag frequency, gain or Q, or double-click to type.
-- **Output section**: peak and RMS meters with a 2 s peak hold, preamp (manual or **Auto**), limiter and **Mute**. A red counter appears when samples clip.
+- **Output section**: peak and RMS meters with a 2 s peak hold, preamp (manual or **Auto**) and **Mute**. A warning appears when the preamp doesn't cover the EQ's boost, and a red counter appears when samples clip.
 
 ### Menu bar graph and settings
 
-Left-click the menu bar icon for the EQ graph under one row of controls: EQ, Mute, preset, output and **Full EQ**. Drag a dot to set frequency and gain, scroll to change Q. Right-click it for Start/Stop, Troubleshooting and Quit.
+Left-click the menu bar icon for the EQ graph under one row of controls: EQ, Mute, preset, output and **Full EQ**. Click a dot to switch its band on or off, drag it to set frequency and gain, scroll to change Q. Right-click it for Start/Stop, Troubleshooting and Quit.
 
 <img src="assets/screenshots/settings.png" alt="Settings window: output, sample rate, buffer, routing and startup options">
 
@@ -57,7 +56,7 @@ Output, sample rate and buffer size, following the macOS default output, call ap
 
 | Mode | Driver needed | Typical added latency | Notes |
 |---|---|---|---|
-| **Low latency** (default when installed) | `EON EQ.driver` | **~4–6 ms** at 48 kHz / 64-frame buffer, depending on the output device (the limiter adds 0.5 ms; configurable `16–4096` frames). The header shows the current value. | Virtual output with bidirectional volume/mute sync, ring headroom probing, and safe read-advance with automatic underrun fallback. |
+| **Low latency** (default when installed) | `EON EQ.driver` | **~4–6 ms** at 48 kHz / 64-frame buffer, depending on the output device (configurable `16–4096` frames). The header shows the current value. | Virtual output with bidirectional volume/mute sync, ring headroom probing, and safe read-advance with automatic underrun fallback. |
 | **Process Tap** (out of the box) | None | **~54 ms** at 128-frame buffer | Native macOS 14.2+ Core Audio Process Tap. Mutes source playback while reading stream 1 (channels 3+ pass through without EQ). |
 
 - In **Low latency** mode, `EON EQ` appears as the macOS output device only while processing is active. Stopping, quitting, or a crash immediately restores the physical output. Apps pinned to a specific hardware output (such as a DAW) bypass the EQ.

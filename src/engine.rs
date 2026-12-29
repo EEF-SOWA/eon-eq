@@ -22,7 +22,6 @@ pub struct NativeConfig {
     pub auto_preamp: bool,
     /// Drop the bands but keep the auto/preamp level matched.
     pub bypass: bool,
-    pub limiter: bool,
     /// Through EON EQ.driver when it can be used.
     pub low_latency: bool,
 }
