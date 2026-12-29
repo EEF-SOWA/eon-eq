@@ -162,6 +162,14 @@ impl Biquad {
         }
     }
 
+    fn active(&self) -> bool {
+        let [b0, b1, b2, a1, a2] = self.coeffs.now;
+        // A flat band can still be gliding or playing out its stored energy.
+        self.active_left() > 0
+            || [b0, b1, b2] != [1.0, a1, a2]
+            || [self.s1, self.s2] != [[0.0; 2]; 2]
+    }
+
     fn active_left(&self) -> usize {
         self.coeffs.left.max(self.fade_left)
     }
@@ -216,9 +224,9 @@ impl Biquad {
     }
 
     #[inline(always)]
-    fn run(&mut self, x: [f64; 2]) -> [f64; 2] {
+    fn run(&mut self, x: [f64; 2], gliding: bool) -> [f64; 2] {
         let y = Self::step(self.coeffs.now, &mut self.s1, &mut self.s2, x);
-        if self.fade_left == 0 {
+        if !gliding || self.fade_left == 0 {
             return y;
         }
         let old = Self::step(self.old_coeffs, &mut self.old_s1, &mut self.old_s2, x);
@@ -342,12 +350,20 @@ impl Limiter {
     /// Every gain in the mean is low enough for each peak in the window, so the mean is too.
     #[inline(always)]
     fn gain(&mut self, level: f64) -> f64 {
-        let needed = LIMIT / self.loudest(level.max(LIMIT));
+        let needed = if level <= LIMIT && self.peaks.is_empty() {
+            // After a peak leaves the window the release still has to run.
+            if self.held == 1.0 {
+                return 1.0;
+            }
+            1.0
+        } else {
+            LIMIT / self.loudest(level)
+        };
         self.held = needed.min(self.held + (needed - self.held) * self.release);
         self.ramp2.push(self.ramp1.push(self.held))
     }
 
-    /// The highest level of the window that ends with `level`.
+    /// The highest level in the current window, floored at the limiter threshold.
     #[inline(always)]
     fn loudest(&mut self, level: f64) -> f64 {
         while self.peaks.back().is_some_and(|p| p.1 <= level) {
@@ -357,9 +373,11 @@ impl Limiter {
         if self.peaks.front().is_some_and(expired) {
             self.peaks.pop_front();
         }
-        self.peaks.push_back((self.frame, level));
+        if level > LIMIT {
+            self.peaks.push_back((self.frame, level));
+        }
         self.frame += 1;
-        self.peaks.front().map_or(level, |p| p.1)
+        self.peaks.front().map_or(LIMIT, |p| p.1)
     }
 }
 
@@ -419,14 +437,15 @@ impl Dsp {
     /// Processes stereo frames in place.
     pub fn process(&mut self, frames: &mut [[f32; 2]]) -> BlockStats {
         let mut stats = BlockStats::default();
+        let active = self.biquads.each_ref().map(Biquad::active);
         let gliding = self.glide_left().min(frames.len());
         let (glide, steady) = frames.split_at_mut(gliding);
         for frame in glide {
             self.advance();
-            self.run(frame, &mut stats);
+            self.run(frame, &mut stats, active, true);
         }
         for frame in steady {
-            self.run(frame, &mut stats);
+            self.run(frame, &mut stats, active, false);
         }
         stats
     }
@@ -456,12 +475,20 @@ impl Dsp {
     }
 
     #[inline(always)]
-    fn run(&mut self, frame: &mut [f32; 2], stats: &mut BlockStats) {
+    fn run(
+        &mut self,
+        frame: &mut [f32; 2],
+        stats: &mut BlockStats,
+        active: [bool; N_BANDS],
+        gliding: bool,
+    ) {
         // a single NaN would stay in the filters for good
         let input = frame.map(|x| if x.is_finite() { x } else { 0.0 });
         let mut x = input.map(|x| f64::from(x) * self.preamp);
-        for biquad in &mut self.biquads {
-            x = biquad.run(x);
+        for (biquad, on) in self.biquads.iter_mut().zip(active) {
+            if on {
+                x = biquad.run(x, gliding);
+            }
         }
         let x = self.limiter.run(x, self.limiter_amount.now[0]);
         *frame = x.map(|x| (x * self.fade.now[0]) as f32);
@@ -598,6 +625,25 @@ mod tests {
     }
 
     #[test]
+    fn switching_a_band_off_keeps_the_tail_after_the_glide() {
+        let start = params(&[band(Kind::Peaking, 60.0, 12.0, 20.0)], 0.0);
+        let glide = frames_in(COEFFS_MS, RATE);
+        let run = |block| {
+            let mut dsp = settled(RATE, &start);
+            dsp.process(&mut sine(60.0, 0.1, RATE, 4800));
+            dsp.set(&params(&[], 0.0));
+            let mut tail = vec![[0.0; 2]; glide + 4096];
+            for chunk in tail.chunks_mut(block) {
+                dsp.process(chunk);
+            }
+            tail
+        };
+        let whole = run(glide + 4096);
+        assert!(peak(&whole[glide + lookahead_frames(RATE, true)..]) > 0.0);
+        assert!(run(glide) == whole);
+    }
+
+    #[test]
     fn limiter_never_lets_a_sample_past_its_threshold() {
         let threshold = 10f64.powf(-0.1 / 20.0);
         let boost = [band(Kind::Peaking, 1000.0, 12.0, 1.0)];
@@ -632,6 +678,7 @@ mod tests {
             let held = (0..window).map(|_| gain(0.0)).last().unwrap();
             assert!((held - 0.5).abs() < 0.01, "{held} at {rate}");
             let later = (0..frames_in(150.0, rate)).map(|_| gain(0.0)).last();
+            assert!(limiter.peaks.is_empty());
             let want = 1.0 - (1.0 - held) * (-1.0f64).exp();
             assert!((later.unwrap() - want).abs() < 0.001, "{later:?} at {rate}");
         }
@@ -734,6 +781,8 @@ mod tests {
         };
         let mut limiter = Limiter::new(RATE, true);
         let before = sizes(&limiter);
+        assert_eq!(limiter.gain(LIMIT), 1.0);
+        assert!(limiter.peaks.is_empty());
         // falling levels hide nothing, the most peaks the window can hold
         for i in 0..1000 {
             limiter.run([1000.0 - f64::from(i); 2], 1.0);
@@ -1013,6 +1062,11 @@ mod tests {
         };
         time("steady", &mut dsp, &|_, _| {});
         let flat = params(&[], -6.0);
+        let mut bypass = settled(RATE, &flat);
+        time("flat", &mut bypass, &|_, _| {});
+        bypass.process(&mut [[4.0; 2]]);
+        bypass.process(&mut vec![[0.0; 2]; frames_in(5000.0, RATE)]);
+        time("flat after peak", &mut bypass, &|_, _| {});
         let boost = params(&bands, 0.0);
         time("gliding", &mut dsp, &|dsp, i| {
             dsp.set(if i % 2 == 0 { &flat } else { &boost })

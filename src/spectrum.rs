@@ -52,50 +52,35 @@ impl Ring {
         self.rate.store(hz, Ordering::Relaxed);
     }
 
-    /// Windowed real samples packed as even -> `re`, odd -> `im` for an N/2-point real-to-complex FFT.
+    /// Pack even/odd samples in bit-reversed order so the FFT never needs to swap them.
     fn latest_packed_windowed(&self, window: &[f32], re: &mut [f32], im: &mut [f32], end: usize) {
         let start = end & MASK;
-        let mut idx = start;
-        let mut w = 0;
-        for k in 0..HALF {
-            let even = f32::from_bits(self.buf[idx].load(Ordering::Relaxed)) * window[w];
-            idx = (idx + 1) & MASK;
-            let odd = f32::from_bits(self.buf[idx].load(Ordering::Relaxed)) * window[w + 1];
-            idx = (idx + 1) & MASK;
-            re[k] = even;
-            im[k] = odd;
-            w += 2;
+        let sample = |i: usize| {
+            f32::from_bits(self.buf[(start + i) & MASK].load(Ordering::Relaxed)) * window[i]
+        };
+        for i in 0..HALF {
+            let k = i.reverse_bits() >> (usize::BITS - HALF.ilog2());
+            re[k] = sample(2 * i);
+            im[k] = sample(2 * i + 1);
         }
     }
 }
 
-/// In-place radix-2 FFT of length `m` (power of two); `tw` holds e^(-2πik/N) for k < N/2, strided by `N / len`.
+/// In-place radix-2 FFT of bit-reversed input; `tw` holds e^(-2πik/N) for k < N/2, strided by `N / len`.
 fn fft_radix2(re: &mut [f32], im: &mut [f32], tw: &[(f32, f32)]) {
     let m = re.len();
-    let mut j = 0;
-    for i in 1..m {
-        let mut bit = m >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
     let mut len = 2;
     while len <= m {
         let (half, step) = (len / 2, N / len);
-        for start in (0..m).step_by(len) {
+        for (r, i) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
+            let (ar, br) = r.split_at_mut(half);
+            let (ai, bi) = i.split_at_mut(half);
             for k in 0..half {
                 let (c, s) = tw[k * step];
-                let (a, b) = (start + k, start + k + half);
-                let (tr, ti) = (re[b] * c - im[b] * s, re[b] * s + im[b] * c);
-                (re[b], im[b]) = (re[a] - tr, im[a] - ti);
-                re[a] += tr;
-                im[a] += ti;
+                let (tr, ti) = (br[k] * c - bi[k] * s, br[k] * s + bi[k] * c);
+                (br[k], bi[k]) = (ar[k] - tr, ai[k] - ti);
+                ar[k] += tr;
+                ai[k] += ti;
             }
         }
         len <<= 1;
@@ -316,9 +301,10 @@ mod tests {
         let (mut re, mut im) = (vec![0.0; HALF], vec![0.0; HALF]);
         let end = ring.pos.load(Ordering::Acquire);
         ring.latest_packed_windowed(&[1.0; N], &mut re, &mut im, end);
-        let read: Vec<f32> = re.iter().zip(&im).flat_map(|(&a, &b)| [a, b]).collect();
-        let newest: Vec<f32> = (10..N + 10).map(|n| n as f32).collect();
-        assert_eq!(read, newest);
+        for i in 0..HALF {
+            let k = i.reverse_bits() >> (usize::BITS - HALF.ilog2());
+            assert_eq!([re[k], im[k]], [(10 + 2 * i) as f32, (11 + 2 * i) as f32]);
+        }
     }
 
     #[test]

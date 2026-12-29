@@ -390,20 +390,30 @@ pub fn coeffs(b: &Band, fs: f64) -> [f64; 5] {
     [b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0]
 }
 
-fn mag_db(c: &[f64; 5], w: f64) -> f64 {
-    // |b0 + b1 z^-1 + b2 z^-2| / |1 + a1 z^-1 + a2 z^-2| with z = e^{jw}
-    let (s1, c1) = w.sin_cos();
-    let (s2, c2) = (2.0 * w).sin_cos();
-    let nr = c[0] + c[1] * c1 + c[2] * c2;
-    let ni = -(c[1] * s1 + c[2] * s2);
-    let dr = 1.0 + c[3] * c1 + c[4] * c2;
-    let di = -(c[3] * s1 + c[4] * s2);
-    10.0 * ((nr * nr + ni * ni) / (dr * dr + di * di)).log10()
+fn response_power(cs: &[[f64; 5]], w: f64) -> f64 {
+    if cs.is_empty() {
+        return 1.0;
+    }
+    // Multiply numerator and denominator by z so every band shares one sin/cos pair.
+    let (s, c) = w.sin_cos();
+    cs.iter()
+        .map(|&[b0, b1, b2, a1, a2]| {
+            let nr = (b0 + b2) * c + b1;
+            let ni = (b0 - b2) * s;
+            let dr = (1.0 + a2) * c + a1;
+            let di = (1.0 - a2) * s;
+            (nr * nr + ni * ni) / (dr * dr + di * di)
+        })
+        .product()
+}
+
+fn mag_db(cs: &[[f64; 5]], w: f64) -> f64 {
+    10.0 * response_power(cs, w).log10()
 }
 
 /// One band's gain in dB at frequency `f`.
 pub fn band_db_at(b: &Band, fs: f64, f: f64) -> f64 {
-    mag_db(&coeffs(b, fs), 2.0 * PI * f / fs)
+    mag_db(&[coeffs(b, fs)], 2.0 * PI * f / fs)
 }
 
 /// Combined EQ response (without preamp) at log-spaced points from 20 Hz to 20 kHz.
@@ -417,7 +427,7 @@ pub fn response(bands: &[Band], fs: f64, points: usize) -> Vec<[f64; 2]> {
         .map(|i| {
             let f = F_MIN * (F_MAX / F_MIN).powf(i as f64 / (points - 1) as f64);
             let w = 2.0 * PI * f / fs;
-            [f, cs.iter().map(|c| mag_db(c, w)).sum()]
+            [f, mag_db(&cs, w)]
         })
         .collect()
 }
@@ -481,14 +491,15 @@ pub fn auto_preamp(bands: &[Band], fs: f64) -> f64 {
         .iter()
         .flat_map(|c| stationary_frequencies(c, fs).into_iter().flatten());
     let edge = (fs / 2.0 - 1.0).max(0.0);
-    let peak = grid
+    let peak_power = grid
         .chain(local)
         .chain(stationary)
         .map(|f| {
             let w = 2.0 * PI * f.clamp(0.0, edge) / fs;
-            cs.iter().map(|c| mag_db(c, w)).sum::<f64>()
+            response_power(&cs, w)
         })
-        .fold(0.0, f64::max);
+        .fold(1.0, f64::max);
+    let peak = 10.0 * peak_power.log10();
     // 1e-6 absorbs float noise at an exact boost; + 0.0 turns -0.0 into 0.0 for display
     -(peak * 10.0 - 1e-6).ceil() / 10.0 + 0.0
 }
@@ -1232,12 +1243,12 @@ mod tests {
             gain: 6.0,
             ..Band::default()
         };
-        let c = coeffs(&b, 48000.0);
-        assert!((mag_db(&c, 2.0 * PI * 1000.0 / 48000.0) - 6.0).abs() < 0.01);
+        assert!((band_db_at(&b, 48000.0, b.freq) - 6.0).abs() < 0.01);
     }
 
     #[test]
     fn auto_preamp_cancels_boost_only() {
+        assert_eq!(auto_preamp(&default_bands(), 48000.0), 0.0);
         let cut = Band {
             gain: -5.0,
             ..Band::default()
@@ -1256,6 +1267,7 @@ mod tests {
             q: 20.0,
             ..Band::default()
         };
+        assert_eq!(auto_preamp(&vec![narrow.clone(); N_BANDS], 48000.0), -48.0);
         assert_eq!(auto_preamp(&[narrow], 48000.0), -6.0);
         let shelf = Band {
             kind: Kind::Lowshelf,
@@ -1562,11 +1574,11 @@ mod tests {
         ] {
             let bands = [mk(kind)];
             let p = auto_preamp(&bands, fs);
-            let c = coeffs(&bands[0], fs);
+            let cs = [coeffs(&bands[0], fs)];
             let hi = fs / 2.0 - 1.0;
             // the resonance just below Nyquist is only a few Hz wide, which a log sweep steps over
             let peak = (0..(hi * 10.0) as usize)
-                .map(|i| mag_db(&c, 2.0 * PI * (i as f64 / 10.0) / fs))
+                .map(|i| mag_db(&cs, 2.0 * PI * (i as f64 / 10.0) / fs))
                 .fold(0.0, f64::max);
             assert!(
                 (peak + p).abs() <= 0.2,
