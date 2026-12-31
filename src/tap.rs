@@ -30,7 +30,7 @@ pub const CALL_APP_BUNDLE_IDS: &[&str] = &[
     "com.kakao.KakaoTalkMac",
 ];
 /// DAWs that need a larger IO buffer when running alongside system audio.
-pub const DAW_APP_BUNDLE_IDS: &[&str] = &[
+const DAW_APP_BUNDLE_IDS: &[&str] = &[
     "com.ableton.live",
     "com.apple.logic10",
     "com.cockos.reaper",
@@ -631,9 +631,9 @@ pub fn any_process_running_input(ids: &[ObjectId]) -> bool {
         .any(|&p| get::<u32>(p, PROCESS_RUNNING_INPUT, SCOPE_GLOBAL).is_ok_and(|v| v != 0))
 }
 
-/// Whether any process matching `bundle_ids` runs audio IO now; None when the process list can't be read.
-pub fn any_bundle_running(bundle_ids: &[&str]) -> Option<bool> {
-    let ids = process_objects_by_bundle_ids(bundle_ids)?;
+/// Whether any DAW runs audio IO now; None when the process list can't be read.
+pub fn daw_running() -> Option<bool> {
+    let ids = process_objects_by_bundle_ids(DAW_APP_BUNDLE_IDS)?;
     Some(
         ids.iter()
             .any(|&p| get::<u32>(p, PROCESS_RUNNING, SCOPE_GLOBAL).is_ok_and(|v| v != 0)),

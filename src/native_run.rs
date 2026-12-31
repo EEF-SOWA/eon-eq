@@ -499,21 +499,15 @@ impl Runner {
     }
 
     fn apply(&mut self, c: NativeConfig) -> Result<(), String> {
+        let next_buffer = self.effective_buffer(&c);
         // nothing plays: `recover` opens the route with it when something does
         let unchanged = |old: &NativeConfig| {
-            !needs_restart(
-                old,
-                &c,
-                self.rate,
-                self.effective_buffer(old),
-                self.effective_buffer(&c),
-            )
+            !needs_restart(old, &c, self.rate, self.effective_buffer(old), next_buffer)
         };
         if self.resting && self.wanted.as_ref().is_some_and(unchanged) {
             self.wanted = Some(c);
             return Ok(());
         }
-        let next_buffer = self.effective_buffer(&c);
         let keep = match (&self.live, &self.wanted) {
             (Some(l), Some(old)) => !needs_restart(old, &c, l.rate, l.buffer, next_buffer),
             _ => false,
@@ -613,17 +607,17 @@ impl Runner {
     }
 
     fn scan_daw(&mut self) {
-        let enabled = self
+        if !self
             .wanted
             .as_ref()
-            .is_some_and(|c| c.daw_buffer > c.buffer);
-        let active = if enabled {
-            tap::any_bundle_running(tap::DAW_APP_BUNDLE_IDS)
-        } else {
-            Some(false)
-        };
+            .is_some_and(|c| c.daw_buffer > c.buffer)
+        {
+            self.last_daw_active = None;
+            return;
+        }
+        let active = tap::daw_running();
         self.last_daw_active =
-            call_active_update(self.last_daw_active, enabled, active, Instant::now());
+            call_active_update(self.last_daw_active, true, active, Instant::now());
     }
 
     /// Leaves the call apps that run now out of the tap. When that fails it keeps the last ones, and the next scan
@@ -1310,42 +1304,20 @@ mod tests {
         let higher = cfg(512, 256);
         let off = cfg(64, 0);
         let lower = cfg(32, 256);
+        let restart = |r: &Runner, a, b| {
+            needs_restart(a, b, 48000, r.effective_buffer(a), r.effective_buffer(b))
+        };
 
         assert_eq!(r.effective_buffer(&base), 64);
-        assert!(!needs_restart(
-            &base,
-            &off,
-            48000,
-            64,
-            r.effective_buffer(&off)
-        ));
+        assert!(!restart(&r, &base, &off));
 
         r.last_daw_active = Some(Instant::now());
         assert_eq!(r.effective_buffer(&base), 256);
         assert_eq!(r.effective_buffer(&higher), 512);
         assert_eq!(r.effective_buffer(&off), 64);
 
-        assert!(needs_restart(
-            &off,
-            &base,
-            48000,
-            r.effective_buffer(&off),
-            r.effective_buffer(&base)
-        ));
-        assert!(!needs_restart(
-            &base,
-            &lower,
-            48000,
-            r.effective_buffer(&base),
-            r.effective_buffer(&lower)
-        ));
-        assert!(needs_restart(
-            &base,
-            &off,
-            48000,
-            r.effective_buffer(&base),
-            r.effective_buffer(&off)
-        ));
+        assert!(restart(&r, &off, &base));
+        assert!(!restart(&r, &base, &lower));
 
         r.wanted = Some(base);
         r.publish(None);

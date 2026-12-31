@@ -50,7 +50,7 @@ Left-click the menu bar icon for the EQ graph under one row of controls: EQ, Mut
 
 <img src="assets/screenshots/settings.png" alt="Settings window: output, sample rate, buffer, routing and startup options">
 
-Output, sample rate, buffer size, DAW buffer (raises the minimum buffer while a DAW such as Ableton Live runs audio, default `256` frames), following the macOS default output, call app exclusion, low latency and startup.
+Output, sample rate, buffer size, DAW buffer (minimum while a DAW runs, default `256`), following the macOS default output, call app exclusion, low latency and startup.
 
 ## Capture Modes & Latency
 
