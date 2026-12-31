@@ -150,6 +150,8 @@ pub struct Settings {
     pub playback: String,
     pub samplerate: u32,
     pub chunksize: u32,
+    /// Minimum IO buffer while a DAW runs audio; 0 disables automatic switching.
+    pub daw_buffer: u32,
     pub mute: bool,
     pub auto_preamp: bool,
     pub preamp: f64,
@@ -202,6 +204,7 @@ impl Default for Settings {
             playback: String::new(),
             samplerate: 48000,
             chunksize: 64,
+            daw_buffer: 256,
             mute: false,
             auto_preamp: true,
             preamp: 0.0,
@@ -1373,6 +1376,7 @@ mod tests {
     fn defaults_follow_the_output_and_exclude_calls() {
         let s = Settings::default();
         assert_eq!(s.chunksize, 64);
+        assert_eq!(s.daw_buffer, 256);
         assert!(s.follow_default_output && s.exclude_call_apps);
     }
 
@@ -1381,6 +1385,7 @@ mod tests {
         let s: Settings =
             serde_json::from_str(r#"{"capture":"BlackHole 2ch","volume":-12.0}"#).unwrap();
         assert!(s.presets.is_empty() && !s.bypass && !s.start_hidden);
+        assert_eq!(s.daw_buffer, 256);
         assert!(s.follow_default_output && s.exclude_call_apps);
     }
 

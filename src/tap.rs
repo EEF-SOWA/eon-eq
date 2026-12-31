@@ -29,6 +29,16 @@ pub const CALL_APP_BUNDLE_IDS: &[&str] = &[
     "ru.keepcoder.Telegram",
     "com.kakao.KakaoTalkMac",
 ];
+/// DAWs that need a larger IO buffer when running alongside system audio.
+pub const DAW_APP_BUNDLE_IDS: &[&str] = &[
+    "com.ableton.live",
+    "com.apple.logic10",
+    "com.cockos.reaper",
+    "com.bitwig.studio",
+    "com.image-line.flstudio",
+    "com.presonus.studioone2",
+    "com.avid.ProTools",
+];
 
 #[repr(C)]
 pub struct PropertyAddress {
@@ -48,6 +58,7 @@ const BUNDLE_ID_TO_PLUGIN: u32 = fourcc(b"bidp");
 const PID_TO_PROCESS: u32 = fourcc(b"id2p");
 const PROCESS_LIST: u32 = fourcc(b"prs#");
 const PROCESS_BUNDLE_ID: u32 = fourcc(b"pbid");
+const PROCESS_RUNNING: u32 = fourcc(b"pir?");
 const PROCESS_RUNNING_INPUT: u32 = fourcc(b"piri");
 const PROCESS_RUNNING_OUTPUT: u32 = fourcc(b"piro");
 const NOMINAL_RATE: u32 = fourcc(b"nsrt");
@@ -618,6 +629,15 @@ pub fn process_objects_by_bundle_ids(bundle_ids: &[&str]) -> Option<Vec<ObjectId
 pub fn any_process_running_input(ids: &[ObjectId]) -> bool {
     ids.iter()
         .any(|&p| get::<u32>(p, PROCESS_RUNNING_INPUT, SCOPE_GLOBAL).is_ok_and(|v| v != 0))
+}
+
+/// Whether any process matching `bundle_ids` runs audio IO now; None when the process list can't be read.
+pub fn any_bundle_running(bundle_ids: &[&str]) -> Option<bool> {
+    let ids = process_objects_by_bundle_ids(bundle_ids)?;
+    Some(
+        ids.iter()
+            .any(|&p| get::<u32>(p, PROCESS_RUNNING, SCOPE_GLOBAL).is_ok_and(|v| v != 0)),
+    )
 }
 
 /// Whether another process than ours plays to an output now, silence included; true when the list can't be read.
@@ -1231,5 +1251,7 @@ mod tests {
         assert!(!matches_bundle_id("com.apple.Music", t));
         assert!(!matches_bundle_id("", t));
         assert!(!matches_bundle_id("us.zoom.xos", &[]));
+        assert!(matches_bundle_id("com.ableton.live", DAW_APP_BUNDLE_IDS));
+        assert!(!matches_bundle_id("com.apple.Music", DAW_APP_BUNDLE_IDS));
     }
 }

@@ -205,6 +205,8 @@ fn full_rect_on(sc: tray::Screen, saved: Vec2) -> Rect {
 
 /// The Buffer (chunksize) choices.
 const CHUNKSIZES: [u32; 9] = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
+/// The minimum buffer choices while a DAW runs audio; 0 turns automatic switching off.
+const DAW_BUFFERS: [u32; 5] = [0, 128, 256, 512, 1024];
 
 /// macOS activation can briefly unfocus a freshly shown popover; focus loss within this doesn't dismiss it.
 const POPOVER_GRACE: Duration = Duration::from_millis(250);
@@ -1064,6 +1066,7 @@ impl Shared {
             output: self.s.playback.clone(),
             rate: self.s.samplerate,
             buffer: self.s.chunksize,
+            daw_buffer: self.s.daw_buffer,
             bands: self.s.bands.clone(),
             // the engine works out an auto preamp itself, for the rate it really runs at
             preamp: self.s.preamp.clamp(eq::PREAMP_MIN, 0.0),
@@ -1854,6 +1857,34 @@ impl Shared {
                     .on_hover_text(
                         "IO buffer in frames; smaller means lower latency. Raise it if underruns occur.",
                     );
+                ui.end_row();
+                ui.label("DAW buffer");
+                ui.horizontal(|ui| {
+                    let label = |b| {
+                        if b == 0 {
+                            "Off".into()
+                        } else {
+                            format!("{b} frames")
+                        }
+                    };
+                    egui::ComboBox::from_id_salt("daw_buf")
+                        .width(240.0)
+                        .selected_text(label(self.s.daw_buffer))
+                        .show_ui(ui, |ui| {
+                            for b in DAW_BUFFERS {
+                                changed |= ui
+                                    .selectable_value(&mut self.s.daw_buffer, b, label(b))
+                                    .changed();
+                            }
+                        })
+                        .response
+                        .on_hover_text(
+                            "Minimum IO buffer while a DAW (Ableton Live, Logic, REAPER...) runs audio.",
+                        );
+                    if st.daw_buffer_active {
+                        ui.label(RichText::new("Active").small().color(skin().ink_dim));
+                    }
+                });
                 ui.end_row();
             });
         ui.add_space(8.0);
@@ -3561,6 +3592,28 @@ mod tests {
             nodes.iter().any(|(_, n)| n.value() == Some(text))
         };
         assert!(shows(&nodes, "4.7 ms"));
+        let mut settings = Hover::new(FULL_SIZE);
+        let daw_idle = playing();
+        settings.frame(&mut sh, &daw_idle, vec![]);
+        let s_nodes = settings
+            .frame(&mut sh, &daw_idle, vec![])
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes;
+        assert!(shows(&s_nodes, "DAW buffer"));
+        assert!(!shows(&s_nodes, "Active"));
+        let daw_active = Status {
+            daw_buffer_active: true,
+            ..playing()
+        };
+        let s_nodes = settings
+            .frame(&mut sh, &daw_active, vec![])
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes;
+        assert!(shows(&s_nodes, "Active"));
         let tap = Status {
             latency_ms: None,
             ..playing()

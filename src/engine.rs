@@ -17,6 +17,7 @@ pub struct NativeConfig {
     pub output: String,
     pub rate: u32,
     pub buffer: u32,
+    pub daw_buffer: u32,
     pub bands: Vec<Band>,
     pub preamp: f64,
     pub auto_preamp: bool,
@@ -69,6 +70,8 @@ pub struct Status {
     pub error: String,
     /// What the low latency path is doing, for the settings window; empty when it's off.
     pub low_latency: &'static str,
+    /// Buffer was raised for a running DAW.
+    pub daw_buffer_active: bool,
     /// Shared, so the UI's per-frame Status clone doesn't copy every device name.
     pub playback_devices: Arc<[String]>,
 }

@@ -70,6 +70,8 @@ struct Live {
     io: NativeIo,
     /// The output's real rate, which the coefficients are made for.
     rate: u32,
+    /// The requested buffer size used to open this route.
+    buffer: u32,
     call_apps: Vec<ObjectId>,
 }
 
@@ -126,6 +128,8 @@ struct Runner {
     waiting_for_standard: bool,
     /// When a call app was last seen recording; None once the call is over.
     last_call_active: Option<Instant>,
+    /// When a DAW was last seen running audio IO; None once idle.
+    last_daw_active: Option<Instant>,
     last_call_scan: Instant,
     /// A route replacement requested while muted, waiting to be applied on unmute.
     pending_apply: Option<DeferredApply>,
@@ -146,10 +150,17 @@ fn dbfs(v: f32) -> f32 {
     20.0 * v.max(1e-10).log10()
 }
 
-/// Whether `new` needs other devices or buffers than `old`, which runs at `rate`; anything else only changes
-/// parameters.
-fn needs_restart(old: &NativeConfig, new: &NativeConfig, rate: u32) -> bool {
-    (&old.output, old.buffer, old.low_latency) != (&new.output, new.buffer, new.low_latency)
+/// Whether `new` needs other devices or buffers than `old`, which runs at `rate` with `live_buffer`; anything else
+/// only changes parameters.
+fn needs_restart(
+    old: &NativeConfig,
+    new: &NativeConfig,
+    rate: u32,
+    live_buffer: u32,
+    next_buffer: u32,
+) -> bool {
+    (&old.output, old.low_latency) != (&new.output, new.low_latency)
+        || live_buffer != next_buffer
         || (new.rate != old.rate && new.rate != rate)
 }
 
@@ -203,6 +214,7 @@ impl Runner {
             asleep_before: false,
             waiting_for_standard: false,
             last_call_active: None,
+            last_daw_active: None,
             last_call_scan: Instant::now(),
             pending_apply: None,
             source_pending: false,
@@ -370,16 +382,18 @@ impl Runner {
         (self.resting, self.last_playing) = (false, self.last_try);
         self.rate = rate;
         self.scan_call_apps();
+        self.scan_daw();
         let Some(c) = &self.wanted else {
             return Ok(());
         };
+        let buffer = self.effective_buffer(c);
         let ready = self.driver_ready(c, rate);
         if ready {
             let start = || {
                 NativeIo::start_low_latency(
                     &c.output,
                     rate,
-                    c.buffer,
+                    buffer,
                     &self.params(c, rate),
                     self.sh.spectrum.clone(),
                 )
@@ -396,7 +410,7 @@ impl Runner {
             }
             match io {
                 Ok(io) => {
-                    self.went_live(io, rate, Vec::new());
+                    self.went_live(io, rate, buffer, Vec::new());
                     return Ok(());
                 }
                 Err(e) => {
@@ -427,22 +441,23 @@ impl Runner {
         let io = NativeIo::start(
             &c.output,
             rate,
-            c.buffer,
+            buffer,
             &apps,
             &self.params(c, rate),
             self.sh.spectrum.clone(),
         )
         .inspect_err(|e| self.open_failed(e))?;
-        self.went_live(io, rate, apps);
+        self.went_live(io, rate, buffer, apps);
         Ok(())
     }
 
-    fn went_live(&mut self, io: NativeIo, rate: u32, call_apps: Vec<ObjectId>) {
+    fn went_live(&mut self, io: NativeIo, rate: u32, buffer: u32, call_apps: Vec<ObjectId>) {
         self.clipped_base = 0;
         self.settled();
         self.live = Some(Live {
             io,
             rate,
+            buffer,
             call_apps,
         });
     }
@@ -468,7 +483,8 @@ impl Runner {
         }
         let on_driver = l.io.low_latency();
         let revoked = !on_driver && tap::tcc_preflight() != TccStatus::Granted;
-        if on_driver == self.driver_ready(c, l.rate) && !revoked {
+        let buffer_changed = l.buffer != self.effective_buffer(c);
+        if on_driver == self.driver_ready(c, l.rate) && !revoked && !buffer_changed {
             return Ok(());
         }
         let (rate, output) = (l.rate, c.output.clone());
@@ -484,13 +500,22 @@ impl Runner {
 
     fn apply(&mut self, c: NativeConfig) -> Result<(), String> {
         // nothing plays: `recover` opens the route with it when something does
-        let unchanged = |old: &NativeConfig| !needs_restart(old, &c, self.rate);
+        let unchanged = |old: &NativeConfig| {
+            !needs_restart(
+                old,
+                &c,
+                self.rate,
+                self.effective_buffer(old),
+                self.effective_buffer(&c),
+            )
+        };
         if self.resting && self.wanted.as_ref().is_some_and(unchanged) {
             self.wanted = Some(c);
             return Ok(());
         }
+        let next_buffer = self.effective_buffer(&c);
         let keep = match (&self.live, &self.wanted) {
-            (Some(l), Some(old)) => !needs_restart(old, &c, l.rate),
+            (Some(l), Some(old)) => !needs_restart(old, &c, l.rate, l.buffer, next_buffer),
             _ => false,
         };
         let health = self.live.as_ref().map(|l| l.io.health());
@@ -507,10 +532,19 @@ impl Runner {
             return Ok(());
         }
         if keep {
+            let enabling = self
+                .wanted
+                .as_ref()
+                .is_none_or(|old| old.daw_buffer <= old.buffer)
+                && c.daw_buffer > c.buffer;
             self.pending_apply = None;
             self.retry = RETRY;
             self.wanted = Some(c);
             self.push_params();
+            if enabling {
+                self.scan_daw();
+                return self.sync_source();
+            }
             return Ok(());
         }
         let resting = self.resting.then_some(self.rate);
@@ -568,6 +602,28 @@ impl Runner {
             Instant::now(),
         );
         apps
+    }
+
+    fn effective_buffer(&self, c: &NativeConfig) -> u32 {
+        if self.last_daw_active.is_some() {
+            c.buffer.max(c.daw_buffer)
+        } else {
+            c.buffer
+        }
+    }
+
+    fn scan_daw(&mut self) {
+        let enabled = self
+            .wanted
+            .as_ref()
+            .is_some_and(|c| c.daw_buffer > c.buffer);
+        let active = if enabled {
+            tap::any_bundle_running(tap::DAW_APP_BUNDLE_IDS)
+        } else {
+            Some(false)
+        };
+        self.last_daw_active =
+            call_active_update(self.last_daw_active, enabled, active, Instant::now());
     }
 
     /// Leaves the call apps that run now out of the tap. When that fails it keeps the last ones, and the next scan
@@ -662,9 +718,16 @@ impl Runner {
             .live
             .as_ref()
             .map(|l| (l.io.meters(), l.io.clipped(), l.rate, l.io.latency()));
+        let daw_buffer_active = self
+            .live
+            .as_ref()
+            .zip(self.wanted.as_ref())
+            .is_some_and(|(l, c)| l.buffer > c.buffer);
         let mut st = self.sh.status.lock().unwrap();
-        let mut changed = (st.running, st.resting) != (live.is_some(), self.resting);
-        (st.running, st.resting) = (live.is_some(), self.resting);
+        let mut changed = (st.running, st.resting, st.daw_buffer_active)
+            != (live.is_some(), self.resting, daw_buffer_active);
+        (st.running, st.resting, st.daw_buffer_active) =
+            (live.is_some(), self.resting, daw_buffer_active);
         if let Some(e) = error
             && st.error != e
         {
@@ -777,6 +840,7 @@ pub fn run(rx: Receiver<Cmd>, sh: Shared, mute: bool, exclude_call_apps: bool) {
                     r.resting = false;
                     r.asleep_before = false;
                     r.last_call_active = None;
+                    r.last_daw_active = None;
                     r.pending_apply = None;
                     r.source_pending = false;
                     error = Some(String::new());
@@ -830,6 +894,7 @@ pub fn run(rx: Receiver<Cmd>, sh: Shared, mute: bool, exclude_call_apps: bool) {
         }
         if r.live.is_some() && r.last_call_scan.elapsed() >= CALL_APP_SCAN {
             r.sync_call_apps();
+            r.scan_daw();
             // after the scan, so a call that starts or ends moves the sound right away
             if let Err(e) = r.sync_source() {
                 error = Some(e);
@@ -884,7 +949,7 @@ mod tests {
         let edit = |f: fn(&mut NativeConfig)| {
             let mut b = a.clone();
             f(&mut b);
-            needs_restart(&a, &b, 96000)
+            needs_restart(&a, &b, 96000, a.buffer, b.buffer)
         };
         assert!(!edit(|c| c.preamp = -6.0));
         assert!(!edit(|c| c.bands = crate::eq::default_bands()));
@@ -1075,7 +1140,7 @@ mod tests {
         let deferred = |mute, health, f: fn(&mut NativeConfig)| {
             let mut new = old.clone();
             f(&mut new);
-            assert!(needs_restart(&old, &new, 48000));
+            assert!(needs_restart(&old, &new, 48000, old.buffer, new.buffer));
             apply_deferred(mute, health, Some(&old), &new)
         };
         let same_output: [fn(&mut NativeConfig); 3] = [
@@ -1229,6 +1294,62 @@ mod tests {
             driver_wait(LOW_LATENCY_RETRY_MAX, DRIVER_PROVEN),
             LOW_LATENCY_RETRY
         );
+    }
+
+    #[test]
+    fn daw_buffer_raises_when_active_and_only_restarts_when_effective_buffer_changes() {
+        let mut r = stopped_runner();
+        let cfg = |buffer, daw_buffer| NativeConfig {
+            output: "DAC".into(),
+            rate: 48000,
+            buffer,
+            daw_buffer,
+            ..Default::default()
+        };
+        let base = cfg(64, 256);
+        let higher = cfg(512, 256);
+        let off = cfg(64, 0);
+        let lower = cfg(32, 256);
+
+        assert_eq!(r.effective_buffer(&base), 64);
+        assert!(!needs_restart(
+            &base,
+            &off,
+            48000,
+            64,
+            r.effective_buffer(&off)
+        ));
+
+        r.last_daw_active = Some(Instant::now());
+        assert_eq!(r.effective_buffer(&base), 256);
+        assert_eq!(r.effective_buffer(&higher), 512);
+        assert_eq!(r.effective_buffer(&off), 64);
+
+        assert!(needs_restart(
+            &off,
+            &base,
+            48000,
+            r.effective_buffer(&off),
+            r.effective_buffer(&base)
+        ));
+        assert!(!needs_restart(
+            &base,
+            &lower,
+            48000,
+            r.effective_buffer(&base),
+            r.effective_buffer(&lower)
+        ));
+        assert!(needs_restart(
+            &base,
+            &off,
+            48000,
+            r.effective_buffer(&base),
+            r.effective_buffer(&off)
+        ));
+
+        r.wanted = Some(base);
+        r.publish(None);
+        assert!(!r.sh.status.lock().unwrap().daw_buffer_active);
     }
 
     #[test]
