@@ -44,6 +44,8 @@ pub const MONO: &str = "The output device needs two channels";
 /// Errors of `start_low_latency`: the output never asked for sound, and the driver didn't deliver any.
 pub const ASLEEP: &str = "The output device didn't start";
 const NO_SOUND: &str = "No sound came through EON EQ.driver";
+pub const VOICE_ISOLATION: &str =
+    "EQ input missing with Voice Isolation on. Set EON EQ's Mic Mode to Standard.";
 /// Fixed-point scale of the sums of squares, so meters can take them with one atomic swap.
 const SUM_SCALE: f64 = (1u64 << 32) as f64;
 
@@ -347,6 +349,12 @@ fn frames_of(b: &AudioBuffer) -> usize {
 
 /// Copies the first two of the interleaved `tap`'s `channels` from frame `at` on; silence past its end.
 fn read_tap(tap: &[f32], channels: usize, at: usize, out: &mut [[f32; 2]]) {
+    if channels == 2
+        && let Some(src) = tap.as_chunks::<2>().0.get(at..at + out.len())
+    {
+        out.copy_from_slice(src);
+        return;
+    }
     let mut frames = tap.chunks_exact(channels.max(2)).skip(at);
     for dst in out {
         *dst = frames.next().map_or([0.0; 2], |f| [f[0], f[1]]);
@@ -364,9 +372,20 @@ unsafe fn write_output(output: &[AudioBuffer], at: usize, frames: &[[f32; 2]]) {
         if channels > 0 && first < 2 {
             // SAFETY: see above
             let samples = unsafe { samples(b) };
+            if first == 0
+                && channels == 2
+                && let Some(dst) = samples
+                    .as_chunks_mut::<2>()
+                    .0
+                    .get_mut(at..at + frames.len())
+            {
+                dst.copy_from_slice(frames);
+                return;
+            }
             for (dst, src) in samples.chunks_exact_mut(channels).skip(at).zip(frames) {
-                for (dst, src) in dst.iter_mut().zip(&src[first..]) {
-                    *dst = *src;
+                dst[0] = src[first];
+                if first == 0 && channels >= 2 {
+                    dst[1] = src[1];
                 }
             }
         }
@@ -407,8 +426,7 @@ impl Callback {
             unsafe { samples(b) }.fill(0.0);
         }
         let total = output.first().map_or(0, frames_of);
-        let mut at = 0;
-        while at < total {
+        for at in (0..total).step_by(self.scratch.len()) {
             let n = (total - at).min(self.scratch.len());
             let block = &mut self.scratch[..n];
             read_tap(tap, channels, at, block);
@@ -421,6 +439,9 @@ impl Callback {
             self.shared.record(n, &stats);
             // SAFETY: see above
             unsafe { write_output(output, at, block) };
+            if self.others == 0 {
+                continue;
+            }
             // the tap muted the other channels too, e.g. a DAW's cue mix: they pass without EQ
             let out: &mut [f32] = match output.first() {
                 // SAFETY: see above
@@ -442,7 +463,6 @@ impl Callback {
                     }
                 }
             }
-            at += n;
         }
         let end = self.shared.now();
         self.shared.buffer.store(total as u32, Ordering::Relaxed);
@@ -556,9 +576,10 @@ fn aggregate_input_offset(aggregate: ObjectId) -> u32 {
 }
 
 /// How far ahead the loopback can read: no more than the aggregate lags, with `margin` frames of headroom left.
-fn safe_advance(extra_input: u32, min_headroom: u32, margin: u32) -> u32 {
-    if min_headroom == u32::MAX {
-        // nothing was observed
+fn safe_advance(extra_input: u32, stats: (u32, u64, u32), margin: u32) -> u32 {
+    let (min_headroom, underruns, advance) = stats;
+    // Only successful reads contribute to min_headroom, so a missed read invalidates the probe.
+    if min_headroom == u32::MAX || underruns != 0 || advance != 0 {
         return 0;
     }
     extra_input
@@ -805,6 +826,14 @@ impl NativeIo {
             };
             inputs.len() > own_len && !outputs.is_empty() && rate_of(device) == Some(rate)
         }) {
+            // On output-only devices macOS can ignore the preferred mic mode.
+            if own_len > 0
+                && tap_inputs.is_ok_and(|inputs| inputs.len() == own_len)
+                && tap_outputs.is_ok_and(|outputs| !outputs.is_empty())
+                && tap::voice_isolation()
+            {
+                return Err(VOICE_ISOLATION.into());
+            }
             return Err("The aggregate device didn't come up".into());
         }
         let tap_index = tap_index_from(own_inputs, tap_inputs.clone())?;
@@ -860,7 +889,13 @@ impl NativeIo {
         let (mut route, mut latency_fixed, mut reported_buffer) = (None, 0, 0);
         if let Source::Loopback { devices, .. } = &source {
             // devices taken again keep the last advance, which would spoil the measurement; an old driver has none
-            let _ = devices.set_advance(0);
+            if let Err(e) = devices.set_advance(0)
+                && devices.headroom().is_some()
+            {
+                return Err(e);
+            }
+            // A 512-frame writer can overstate the headroom available to low-latency players.
+            let sized = set(devices.output, BUFFER_FRAME_SIZE, &buffer, "size the probe").is_ok();
             // a silent loopback would silence the Mac once apps play into it
             let mut probe = IoProcGuard::create(devices.output, probe_proc, std::ptr::null_mut())?;
             probe.start()?;
@@ -872,11 +907,7 @@ impl NativeIo {
                     output,
                 });
                 // a USB output that was stopped a moment ago can come up without running
-                if let Err(e) = io.restart() {
-                    // as below
-                    std::mem::forget(callback);
-                    return Err(e);
-                }
+                io.restart()?;
                 // and one that was asleep takes its time
                 let t = Instant::now();
                 while !runs() && t.elapsed() < STALL {
@@ -887,13 +918,18 @@ impl NativeIo {
             let heard =
                 || devices.set_rate(rate).is_ok() && shared.in_peak[0].load(Ordering::Relaxed) != 0;
             if !settles(heard) {
-                // CoreAudio may fail to stop a callback that isn't running right, as `CallbackPtr` handles
-                std::mem::forget(callback);
                 return Err(if runs() { NO_SOUND } else { ASLEEP }.into());
             }
             // while the probe plays: without a writer there is no headroom
             thread::sleep(MEASURE);
-            let headroom = devices.headroom();
+            let headroom = if sized
+                && get::<u32>(devices.output, BUFFER_FRAME_SIZE, SCOPE_GLOBAL)
+                    .is_ok_and(|frames| frames > 0 && frames <= buffer)
+            {
+                devices.headroom()
+            } else {
+                None
+            };
             drop(probe);
             let actual_buffer = effective_buffer(shared.buffer.load(Ordering::Relaxed), buffer);
             reported_buffer = actual_buffer;
@@ -901,8 +937,8 @@ impl NativeIo {
             let base_latency = total_latency(actual_buffer, latency_fixed);
             let margin = frames_in(ADVANCE_MARGIN_MS, rate.into()) as u32;
             let mut advance = 0;
-            if let Some((min_headroom, ..)) = headroom {
-                let want = safe_advance(aggregate_input_offset(device), min_headroom, margin);
+            if let Some(stats) = headroom {
+                let want = safe_advance(aggregate_input_offset(device), stats, margin);
                 if want > 0 && devices.set_advance(want).is_ok() {
                     advance = want;
                 }
@@ -1089,13 +1125,15 @@ mod tests {
 
     #[test]
     fn native_advance_stays_within_the_headroom() {
-        assert_eq!(safe_advance(204, u32::MAX, 72), 0);
-        assert_eq!(safe_advance(0, 204, 72), 0);
-        assert_eq!(safe_advance(204, 71, 72), 0);
+        assert_eq!(safe_advance(204, (u32::MAX, 0, 0), 72), 0);
+        assert_eq!(safe_advance(204, (204, 1, 0), 72), 0);
+        assert_eq!(safe_advance(204, (204, 0, 32), 72), 0);
+        assert_eq!(safe_advance(0, (204, 0, 0), 72), 0);
+        assert_eq!(safe_advance(204, (71, 0, 0), 72), 0);
         // measured on a USB interface
-        assert_eq!(safe_advance(204, 204, 72), 132);
-        assert_eq!(safe_advance(204, 5000, 72), 204);
-        assert_eq!(safe_advance(5000, 5000, 72), 512);
+        assert_eq!(safe_advance(204, (204, 0, 0), 72), 132);
+        assert_eq!(safe_advance(204, (5000, 0, 0), 72), 204);
+        assert_eq!(safe_advance(5000, (5000, 0, 0), 72), 512);
     }
 
     #[test]
@@ -1187,6 +1225,27 @@ mod tests {
             assert_eq!(out, [0.0; 40]);
         }
         unsafe { cb.run(&input, &[]) };
+    }
+
+    #[test]
+    fn native_stereo_impulse_has_no_block_delay_or_channel_bleed() {
+        for rate in [44100., 48000., 96000.] {
+            let mut cb = callback(0, 64);
+            cb.rate = rate;
+            cb.dsp = Dsp::new(rate, &Params::new(&[], 0.0, false, rate));
+            cb.dsp.process(&mut vec![[0.0; 2]; rate as usize]);
+            for n in [0, 1, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 65] {
+                let mut tap = vec![0.0; n * 2];
+                if n > 0 {
+                    tap[0] = 0.5;
+                    tap[2 * n - 1] = -0.25;
+                }
+                let mut out = vec![9.0; n * 2];
+                // SAFETY: the buffers point at distinct live arrays.
+                unsafe { cb.run(&[buffer(2, &mut tap)], &[buffer(2, &mut out)]) };
+                assert_eq!(out, tap, "{rate} Hz, {n} frames");
+            }
+        }
     }
 
     #[test]

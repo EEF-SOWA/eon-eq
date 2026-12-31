@@ -8,7 +8,7 @@ use crate::engine::{
     call_apps, drop_stale_applies, filter_playback_devices, poll_sleep,
 };
 use crate::eq::auto_preamp;
-use crate::native::{ASLEEP, Health, MONO, Meters, NativeIo};
+use crate::native::{ASLEEP, Health, MONO, Meters, NativeIo, VOICE_ISOLATION};
 use crate::spectrum::Ring;
 use crate::tap::{self, ObjectId, TccStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -122,6 +122,8 @@ struct Runner {
     driver_retry: Duration,
     /// The last try through the driver ended with `ASLEEP`.
     asleep_before: bool,
+    /// Both sources need the input hidden by Voice Isolation.
+    waiting_for_standard: bool,
     /// When a call app was last seen recording; None once the call is over.
     last_call_active: Option<Instant>,
     last_call_scan: Instant,
@@ -199,6 +201,7 @@ impl Runner {
             driver_after: Instant::now(),
             driver_retry: LOW_LATENCY_RETRY,
             asleep_before: false,
+            waiting_for_standard: false,
             last_call_active: None,
             last_call_scan: Instant::now(),
             pending_apply: None,
@@ -344,12 +347,26 @@ impl Runner {
             return !self.asleep_before;
         }
         self.asleep_before = false;
-        e != MONO && at_rate
+        e != MONO && e != VOICE_ISOLATION && at_rate
+    }
+
+    fn open_failed(&mut self, e: &str) {
+        // A slow open can already have consumed the retry interval before the UI sees the error.
+        if e == ASLEEP || e == VOICE_ISOLATION {
+            self.last_try = Instant::now();
+            self.waiting_for_standard = e == VOICE_ISOLATION;
+            self.retry = if self.waiting_for_standard {
+                RETRY
+            } else {
+                next_retry(self.retry, Duration::ZERO)
+            };
+        }
     }
 
     /// Starts `wanted` at `rate`, through the driver if possible.
     fn open(&mut self, rate: u32) -> Result<(), String> {
         self.last_try = Instant::now();
+        self.waiting_for_standard = false;
         (self.resting, self.last_playing) = (false, self.last_try);
         self.rate = rate;
         self.scan_call_apps();
@@ -368,7 +385,11 @@ impl Runner {
                 )
             };
             let mut io = start();
-            if io.as_ref().is_err_and(|e| e != ASLEEP) && !self.sh.stop.load(Ordering::SeqCst) {
+            if io
+                .as_ref()
+                .is_err_and(|e| e != ASLEEP && e != VOICE_ISOLATION)
+                && !self.sh.stop.load(Ordering::SeqCst)
+            {
                 // macOS can hold on to the buffers of the last devices; the next ones are new
                 driver::wait_until_gone();
                 io = start();
@@ -383,11 +404,7 @@ impl Runner {
                     let at_rate = audio::device_sample_rate(&c.output) == Some(rate);
                     if !self.blame_driver(&e, at_rate) {
                         self.sh.status.lock().unwrap().low_latency = "";
-                        if e == ASLEEP {
-                            // the try itself took longer than the first wait
-                            self.last_try = Instant::now();
-                            self.retry = next_retry(self.retry, Duration::ZERO);
-                        }
+                        self.open_failed(&e);
                         return Err(e);
                     }
                     self.driver_failed();
@@ -414,7 +431,8 @@ impl Runner {
             &apps,
             &self.params(c, rate),
             self.sh.spectrum.clone(),
-        )?;
+        )
+        .inspect_err(|e| self.open_failed(e))?;
         self.went_live(io, rate, apps);
         Ok(())
     }
@@ -573,6 +591,12 @@ impl Runner {
         }
     }
 
+    fn retry_due(&self, voice_isolation: impl FnOnce() -> bool) -> bool {
+        let elapsed = self.last_try.elapsed();
+        elapsed >= self.retry
+            && (!self.waiting_for_standard || elapsed >= RETRY_MAX || !voice_isolation())
+    }
+
     /// Brings a broken or not yet started engine back; Ok(false) when there was nothing to do.
     fn recover(&mut self) -> Result<bool, String> {
         let health = self.live.as_ref().map(|l| l.io.health());
@@ -586,9 +610,11 @@ impl Runner {
         let Some(wanted) = &self.wanted else {
             return Ok(false);
         };
+        if self.live.is_none() && !self.retry_due(tap::voice_isolation) {
+            return Ok(false);
+        }
         let output = wanted.output.clone();
         let rate = match &self.live {
-            None if self.last_try.elapsed() < self.retry => return Ok(false),
             None => retry_rate(
                 self.force_rate,
                 self.rate,
@@ -1128,6 +1154,25 @@ mod tests {
 
     fn stopped_runner() -> Runner {
         Runner::new(Shared::new(), false, false)
+    }
+
+    #[test]
+    fn mic_mode_recovery_does_not_keep_reopening_or_leave_the_driver_on_cooldown() {
+        let mut r = stopped_runner();
+        r.last_try -= RETRY_MAX;
+        r.retry = RETRY_MAX;
+        assert!(r.retry_due(|| panic!("unrelated error")));
+        assert!(!r.blame_driver(VOICE_ISOLATION, true));
+        r.open_failed(VOICE_ISOLATION);
+        // The error is still local to the control loop, before publish().
+        assert!(!r.retry_due(|| panic!("same tick")));
+        r.last_try -= RETRY;
+        assert!(!r.retry_due(|| true));
+        assert!(r.retry_due(|| false));
+        assert!(r.driver_after <= Instant::now());
+        assert_eq!(r.driver_retry, LOW_LATENCY_RETRY);
+        r.last_try -= RETRY_MAX;
+        assert!(r.retry_due(|| true));
     }
 
     #[test]

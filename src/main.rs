@@ -1544,12 +1544,7 @@ impl Shared {
                 });
             });
         });
-        if let Some(e) = engine_error(st) {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(ERR, e);
-                self.help_button(ui);
-            });
-        }
+        self.error_banner(ui, st);
         self.tcc_banner(ui);
         if let Some(hint) = self.virtual_output_hint() {
             ui.colored_label(WARN, hint);
@@ -1631,6 +1626,28 @@ impl Shared {
         {
             self.start();
         }
+    }
+
+    fn error_banner(&mut self, ui: &mut egui::Ui, st: &Status) {
+        let Some(e) = engine_error(st) else { return };
+        ui.horizontal_wrapped(|ui| {
+            if self.mode == ViewMode::Popover {
+                ui.label(RichText::new(e).small().color(ERR));
+            } else {
+                ui.colored_label(ERR, e);
+            }
+            if e == native::VOICE_ISOLATION
+                && ui
+                    .small_button("Mic Mode...")
+                    .on_hover_text("Open macOS microphone modes")
+                    .clicked()
+            {
+                tap::show_mic_modes();
+            }
+            if self.mode == ViewMode::Full {
+                self.help_button(ui);
+            }
+        });
     }
 
     fn help_button(&mut self, ui: &mut egui::Ui) {
@@ -3175,9 +3192,7 @@ impl Shared {
             if let Some(hint) = self.virtual_output_hint() {
                 ui.label(RichText::new(hint).small().color(WARN));
             }
-            if let Some(e) = engine_error(st) {
-                ui.label(RichText::new(e).small().color(ERR));
-            }
+            self.error_banner(ui, st);
             self.notes(ui);
             let rate = self.active_rate(st);
             // 14 is the graph's own top and bottom margin, 22 the usage line and its gap
@@ -3553,6 +3568,19 @@ mod tests {
         assert!(shows(&frame(&mut sh, &tap, FULL_SIZE), "via tap"));
         sh.mode = ViewMode::Popover;
         frame(&mut sh, &Status::default(), POP_SIZE);
+        let blocked = Status {
+            error: native::VOICE_ISOLATION.into(),
+            ..Status::default()
+        };
+        for (mode, size) in [(ViewMode::Popover, POP_SIZE), (ViewMode::Full, FULL_SIZE)] {
+            sh.mode = mode;
+            let nodes = frame(&mut sh, &blocked, size);
+            assert!(
+                nodes.iter().any(
+                    |(_, n)| n.role() == egui::Role::Button && n.label() == Some("Mic Mode...")
+                )
+            );
+        }
     }
 
     /// Tab reaches a band's gain, which selects the band, and an arrow key moves it one 0.1 dB step.

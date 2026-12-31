@@ -174,6 +174,9 @@ unsafe extern "C" {
 #[link(name = "Foundation", kind = "framework")]
 unsafe extern "C" {}
 
+#[link(name = "AVFoundation", kind = "framework")]
+unsafe extern "C" {}
+
 #[link(name = "objc")]
 unsafe extern "C" {
     fn objc_getClass(name: *const c_char) -> Id;
@@ -363,6 +366,30 @@ pub fn tcc_preflight() -> TccStatus {
 /// Microphone permission of this app, which reading any input device needs; read without prompting.
 pub fn microphone_preflight() -> TccStatus {
     preflight("kTCCServiceMicrophone")
+}
+
+/// Control Center's selection outlives the route that failed to open.
+pub fn voice_isolation() -> bool {
+    type Mode = unsafe extern "C" fn(Id, Sel) -> isize;
+    // SAFETY: +preferredMicrophoneMode returns an NSInteger, 2 for Voice Isolation.
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let mode = msg!(Mode)(class(c"AVCaptureDevice"), sel(c"preferredMicrophoneMode"));
+        objc_autoreleasePoolPop(pool);
+        mode == 2
+    }
+}
+
+/// Only macOS can change the mode. Called from the editor on the main thread.
+pub fn show_mic_modes() {
+    // SAFETY: +showSystemUserInterface: takes an NSInteger, 2 for Microphone Modes.
+    unsafe {
+        msg!(MsgSetInt)(
+            class(c"AVCaptureDevice"),
+            sel(c"showSystemUserInterface:"),
+            2,
+        )
+    }
 }
 
 fn preflight(service: &str) -> TccStatus {
