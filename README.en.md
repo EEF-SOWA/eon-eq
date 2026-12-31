@@ -1,17 +1,8 @@
 # EON EQ
 
-[한국어](README.md) | **English**
+[한국어](README.md) | **English** | [Install](#install)
 
 <p align="center"><img src="assets/screenshots/editor.png" width="860" alt="EON EQ editor: response curve over the live spectrum, eight band columns and input/output meters"></p>
-
-## Download
-
-**[Get the latest release](https://github.com/EEF-SOWA/eon-eq/releases/latest)**
-
-- **macOS 14.2 or later** (Apple silicon only): download `EON-EQ-macOS.zip` and move `EON EQ.app` to `/Applications/`. There is no Windows version.
-- For the one-line Terminal install and the optional low-latency driver, see [Install](#install).
-
-The app isn't notarized by Apple, so macOS blocks the first launch: allow it in **System Settings › Privacy & Security › Open Anyway**.
 
 A lightweight macOS 14.2+ menu bar app for system-wide 8-band parametric EQ, written in Rust. Works out of the box through macOS Core Audio Process Tap—no BlackHole or third-party loopback driver required—with an optional built-in Core Audio HAL driver (`EON EQ.driver`) for low-latency playback.
 
@@ -34,19 +25,14 @@ The DSP signal path runs directly inside the audio callback with zero heap alloc
 
 ## A Look Around
 
-*Screenshots are rendered by the app's own UI code with sample settings and levels.*
-
 ### Editor
 
 - **Header**: engine state, output sample rate, latency (low-latency mode), system CPU and RAM, and DSP load, next to **Settings**, **EQ on / Bypassed** and **Start / Stop**.
 - **Graph**: click a numbered dot to switch its band on or off, drag it to set frequency and gain; scroll over the graph to change the selected band's Q. The amber line is the EQ curve, the dashed line is the same curve with the preamp, and the thin coloured line is the selected band alone.
-- **Analyzer**: the filled area is the sound before the EQ, the thin light line after it.
 - **Band strip**: click a number to switch the band on or off and the small curve to pick its filter type. Drag frequency, gain or Q, or double-click to type.
 - **Output section**: peak and RMS meters with a 2 s peak hold, preamp (manual or **Auto**) and **Mute**. A warning appears when the preamp doesn't cover the EQ's boost, and a red counter appears when samples clip.
 
-### Menu bar graph and settings
-
-Left-click the menu bar icon for the EQ graph under one row of controls: EQ, Mute, preset, output and **Full EQ**. Click a dot to switch its band on or off, drag it to set frequency and gain, scroll to change Q. Right-click it for Start/Stop, Troubleshooting and Quit.
+### Settings
 
 <img src="assets/screenshots/settings.png" alt="Settings window: output, sample rate, buffer, routing and startup options">
 
@@ -66,7 +52,7 @@ Output, sample rate, buffer size, DAW buffer (minimum while a DAW runs, default 
 
 ## Install
 
-Needs macOS 14.2 or later on Apple silicon (on an Intel Mac, build from source). In Terminal:
+Needs macOS 14.2 or later on Apple silicon (on an Intel Mac, build from source). There is no Windows version. In Terminal:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/EEF-SOWA/eon-eq/main/install.sh | sh
@@ -82,7 +68,7 @@ The driver needs an administrator password and restarts `coreaudiod`, so sound s
 
 - **Update**: quit EON EQ and run the same command again.
 - **Uninstall**: quit EON EQ and use `--uninstall` in place of `--driver`. It removes the app and the driver; your settings stay.
-- **By hand**: download `EON-EQ-macOS.zip` from [Releases](https://github.com/EEF-SOWA/eon-eq/releases/latest) and move the app to `/Applications`. The app isn't notarized by Apple, so macOS blocks the first launch: allow it in **System Settings › Privacy & Security › Open Anyway**.
+- **By hand**: download `EON-EQ.zip` from [Releases](https://github.com/EEF-SOWA/eon-eq/releases/latest) and move the app to `/Applications`. The app isn't notarized by Apple, so macOS blocks the first launch: allow it in **System Settings › Privacy & Security › Open Anyway**.
 
 ### First start
 

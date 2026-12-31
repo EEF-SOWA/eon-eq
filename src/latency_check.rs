@@ -1,6 +1,6 @@
 //! Hand-run latency measurement of the engine.
 
-use crate::audio::AudioBuffer;
+use crate::audio::{buffers, frames_of, samples_ref};
 use crate::tap::{
     AggregateSpec, IoProcGuard, ObjectId, TapDescription, TapDevice, nominal_rate, process_object,
 };
@@ -8,19 +8,6 @@ use std::ffi::c_void;
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
-
-/// Uniform noise from a fixed seed, different on each channel.
-fn noise(frames: usize, level: f64) -> Vec<[f32; 2]> {
-    let mut seed = [0x9E37_79B9_7F4A_7C15u64, 0xD1B5_4A32_D192_ED03];
-    let mut next = |c: usize| {
-        let s = &mut seed[c];
-        *s ^= *s << 13;
-        *s ^= *s >> 7;
-        *s ^= *s << 17;
-        (((*s >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0) * level) as f32
-    };
-    (0..frames).map(|_| [next(0), next(1)]).collect()
-}
 
 /// The lag in `lags` where `y[i + lag]` best matches `x[i]`, and the normalized correlation there.
 fn best_lag(x: &[f32], y: &[f32], lags: RangeInclusive<isize>) -> (isize, f64) {
@@ -45,7 +32,15 @@ fn best_lag(x: &[f32], y: &[f32], lags: RangeInclusive<isize>) -> (isize, f64) {
 
 #[test]
 fn best_lag_finds_a_synthetic_delay() {
-    let x: Vec<f32> = noise(4000, 0.5).iter().map(|f| f[0]).collect();
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let x: Vec<f32> = (0..4000)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (((seed >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0) * 0.5) as f32
+        })
+        .collect();
     for delay in [0, 137, -52] {
         let y: Vec<f32> = (0..x.len() as isize)
             .map(|i| x.get((i - delay) as usize).map_or(0.0, |v| v * 0.3))
@@ -89,15 +84,13 @@ unsafe extern "C" fn capture_proc(
         }
         // by sample time, so a skipped cycle leaves a gap instead of shifting what follows
         let at = (sample - f64::from_bits(cap.first_sample.load(Ordering::Relaxed))) as usize;
-        let count = *input.cast::<u32>() as usize;
-        let buffers = std::slice::from_raw_parts(input.byte_add(8).cast::<AudioBuffer>(), count);
-        for b in buffers {
+        for b in buffers(input) {
             let ch = b.channels as usize;
             if ch == 0 || b.data.is_null() {
                 continue;
             }
-            let n = b.size as usize / 4 / ch;
-            let data = std::slice::from_raw_parts(b.data.cast::<f32>(), n * ch);
+            let n = frames_of(b);
+            let data = samples_ref(b);
             for (slot, frame) in cap.samples.iter().skip(at).zip(data.chunks_exact(ch)) {
                 let v = f32::from_bits(slot.load(Ordering::Relaxed)) + frame.iter().sum::<f32>();
                 slot.store(v.to_bits(), Ordering::Relaxed);

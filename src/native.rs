@@ -1,7 +1,10 @@
 //! The engine's device side: one private aggregate holding the real output and a source, our muting process
 //! tap or the driver's loopback, and one IOProc that reads the source, runs `Dsp` and writes the output.
 
-use crate::audio::{AudioBuffer, BUFFER_FRAME_SIZE_RANGE, SCOPE_OUTPUT, find_output, rate_of};
+use crate::audio::{
+    AudioBuffer, BUFFER_FRAME_SIZE_RANGE, SCOPE_OUTPUT, buffers, find_output, frames_of, rate_of,
+    samples_ref,
+};
 use crate::driver::{self, Devices, LATENCY, LOOPBACK_UID, Route};
 use crate::dsp::{BlockStats, Dsp, Params, frames_in};
 use crate::eq::N_BANDS;
@@ -41,7 +44,6 @@ const MEASURE: Duration = Duration::from_millis(50);
 const MAX_ADVANCE: u32 = 512;
 /// The error for an output no engine can play to, e.g. a headset in call mode.
 pub const MONO: &str = "The output device needs two channels";
-/// Errors of `start_low_latency`: the output never asked for sound, and the driver didn't deliver any.
 pub const ASLEEP: &str = "The output device didn't start";
 const NO_SOUND: &str = "No sound came through EON EQ.driver";
 pub const VOICE_ISOLATION: &str =
@@ -126,16 +128,6 @@ fn stream_error(what: &str, status: i32) -> String {
 fn tap_uses_device(streams: Result<Vec<Stream>, i32>) -> Result<bool, String> {
     let streams = streams.map_err(|e| stream_error("output device's streams", e))?;
     Ok(streams.first().is_some_and(|s| s.format.channels >= 2))
-}
-
-/// `tap_index` after checking both stream enumerations; an error never becomes an empty stream list.
-fn tap_index_from(
-    own: Result<Vec<Stream>, i32>,
-    inputs: Result<Vec<Stream>, i32>,
-) -> Result<usize, String> {
-    let own = own.map_err(|e| stream_error("output device's input streams", e))?;
-    let inputs = inputs.map_err(|e| stream_error("aggregate device's input streams", e))?;
-    tap_index(&own, &inputs)
 }
 
 /// Index of the tap's buffer in the aggregate's input: right after the output device's `own` input streams, which
@@ -302,23 +294,6 @@ impl Shared {
     }
 }
 
-/// The AudioBuffers of an AudioBufferList.
-///
-/// # Safety
-/// `list` is null or a live AudioBufferList: a u32 count and then that many AudioBuffers at offset 8.
-unsafe fn buffers<'a>(list: *const c_void) -> &'a [AudioBuffer] {
-    if list.is_null() {
-        return &[];
-    }
-    // SAFETY: see above
-    unsafe {
-        std::slice::from_raw_parts(
-            list.byte_add(8).cast::<AudioBuffer>(),
-            *list.cast::<u32>() as usize,
-        )
-    }
-}
-
 /// A buffer's samples; empty for a stream that is switched off, which has null data.
 ///
 /// # Safety
@@ -329,22 +304,6 @@ unsafe fn samples<'a>(b: &AudioBuffer) -> &'a mut [f32] {
     }
     // SAFETY: see above
     unsafe { std::slice::from_raw_parts_mut(b.data.cast::<f32>(), b.size as usize / 4) }
-}
-
-/// A read-only buffer's samples, without inventing a mutable alias to CoreAudio's input pages.
-///
-/// # Safety
-/// `b` describes live Float32 memory that isn't written while the slice lives.
-unsafe fn samples_ref<'a>(b: &AudioBuffer) -> &'a [f32] {
-    if b.data.is_null() {
-        return &[];
-    }
-    // SAFETY: see above
-    unsafe { std::slice::from_raw_parts(b.data.cast::<f32>(), b.size as usize / 4) }
-}
-
-fn frames_of(b: &AudioBuffer) -> usize {
-    b.size as usize / 4 / (b.channels as usize).max(1)
 }
 
 /// Copies the first two of the interleaved `tap`'s `channels` from frame `at` on; silence past its end.
@@ -598,11 +557,6 @@ fn clamp_buffer(want: u32, output: [f64; 2], aggregate: Option<[f64; 2]>) -> u32
         })
 }
 
-/// The buffer the callback got, or the one asked for when it hasn't run.
-fn effective_buffer(actual: u32, asked: u32) -> u32 {
-    if actual == 0 { asked } else { actual }
-}
-
 /// Frames the devices and aggregate add, independent of buffer size.
 fn fixed_latency(aggregate: ObjectId, output: ObjectId) -> u32 {
     let stream = get_ids_result(output, STREAMS, SCOPE_OUTPUT)
@@ -613,12 +567,6 @@ fn fixed_latency(aggregate: ObjectId, output: ObjectId) -> u32 {
         + property_frames(aggregate, SAFETY_OFFSET, SCOPE_OUTPUT)
         + stream
         + property_frames(output, LATENCY, SCOPE_OUTPUT)
-}
-
-/// Frames from playing into the driver to the speaker: the output's own latency, two buffers and the aggregate's
-/// offsets. Within 1 ms of what was measured.
-fn total_latency(buffer: u32, fixed: u32) -> u32 {
-    2 * buffer + fixed
 }
 
 /// Where the sound comes from, with the aggregate that reads it.
@@ -707,9 +655,7 @@ impl BufferWatch {
 /// goes last.
 pub struct NativeIo {
     route: Option<Route>,
-    /// Frames the devices and aggregate add, independent of buffer size.
     latency_fixed: u32,
-    /// The callback buffer the reported latency was computed for, watched for runtime changes.
     buffer_watch: Cell<BufferWatch>,
     _io: IoProcGuard,
     _overloads: ListenerGuard,
@@ -785,11 +731,9 @@ impl NativeIo {
         let uid = get_string(output, DEVICE_UID).ok_or("The output device has no UID")?;
         let output_range = get::<[f64; 2]>(output, BUFFER_FRAME_SIZE_RANGE, SCOPE_OUTPUT)
             .map_err(|_| "Couldn't read the output device's buffer sizes")?;
-        let own_inputs = streams(output, SCOPE_INPUT);
-        let own_len = match &own_inputs {
-            Ok(s) => s.len(),
-            Err(e) => return Err(stream_error("output device's input streams", *e)),
-        };
+        let own_inputs = streams(output, SCOPE_INPUT)
+            .map_err(|e| stream_error("output device's input streams", e))?;
+        let own_len = own_inputs.len();
 
         let spec = AggregateSpec {
             uid: AGGREGATE_UID,
@@ -836,10 +780,11 @@ impl NativeIo {
             }
             return Err("The aggregate device didn't come up".into());
         }
-        let tap_index = tap_index_from(own_inputs, tap_inputs.clone())?;
-        let inputs = tap_inputs.map_err(|e| stream_error("aggregate device's input streams", e))?;
-        let outputs =
-            tap_outputs.map_err(|e| stream_error("aggregate device's output streams", e))?;
+        let (inputs, outputs) = (
+            tap_inputs.map_err(|e| stream_error("aggregate device's input streams", e))?,
+            tap_outputs.map_err(|e| stream_error("aggregate device's output streams", e))?,
+        );
+        let tap_index = tap_index(&own_inputs, &inputs)?;
         if !outputs.iter().all(|s| s.format.is_f32())
             || outputs.iter().map(|s| s.format.channels).sum::<u32>() < 2
         {
@@ -931,10 +876,12 @@ impl NativeIo {
                 None
             };
             drop(probe);
-            let actual_buffer = effective_buffer(shared.buffer.load(Ordering::Relaxed), buffer);
+            let actual = shared.buffer.load(Ordering::Relaxed);
+            let actual_buffer = if actual == 0 { buffer } else { actual };
             reported_buffer = actual_buffer;
             latency_fixed = fixed_latency(device, output);
-            let base_latency = total_latency(actual_buffer, latency_fixed);
+            // Within 1 ms of what was measured.
+            let base_latency = 2 * actual_buffer + latency_fixed;
             let margin = frames_in(ADVANCE_MARGIN_MS, rate.into()) as u32;
             let mut advance = 0;
             if let Some(stats) = headroom {
@@ -999,7 +946,6 @@ impl NativeIo {
         self.route.as_ref().map(Route::latency)
     }
 
-    /// Whether the sound comes from the driver.
     pub fn low_latency(&self) -> bool {
         matches!(self.source, Source::Loopback { .. })
     }
@@ -1025,7 +971,6 @@ impl NativeIo {
         self.shared.analyze.store(on, Ordering::Relaxed);
     }
 
-    /// None when no callback ran since the last call.
     pub fn meters(&self) -> Option<Meters> {
         Some(Meters {
             overloads: OVERLOADS.load(Ordering::Relaxed) - self.overloads_before,
@@ -1033,7 +978,6 @@ impl NativeIo {
         })
     }
 
-    /// Clipped samples since `start`.
     pub fn clipped(&self) -> u64 {
         self.shared.clipped.load(Ordering::Relaxed)
     }
@@ -1051,7 +995,6 @@ impl NativeIo {
         }
     }
 
-    /// Frames per callback the device really uses.
     pub fn buffer(&self) -> u32 {
         self.shared.buffer.load(Ordering::Relaxed)
     }
@@ -1253,7 +1196,6 @@ mod tests {
         // two seconds, so the fade-in is over at the end
         const FRAMES: usize = 96_000;
         let mut cb = callback(0, 512);
-        cb.dsp = Dsp::new(48000.0, &Params::new(&[], 0.0, false, 48000.0));
         cb.others = 2;
         let mut tap = [0.0, 0.0, 0.25, -0.5].repeat(FRAMES);
         let mut out = vec![9.0f32; 4 * FRAMES];
@@ -1284,34 +1226,12 @@ mod tests {
     }
 
     #[test]
-    fn native_latency_counts_the_real_buffer() {
-        assert_eq!(effective_buffer(64, 16), 64);
-        assert_eq!(effective_buffer(0, 16), 16);
-        let latency = |actual| total_latency(effective_buffer(actual, 16), 300);
-        assert_eq!(latency(64), 428);
-        assert_eq!(latency(0), 332);
-    }
-
-    #[test]
     fn native_callback_without_the_tap_is_a_stall() {
-        let shared = Arc::new(Shared::new(4));
-        let mut cb = Callback {
-            shared: shared.clone(),
-            ring: Arc::new(Ring::new()),
-            dsp: Dsp::new(48000.0, &Params::new(&[], 0.0, false, 48000.0)),
-            seen: 0,
-            tap_index: 0,
-            rate: 48000.0,
-            scratch: vec![[0.0; 2]; 4],
-            others: 0,
-        };
+        let mut cb = callback(0, 4);
+        let shared = cb.shared.clone();
         let (mut tap, mut out) = ([0.5f32; 8], [1.0f32; 8]);
-        let list = |s: &mut [f32]| AudioBuffer {
-            channels: 2,
-            size: 32,
-            data: s.as_mut_ptr().cast(),
-        };
-        let (input, output) = ([list(&mut tap)], [list(&mut out)]);
+        let input = [buffer(2, &mut tap)];
+        let output = [buffer(2, &mut out)];
         // SAFETY: both lists describe the live arrays above
         unsafe { cb.run(&[], &output) };
         assert_eq!(shared.last.load(Ordering::Relaxed), 0);
@@ -1382,20 +1302,9 @@ mod tests {
     }
 
     #[test]
-    fn native_tap_index_rejects_stream_enumeration_failures() {
-        let tap = stream(2, 0);
-        let line = u32::from_be_bytes(*b"line");
-        assert!(tap_index_from(Err(-50), Ok(vec![tap])).is_err());
-        assert!(tap_index_from(Ok(vec![stream(1, line)]), Err(-50)).is_err());
-        assert_eq!(tap_index_from(Ok(Vec::new()), Ok(vec![tap])), Ok(0));
-        assert!(tap_index_from(Ok(Vec::new()), Ok(vec![stream(1, line), tap])).is_err());
-    }
-
-    #[test]
     fn native_callback_sanitizes_other_channels() {
         let mut cb = callback(0, 64);
         cb.others = 2;
-        cb.dsp = Dsp::new(48000.0, &Params::new(&[], 0.0, false, 48000.0));
         let mut tap = [0.0f32; 4 * 128];
         for frame in tap.as_chunks_mut::<4>().0 {
             frame[2] = f32::NAN;

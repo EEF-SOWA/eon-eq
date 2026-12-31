@@ -366,6 +366,11 @@ mod tests {
         x.iter().flatten().fold(0.0, |m, v| m.max(v.abs()))
     }
 
+    fn max_step(x: &[[f32; 2]]) -> f32 {
+        x.windows(2)
+            .fold(0.0f32, |m, w| m.max((w[1][0] - w[0][0]).abs()))
+    }
+
     /// A Dsp whose fade-in is over.
     fn settled(rate: f64, p: &Params) -> Dsp {
         let mut dsp = Dsp::new(rate, p);
@@ -515,10 +520,6 @@ mod tests {
             ("preamp", params(&[], -30.0)),
             ("mute", Params { mute: true, ..base }),
         ];
-        let step = |x: &[[f32; 2]]| {
-            x.windows(2)
-                .fold(0.0, |m: f32, w| m.max((w[1][0] - w[0][0]).abs()))
-        };
         for (name, edit) in edits {
             for freq in [60.0, 440.0, 1000.0] {
                 let mut dsp = settled(RATE, &base);
@@ -540,9 +541,9 @@ mod tests {
                     } else {
                         dsp.process(c);
                     }
-                    let settled = step(&c[c.len() - 2400..]);
+                    let settled = max_step(&c[c.len() - 2400..]);
                     if i > 0 {
-                        worst = worst.max(step(c));
+                        worst = worst.max(max_step(c));
                     }
                     before = before.max(settled);
                 }
@@ -581,39 +582,10 @@ mod tests {
     }
 
     #[test]
-    fn high_q_jump_crossfades_without_a_transient() {
-        let start = Params::new(
-            &[band(Kind::Peaking, 1000.0, 12.0, 20.0)],
-            -12.0,
-            false,
-            RATE,
-        );
-        let mut dsp = settled(RATE, &start);
-        let mut pre = sine(1000.0, 0.1, RATE, 48000);
-        dsp.process(&mut pre);
-        let moved = Params::new(&[band(Kind::Peaking, 10.0, 12.0, 20.0)], -12.0, false, RATE);
-        dsp.set(&moved);
-        let mut post = sine(1000.0, 0.1, RATE, 48000);
-        let stats = dsp.process(&mut post);
-        let peak = f64::from(peak(&post));
-        assert!(peak < 0.25, "transient peak {peak}");
-        assert_eq!(stats.clipped, 0);
-        let max_step = post
-            .windows(2)
-            .map(|w| (w[1][0] - w[0][0]).abs())
-            .fold(0.0f32, f32::max);
-        assert!(max_step < 0.05, "sample step {max_step}");
-    }
-
-    #[test]
     fn low_frequency_resonant_jumps_crossfade_without_a_transient() {
         let at = |freq, gain| {
             let bands = [band(Kind::Peaking, freq, gain, 20.0)];
             Params::new(&bands, -12.0, false, RATE)
-        };
-        let max_step = |x: &[[f32; 2]]| {
-            x.windows(2)
-                .fold(0.0f32, |m, w| m.max((w[1][0] - w[0][0]).abs()))
         };
         for (from, to) in [(200.0, 20.0), (20.0, 200.0), (60.0, 30.0), (30.0, 60.0)] {
             let mut dsp = settled(RATE, &at(from, 12.0));
@@ -629,6 +601,17 @@ mod tests {
             let (step, before) = (max_step(&post), max_step(&pre[48000..]));
             assert!(step < before * 1.1, "{from} -> {to}: {step} after {before}");
         }
+        let mut dsp = settled(RATE, &at(1000.0, 12.0));
+        let mut pre = sine(1000.0, 0.1, RATE, 48000);
+        dsp.process(&mut pre);
+        dsp.set(&at(10.0, 12.0));
+        let mut post = sine(1000.0, 0.1, RATE, 48000);
+        let stats = dsp.process(&mut post);
+        let transient_peak = peak(&post);
+        assert!(transient_peak < 0.25, "transient peak {transient_peak}");
+        assert_eq!(stats.clipped, 0);
+        let step = max_step(&post);
+        assert!(step < 0.05, "sample step {step}");
         // small moves and gain edits keep gliding
         for (to, gain) in [(196.0, 12.0), (200.0, 9.0), (200.0, 0.0)] {
             let mut dsp = settled(RATE, &at(200.0, 12.0));
@@ -637,34 +620,5 @@ mod tests {
             assert_eq!(dsp.biquads[0].fade_left, 0, "{to} Hz {gain} dB");
             assert!(dsp.biquads[0].coeffs.left > 0);
         }
-    }
-
-    /// `cargo test --release dsp -- --nocapture` prints the cost.
-    #[test]
-    fn throughput() {
-        let bands = vec![band(Kind::Peaking, 1000.0, 3.0, 1.0); N_BANDS];
-        let mut dsp = settled(RATE, &params(&bands, 0.0));
-        let source = noise(0.5, 512);
-        let time = |name: &str, dsp: &mut Dsp, before: &dyn Fn(&mut Dsp, usize)| {
-            let blocks = 400;
-            let mut spent = std::time::Duration::ZERO;
-            for i in 0..blocks {
-                let mut x = source.clone();
-                before(dsp, i);
-                let start = std::time::Instant::now();
-                std::hint::black_box(dsp.process(&mut x));
-                spent += start.elapsed();
-            }
-            let ns = spent.as_nanos() as f64 / (blocks * source.len()) as f64;
-            println!("{name}: {ns:.1} ns/frame");
-        };
-        time("steady", &mut dsp, &|_, _| {});
-        let flat = params(&[], -6.0);
-        let mut bypass = settled(RATE, &flat);
-        time("flat", &mut bypass, &|_, _| {});
-        let boost = params(&bands, 0.0);
-        time("gliding", &mut dsp, &|dsp, i| {
-            dsp.set(if i % 2 == 0 { &flat } else { &boost })
-        });
     }
 }

@@ -1,17 +1,8 @@
 # EON EQ
 
-**한국어** | [English](README.en.md)
+**한국어** | [English](README.en.md) | [설치](#설치)
 
 <p align="center"><img src="assets/screenshots/editor.png" width="860" alt="EON EQ 편집 화면: 실시간 스펙트럼 위의 응답 곡선, 8개 밴드, 입출력 미터"></p>
-
-## 다운로드
-
-**[최신 릴리스 받기](https://github.com/EEF-SOWA/eon-eq/releases/latest)**
-
-- **macOS 14.2 이상**(Apple silicon 전용): `EON-EQ-macOS.zip`을 받아 `EON EQ.app`을 `/Applications/`로 옮기세요. Windows 버전은 없습니다.
-- 터미널 한 줄 설치와 선택 사항인 저지연 드라이버는 [설치](#설치)를 참고하세요.
-
-Apple 공증을 받지 않은 앱이라 처음 실행할 때 차단됩니다. **시스템 설정 › 개인정보 보호 및 보안 › 그래도 열기**에서 허용하세요.
 
 macOS 14.2 이상에서 동작하는 시스템 전역 8밴드 파라메트릭 EQ 메뉴 바 앱입니다. Rust로 작성되었으며 macOS Core Audio Process Tap을 사용해 BlackHole 같은 별도 루프백 드라이버 없이 바로 동작합니다. 더 낮은 지연이 필요하면 내장 Core Audio HAL 드라이버(`EON EQ.driver`)를 선택 설치할 수 있습니다.
 
@@ -34,19 +25,14 @@ DSP 신호 처리는 오디오 콜백 내부에서 힙 할당·락·시스템 �
 
 ## 화면 둘러보기
 
-*스크린샷은 앱의 실제 UI 코드로 렌더링했으며, 설정과 레벨은 예시 값입니다.*
-
 ### 편집 화면
 
 - **상단 바**: 엔진 상태, 출력 샘플레이트, 지연 시간(저지연 모드), 시스템 CPU·RAM, DSP 부하를 표시하며, 옆에 **Settings**, **EQ on / Bypassed**, **Start / Stop** 버튼이 있습니다.
 - **그래프**: 번호가 적힌 점을 클릭하면 밴드를 켜고 끄며, 드래그해 주파수와 게인을 조절하고, 그래프 위에서 스크롤해 선택한 밴드의 Q를 바꿉니다. 주황색 선은 EQ 곡선, 점선은 프리앰프까지 반영한 곡선, 가는 색 선은 선택한 밴드만의 곡선입니다.
-- **Analyzer**: 채워진 영역은 EQ 적용 전, 가는 밝은 선은 적용 후의 소리입니다.
 - **밴드 조절부**: 번호를 클릭하면 밴드를 켜고 끄며, 작은 곡선을 클릭하면 필터 종류를 고릅니다. 주파수·게인·Q는 드래그하거나 더블 클릭해 직접 입력합니다.
 - **출력부**: 2초 피크 홀드가 있는 피크·RMS 미터, 프리앰프(수동 또는 **Auto**), **Mute**가 있습니다. 프리앰프가 부스트를 덮지 못하면 경고가 표시되고, 클리핑이 생기면 빨간색 카운터가 나타납니다.
 
-### 메뉴 바 그래프와 설정
-
-메뉴 바 아이콘을 왼쪽 클릭하면 EQ, Mute, 프리셋, 출력 장치, **Full EQ** 한 줄과 EQ 그래프가 열립니다. 점을 클릭하면 밴드를 켜고 끄며, 드래그해 주파수와 게인을, 스크롤로 Q를 조절합니다. Start/Stop, Troubleshooting, 종료는 우클릭 메뉴에 있습니다.
+### 설정
 
 <img src="assets/screenshots/settings.png" alt="설정 창: 출력, 샘플레이트, 버퍼, 라우팅, 시작 옵션">
 
@@ -66,7 +52,7 @@ DSP 신호 처리는 오디오 콜백 내부에서 힙 할당·락·시스템 �
 
 ## 설치
 
-Apple Silicon Mac과 macOS 14.2 이상이 필요합니다(Intel Mac은 소스에서 빌드하세요). 터미널에 다음 한 줄을 입력합니다.
+Apple Silicon Mac과 macOS 14.2 이상이 필요합니다(Intel Mac은 소스에서 빌드하세요). Windows 버전은 없습니다. 터미널에 다음 한 줄을 입력합니다.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/EEF-SOWA/eon-eq/main/install.sh | sh
@@ -82,7 +68,7 @@ curl -fsSL https://raw.githubusercontent.com/EEF-SOWA/eon-eq/main/install.sh | s
 
 - **업데이트**: EON EQ를 종료하고 같은 명령을 다시 실행합니다.
 - **제거**: EON EQ를 종료하고 `--driver` 자리에 `--uninstall`을 넣어 실행합니다. 앱과 드라이버가 제거되고 설정은 남습니다.
-- **직접 설치**: [Releases](https://github.com/EEF-SOWA/eon-eq/releases/latest)에서 `EON-EQ-macOS.zip`을 받아 앱을 `/Applications`로 옮깁니다. Apple 공증을 받지 않은 앱이라 처음 실행할 때 macOS가 막습니다. **시스템 설정 › 개인정보 보호 및 보안 › 그래도 열기**에서 허용하세요.
+- **직접 설치**: [Releases](https://github.com/EEF-SOWA/eon-eq/releases/latest)에서 `EON-EQ.zip`을 받아 앱을 `/Applications`로 옮깁니다. Apple 공증을 받지 않은 앱이라 처음 실행할 때 macOS가 막습니다. **시스템 설정 › 개인정보 보호 및 보안 › 그래도 열기**에서 허용하세요.
 
 ### 처음 실행
 

@@ -5,10 +5,11 @@
 mod ring;
 
 use ring::Ring;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 type Id = u32;
@@ -65,14 +66,6 @@ struct Address {
     selector: u32,
     scope: u32,
     element: u32,
-}
-
-#[repr(C)]
-struct ClientInfo {
-    id: u32,
-    pid: i32,
-    native_endian: u8,
-    bundle: CfRef,
 }
 
 #[repr(C)]
@@ -240,96 +233,53 @@ fn changed(object: Id, selector: u32, scope: u32) {
     unsafe { ((*host).properties_changed)(host, id(object), 1, &address) };
 }
 
-/// Background property workers that may still call the host.
-static WORKERS: Mutex<usize> = Mutex::new(0);
-static WORKERS_DONE: Condvar = Condvar::new();
-
-fn worker_done() {
-    let mut workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
-    *workers -= 1;
-    if *workers == 0 {
-        WORKERS_DONE.notify_all();
-    }
+struct Worker {
+    active: bool,
+    notify: bool,
+    disown: Option<(i32, u64, Instant)>,
+    changes: VecDeque<ChangeRequest>,
 }
 
-/// Runs `job` on one background thread, without panicking if the OS refuses a thread.
-fn spawn_worker(job: impl FnOnce() + Send + 'static) -> bool {
-    *WORKERS.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-    struct Done;
-    impl Drop for Done {
-        fn drop(&mut self) {
-            worker_done();
-        }
+static WORKER: Mutex<Worker> = Mutex::new(Worker {
+    active: false,
+    notify: false,
+    disown: None,
+    changes: VecDeque::new(),
+});
+static WORKER_WAKE: Condvar = Condvar::new();
+
+/// Wakes the worker, or starts it if it isn't running.
+fn wake_worker(worker: MutexGuard<'_, Worker>) {
+    let mut worker = worker;
+    if worker.active {
+        drop(worker);
+        WORKER_WAKE.notify_all();
+        return;
     }
-    match std::thread::Builder::new().spawn(move || {
-        let _done = Done;
-        job();
-    }) {
-        Ok(_) => true,
-        Err(_) => {
-            worker_done();
-            false
-        }
+    worker.active = true;
+    drop(worker);
+    if std::thread::Builder::new().spawn(worker_loop).is_err() {
+        let mut worker = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+        worker.active = false;
+        worker.notify = false;
+        worker.disown = None;
+        worker.changes.clear();
+        WORKER_WAKE.notify_all();
     }
 }
 
 #[cfg(test)]
 fn wait_for_workers() {
-    let mut workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
-    while *workers > 0 {
-        workers = WORKERS_DONE
-            .wait(workers)
-            .unwrap_or_else(|e| e.into_inner());
+    let mut worker = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    while worker.active {
+        worker = WORKER_WAKE.wait(worker).unwrap_or_else(|e| e.into_inner());
     }
-}
-
-static NOTIFY: Mutex<Notify> = Mutex::new(Notify {
-    pending: false,
-    active: false,
-});
-
-struct Notify {
-    pending: bool,
-    active: bool,
 }
 
 fn owner_changed() {
-    let spawn = {
-        let mut notify = NOTIFY.lock().unwrap_or_else(|e| e.into_inner());
-        notify.pending = true;
-        if notify.active {
-            false
-        } else {
-            notify.active = true;
-            true
-        }
-    };
-    if spawn && !spawn_worker(notify_owner_changed) {
-        let mut notify = NOTIFY.lock().unwrap_or_else(|e| e.into_inner());
-        notify.active = false;
-        notify.pending = false;
-    }
-}
-
-fn notify_owner_changed() {
-    // the host may ask for the new list from inside the notification, which must not be inside its own call
-    loop {
-        let run = {
-            let mut notify = NOTIFY.lock().unwrap_or_else(|e| e.into_inner());
-            if notify.pending {
-                notify.pending = false;
-                true
-            } else {
-                notify.active = false;
-                false
-            }
-        };
-        if !run {
-            return;
-        }
-        changed(PLUGIN, cc(b"dev#"), SCOPE_GLOBAL);
-        changed(PLUGIN, cc(b"ownd"), SCOPE_GLOBAL);
-    }
+    let mut worker = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    worker.notify = true;
+    wake_worker(worker);
 }
 
 /// How long the devices stay after they were given up. The app's aggregate device goes at the same moment, and the
@@ -341,21 +291,6 @@ static LEASE: Mutex<u64> = Mutex::new(0);
 /// Process whose exit a thread waits for.
 static WATCHED: AtomicI32 = AtomicI32::new(0);
 
-#[derive(Clone, Copy)]
-struct Disown {
-    active: bool,
-    pid: i32,
-    lease: u64,
-    due: Option<Instant>,
-}
-
-static DISOWN: Mutex<Disown> = Mutex::new(Disown {
-    active: false,
-    pid: 0,
-    lease: 0,
-    due: None,
-});
-
 fn disown(pid: i32) {
     let mut lease = LEASE.lock().unwrap_or_else(|e| e.into_inner());
     if STATE.owner.load(Ordering::Acquire) != pid {
@@ -363,56 +298,59 @@ fn disown(pid: i32) {
     }
     *lease += 1;
     let mine = *lease;
-    let spawn = {
-        let mut disown = DISOWN.lock().unwrap_or_else(|e| e.into_inner());
-        disown.pid = pid;
-        disown.lease = mine;
-        disown.due = Some(Instant::now() + LINGER);
-        if disown.active {
-            false
-        } else {
-            disown.active = true;
-            true
-        }
-    };
+    let mut worker = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    worker.disown = Some((pid, mine, Instant::now() + LINGER));
+    wake_worker(worker);
     drop(lease);
-    if spawn && !spawn_worker(disown_worker) {
-        let mut disown = DISOWN.lock().unwrap_or_else(|e| e.into_inner());
-        disown.active = false;
-        disown.due = None;
-    }
 }
 
-fn disown_worker() {
+/// Property notifications, change requests, and owner exit on one background thread.
+fn worker_loop() {
+    let mut worker = WORKER.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        let (pid, mine) = {
-            let mut disown = DISOWN.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(due) = disown.due else {
-                disown.active = false;
-                return;
-            };
+        if worker.notify {
+            worker.notify = false;
+            drop(worker);
+            changed(PLUGIN, cc(b"dev#"), SCOPE_GLOBAL);
+            changed(PLUGIN, cc(b"ownd"), SCOPE_GLOBAL);
+            worker = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        if let Some(request) = worker.changes.pop_front() {
+            drop(worker);
+            deliver_change(request);
+            worker = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        if let Some((pid, mine, due)) = worker.disown {
             let now = Instant::now();
             if now < due {
-                let wait = due - now;
-                drop(disown);
-                std::thread::sleep(wait);
+                worker = WORKER_WAKE
+                    .wait_timeout(worker, due - now)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
                 continue;
             }
-            disown.due = None;
-            (disown.pid, disown.lease)
-        };
-        let gone = {
+            worker.disown = None;
+            drop(worker);
             let lease = LEASE.lock().unwrap_or_else(|e| e.into_inner());
             let gone = *lease == mine && STATE.owner.load(Ordering::Acquire) == pid;
             if gone {
                 STATE.owner.store(0, Ordering::Release);
             }
-            gone
-        };
-        if gone {
-            log(c"EON EQ driver: devices gone, owner was %d (%d)", pid, 0);
-            owner_changed();
+            drop(lease);
+            if gone {
+                log(c"EON EQ driver: devices gone, owner was %d (%d)", pid, 0);
+            }
+            worker = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+            if gone {
+                worker.notify = true;
+            }
+            continue;
         }
+        worker.active = false;
+        WORKER_WAKE.notify_all();
+        return;
     }
 }
 
@@ -522,16 +460,6 @@ struct ChangeRequest {
     generation: u32,
 }
 
-struct ChangeState {
-    pending: VecDeque<ChangeRequest>,
-    active: bool,
-}
-
-static CHANGES: Mutex<ChangeState> = Mutex::new(ChangeState {
-    pending: VecDeque::new(),
-    active: false,
-});
-
 /// Asks the host to stop each device and call `perform_change` with `action`.
 fn request_change(devices: &'static [Id], action: u64) {
     let request = ChangeRequest {
@@ -539,40 +467,11 @@ fn request_change(devices: &'static [Id], action: u64) {
         action,
         generation: GENERATION.load(Ordering::Acquire),
     };
-    let spawn = {
-        let mut state = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.pending.contains(&request) {
-            state.pending.push_back(request);
-        }
-        if state.active {
-            false
-        } else {
-            state.active = true;
-            true
-        }
-    };
-    if spawn && !spawn_worker(change_worker) {
-        let mut state = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-        state.active = false;
-        state.pending.clear();
+    let mut worker = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    if !worker.changes.contains(&request) {
+        worker.changes.push_back(request);
     }
-}
-
-fn change_worker() {
-    // the host may answer from inside the request, which must not be inside its own property call
-    loop {
-        let request = {
-            let mut state = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-            match state.pending.pop_front() {
-                Some(request) => request,
-                None => {
-                    state.active = false;
-                    return;
-                }
-            }
-        };
-        deliver_change(request);
-    }
+    wake_worker(worker);
 }
 
 fn deliver_change(request: ChangeRequest) {
@@ -623,8 +522,7 @@ fn cf_string(s: &str) -> CfRef {
 
 enum Value {
     Bytes(Vec<u8>),
-    Text(&'static str),
-    Owned(String),
+    Text(Cow<'static, str>),
 }
 
 fn u32s(v: &[u32]) -> Option<Value> {
@@ -745,7 +643,7 @@ fn plugin_value(selector: u32, qualifier: Qualifier) -> Option<Value> {
         b"bcls" => u32s(&[cc(b"aobj")]),
         b"clas" => u32s(&[cc(b"aplg")]),
         b"stdv" => u32s(&[0]),
-        b"lmak" => Some(Value::Text("EON EQ")),
+        b"lmak" => Some(Value::Text(Cow::Borrowed("EON EQ"))),
         b"ownd" => Some(owned_list(devices, &qualifier)),
         b"dev#" => ids(devices),
         b"box#" | b"clk#" => u32s(&[]),
@@ -774,7 +672,7 @@ fn plugin_value(selector: u32, qualifier: Qualifier) -> Option<Value> {
                 0
             }])
         }
-        b"rsrc" => Some(Value::Text("")),
+        b"rsrc" => Some(Value::Text(Cow::Borrowed(""))),
         b"cust" => u32s(&[
             ACTIVE,
             cc(b"cfst"),
@@ -786,17 +684,21 @@ fn plugin_value(selector: u32, qualifier: Qualifier) -> Option<Value> {
             cc(b"cfst"),
             0,
         ]),
-        b"lend" => Some(Value::Text(if devices.is_empty() { "" } else { "on" })),
+        b"lend" => Some(Value::Text(Cow::Borrowed(if devices.is_empty() {
+            ""
+        } else {
+            "on"
+        }))),
         b"hdrm" => {
             let (min_headroom, underruns) = RING.stats();
             let advance = STATE.advance.load(Ordering::Relaxed);
-            Some(Value::Owned(format!(
+            Some(Value::Text(Cow::Owned(format!(
                 "{min_headroom},{underruns},{advance}"
-            )))
+            ))))
         }
-        b"advn" => Some(Value::Owned(
+        b"advn" => Some(Value::Text(Cow::Owned(
             STATE.advance.load(Ordering::Relaxed).to_string(),
-        )),
+        ))),
         _ => None,
     }
 }
@@ -811,10 +713,18 @@ fn device_value(device: Id, selector: u32, scope: u32, qualifier: &Qualifier) ->
         b"bcls" => u32s(&[cc(b"aobj")]),
         b"clas" => u32s(&[cc(b"adev")]),
         b"stdv" => u32s(&[PLUGIN]),
-        b"lnam" => Some(Value::Text(if out { "EON EQ" } else { "EON EQ Loopback" })),
-        b"lmak" => Some(Value::Text("EON EQ")),
-        b"uid " => Some(Value::Text(if out { OUT_UID } else { IN_UID })),
-        b"muid" => Some(Value::Text("dev.local.eoneq.driver")),
+        b"lnam" => Some(Value::Text(Cow::Borrowed(if out {
+            "EON EQ"
+        } else {
+            "EON EQ Loopback"
+        }))),
+        b"lmak" => Some(Value::Text(Cow::Borrowed("EON EQ"))),
+        b"uid " => Some(Value::Text(Cow::Borrowed(if out {
+            OUT_UID
+        } else {
+            IN_UID
+        }))),
+        b"muid" => Some(Value::Text(Cow::Borrowed("dev.local.eoneq.driver"))),
         b"ownd" => Some(owned_list(
             match (here, out) {
                 (false, _) => &[],
@@ -956,12 +866,23 @@ unsafe extern "C" fn get_size(
             unsafe {
                 *size = match v {
                     Value::Bytes(b) => b.len() as u32,
-                    Value::Text(_) | Value::Owned(_) => size_of::<CfRef>() as u32,
+                    Value::Text(_) => size_of::<CfRef>() as u32,
                 }
             };
             OK
         }
         Err(e) => e,
+    }
+}
+
+/// Length of one item in a list value; `None` for a single value.
+fn item_size(selector: u32) -> Option<usize> {
+    match &selector.to_be_bytes() {
+        b"ownd" | b"ctrl" | b"stm#" | b"dev#" | b"akin" => Some(4),
+        b"nsr#" => Some(16),
+        b"sfma" | b"pfta" => Some(56),
+        b"cust" => Some(12),
+        _ => None,
     }
 }
 
@@ -995,43 +916,22 @@ unsafe extern "C" fn get_data(
         match value(object, &*address, q) {
             Ok(Value::Bytes(b)) => {
                 // lists may be cut short, single values may not
-                let list = matches!(
-                    &selector.to_be_bytes(),
-                    b"ownd"
-                        | b"ctrl"
-                        | b"stm#"
-                        | b"dev#"
-                        | b"nsr#"
-                        | b"sfma"
-                        | b"pfta"
-                        | b"akin"
-                        | b"cust"
-                );
-                if !list && b.len() > capacity as usize {
+                let item = item_size(selector);
+                if item.is_none() && b.len() > capacity as usize {
                     return BAD_SIZE;
                 }
-                let item = match &selector.to_be_bytes() {
-                    b"nsr#" => 16,
-                    b"sfma" | b"pfta" => 56,
-                    b"cust" => 12,
-                    _ => 4,
-                };
+                let item = item.unwrap_or(4);
                 let n = b.len().min(capacity as usize / item * item);
                 std::ptr::copy_nonoverlapping(b.as_ptr(), data.cast(), n);
                 *size = n as u32;
                 OK
             }
             Ok(Value::Text(s)) if capacity as usize >= size_of::<CfRef>() => {
-                *data.cast::<CfRef>() = cf_string(s);
+                *data.cast::<CfRef>() = cf_string(s.as_ref());
                 *size = size_of::<CfRef>() as u32;
                 OK
             }
-            Ok(Value::Owned(s)) if capacity as usize >= size_of::<CfRef>() => {
-                *data.cast::<CfRef>() = cf_string(&s);
-                *size = size_of::<CfRef>() as u32;
-                OK
-            }
-            Ok(Value::Text(_) | Value::Owned(_)) => BAD_SIZE,
+            Ok(Value::Text(_)) => BAD_SIZE,
             Err(e) => e,
         }
     }
@@ -1123,12 +1023,7 @@ unsafe extern "C" fn initialize(_: DriverRef, host: *mut Host) -> i32 {
     OK
 }
 
-unsafe extern "C" fn create_device(
-    _: DriverRef,
-    _: CfRef,
-    _: *const ClientInfo,
-    _: *mut Id,
-) -> i32 {
+unsafe extern "C" fn create_device(_: DriverRef, _: CfRef, _: *const c_void, _: *mut Id) -> i32 {
     UNSUPPORTED
 }
 
@@ -1136,7 +1031,7 @@ unsafe extern "C" fn destroy_device(_: DriverRef, _: Id) -> i32 {
     UNSUPPORTED
 }
 
-unsafe extern "C" fn client(_: DriverRef, _: Id, _: *const ClientInfo) -> i32 {
+unsafe extern "C" fn client(_: DriverRef, _: Id, _: *const c_void) -> i32 {
     OK
 }
 
@@ -1326,7 +1221,7 @@ unsafe extern "C" fn reference(_: DriverRef) -> u32 {
 }
 
 type Cycle = unsafe extern "C" fn(DriverRef, Id, u32, u32, u32, *const c_void) -> i32;
-type Client = unsafe extern "C" fn(DriverRef, Id, *const ClientInfo) -> i32;
+type Client = unsafe extern "C" fn(DriverRef, Id, *const c_void) -> i32;
 type Change = unsafe extern "C" fn(DriverRef, Id, u64, *mut c_void) -> i32;
 type Io = unsafe extern "C" fn(DriverRef, Id, u32) -> i32;
 
@@ -1338,7 +1233,7 @@ struct Interface {
     add_ref: unsafe extern "C" fn(DriverRef) -> u32,
     release: unsafe extern "C" fn(DriverRef) -> u32,
     initialize: unsafe extern "C" fn(DriverRef, *mut Host) -> i32,
-    create_device: unsafe extern "C" fn(DriverRef, CfRef, *const ClientInfo, *mut Id) -> i32,
+    create_device: unsafe extern "C" fn(DriverRef, CfRef, *const c_void, *mut Id) -> i32,
     destroy_device: unsafe extern "C" fn(DriverRef, Id) -> i32,
     add_client: Client,
     remove_client: Client,

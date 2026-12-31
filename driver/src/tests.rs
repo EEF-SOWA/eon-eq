@@ -1,5 +1,4 @@
 use super::*;
-use std::mem::offset_of;
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 
@@ -54,37 +53,21 @@ impl Drop for HostGuard {
 
 /// `object` is a kind or an id from a list.
 fn get(object: Id, selector: &[u8; 4], scope: u32) -> Vec<u8> {
-    let object = if object < 8 { id(object) } else { object };
-    let (mut size, mut data) = (0, vec![0u8; 1024]);
-    let a = at(selector, scope);
-    unsafe {
-        assert_eq!(
-            get_size(null_mut(), object, 1, &a, 0, null(), &mut size),
-            OK
-        );
-        let expected = size;
-        let out = data.as_mut_ptr().cast();
-        let got = get_data(null_mut(), object, 1, &a, 0, null(), size, &mut size, out);
-        assert_eq!((got, size), (OK, expected));
-    }
-    data.truncate(size as usize);
-    data
+    get_with_qualifier(object, selector, scope, &[])
 }
 
 fn list(object: Id, selector: &[u8; 4], scope: u32) -> Vec<u32> {
-    let bytes = get(object, selector, scope);
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| u32::from_ne_bytes(*b))
-        .collect()
+    list_with_qualifier(object, selector, scope, &[])
 }
 
 fn get_with_qualifier(object: Id, selector: &[u8; 4], scope: u32, qualifier: &[u8]) -> Vec<u8> {
     let object = if object < 8 { id(object) } else { object };
     let a = at(selector, scope);
-    let q = qualifier.as_ptr().cast();
+    let q: *const c_void = if qualifier.is_empty() {
+        null()
+    } else {
+        qualifier.as_ptr().cast()
+    };
     let qsize = qualifier.len() as u32;
     let mut size = 0;
     let expected = unsafe {
@@ -118,17 +101,19 @@ fn list_with_qualifier(object: Id, selector: &[u8; 4], scope: u32, qualifier: &[
         .collect()
 }
 
-fn set_active(pid: i32, text: &str) {
+fn set_text(selector: &[u8; 4], pid: i32, text: &str) -> i32 {
     let s = cf_string(text);
-    let a = at(b"lend", SCOPE_GLOBAL);
+    let a = at(selector, SCOPE_GLOBAL);
     unsafe {
         let data = (&raw const s).cast();
-        assert_eq!(
-            set_data(null_mut(), PLUGIN, pid, &a, 0, null(), 8, data),
-            OK
-        );
+        let got = set_data(null_mut(), PLUGIN, pid, &a, 0, null(), 8, data);
         CFRelease(s);
+        got
     }
+}
+
+fn set_active(pid: i32, text: &str) {
+    assert_eq!(set_text(b"lend", pid, text), OK);
 }
 
 // sizes and offsets printed by clang from the SDK's AudioServerPlugIn.h
@@ -137,8 +122,6 @@ fn layouts_match_the_sdk() {
     assert_eq!(size_of::<Interface>(), 184);
     assert_eq!(size_of::<Host>(), 40);
     assert_eq!(size_of::<Event>(), 32);
-    assert_eq!(size_of::<ClientInfo>(), 24);
-    assert_eq!(offset_of!(ClientInfo, pid), 4);
     assert_eq!(format(48_000).len(), 40);
     assert_eq!(formats().len(), 56 * RATES.len());
     assert_eq!(get(OUT_DEVICE, b"srnd", SCOPE_OUTPUT).len(), 12 + 2 * 20);
@@ -172,6 +155,39 @@ fn devices_live_and_die_with_their_owner() {
 }
 
 #[test]
+fn a_disowned_owner_notifies_on_the_worker() {
+    static SELECTORS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    unsafe extern "C" fn note(_: *const Host, _: Id, _: u32, address: *const Address) -> i32 {
+        let selector = unsafe { (*address).selector };
+        SELECTORS.lock().unwrap().push(selector);
+        OK
+    }
+    unsafe extern "C" fn quiet(_: *const Host, _: Id, _: u64, _: *mut c_void) -> i32 {
+        OK
+    }
+    let _turn = turn();
+    wait_for_workers();
+    let mut host = Host {
+        properties_changed: note,
+        storage: [null(); 3],
+        request_change: quiet,
+    };
+    let _host = HostGuard::install(&mut host);
+    let mut owner = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    set_active(owner.id() as i32, "0");
+    wait_for_workers();
+    SELECTORS.lock().unwrap().clear();
+    owner.kill().unwrap();
+    owner.wait().unwrap();
+    wait_until_gone();
+    wait_for_workers();
+    assert_eq!(*SELECTORS.lock().unwrap(), [cc(b"dev#"), cc(b"ownd")]);
+}
+
+#[test]
 fn a_dead_owner_gets_no_devices() {
     let _turn = turn();
     let mut owner = std::process::Command::new("true").spawn().unwrap();
@@ -191,22 +207,7 @@ fn a_live_owner_keeps_the_devices() {
     let pid = other.id() as i32;
     set_active(me(), "100");
     let lease = *LEASE.lock().unwrap();
-    let s = cf_string("2000");
-    let a = at(b"lend", SCOPE_GLOBAL);
-    let got = unsafe {
-        let got = set_data(
-            null_mut(),
-            PLUGIN,
-            pid,
-            &a,
-            0,
-            null(),
-            8,
-            (&raw const s).cast(),
-        );
-        CFRelease(s);
-        got
-    };
+    let got = set_text(b"lend", pid, "2000");
     let direct = own(pid, 2000);
     let state = (
         STATE.owner.load(Ordering::Acquire),
@@ -600,14 +601,7 @@ fn text(selector: &[u8; 4]) -> String {
 }
 
 fn advance(pid: i32, text: &str) -> i32 {
-    let s = cf_string(text);
-    let a = at(b"advn", SCOPE_GLOBAL);
-    unsafe {
-        let data = (&raw const s).cast();
-        let got = set_data(null_mut(), PLUGIN, pid, &a, 0, null(), 8, data);
-        CFRelease(s);
-        got
-    }
+    set_text(b"advn", pid, text)
 }
 
 /// One cycle of `data` at `sample` on the output or the loopback.

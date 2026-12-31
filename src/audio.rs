@@ -13,6 +13,39 @@ pub(crate) struct AudioBuffer {
     pub(crate) data: *mut c_void,
 }
 
+/// The AudioBuffers of an AudioBufferList.
+///
+/// # Safety
+/// `list` is null or a live AudioBufferList: a u32 count and then that many AudioBuffers at offset 8.
+pub(crate) unsafe fn buffers<'a>(list: *const c_void) -> &'a [AudioBuffer] {
+    if list.is_null() {
+        return &[];
+    }
+    // SAFETY: see above
+    unsafe {
+        std::slice::from_raw_parts(
+            list.byte_add(8).cast::<AudioBuffer>(),
+            *list.cast::<u32>() as usize,
+        )
+    }
+}
+
+/// A read-only buffer's samples, without inventing a mutable alias to CoreAudio's input pages.
+///
+/// # Safety
+/// `b` describes live Float32 memory that isn't written while the slice lives.
+pub(crate) unsafe fn samples_ref<'a>(b: &AudioBuffer) -> &'a [f32] {
+    if b.data.is_null() {
+        return &[];
+    }
+    // SAFETY: see above
+    unsafe { std::slice::from_raw_parts(b.data.cast::<f32>(), b.size as usize / 4) }
+}
+
+pub(crate) fn frames_of(b: &AudioBuffer) -> usize {
+    b.size as usize / 4 / (b.channels as usize).max(1)
+}
+
 const DEVICES: u32 = fourcc(b"dev#");
 const STREAM_CONFIGURATION: u32 = fourcc(b"slay");
 pub(crate) const BUFFER_FRAME_SIZE_RANGE: u32 = fourcc(b"fsz#");
@@ -58,13 +91,13 @@ pub fn output_names() -> Vec<String> {
         .collect()
 }
 
-/// (id, name, nominal rate) of the macOS default output device in one `default_output()` lookup; the real output
+/// (name, nominal rate) of the macOS default output device in one `default_output()` lookup; the real output
 /// while the driver's stands in for it.
-pub fn default_output_info() -> (Option<ObjectId>, Option<String>, Option<u32>) {
+pub fn default_output_info() -> (Option<String>, Option<u32>) {
     let Some(id) = crate::tap::default_output().map(crate::driver::real_output) else {
-        return (None, None, None);
+        return (None, None);
     };
-    (Some(id), get_string(id, OBJECT_NAME), rate_of(id))
+    (get_string(id, OBJECT_NAME), rate_of(id))
 }
 
 /// Nominal rate ('nsrt') in whole Hz of a known device id, None when unreadable or not positive.
@@ -94,7 +127,7 @@ mod tests {
     #[test]
     #[ignore]
     fn coreaudio_reads_default_output_rate() {
-        let (_, name, rate) = default_output_info();
+        let (name, rate) = default_output_info();
         let (name, rate) = (name.unwrap(), rate.unwrap());
         assert!((8000..=768_000).contains(&rate), "{rate}");
         assert_eq!(device_sample_rate(&name), Some(rate));

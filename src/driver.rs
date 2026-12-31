@@ -273,11 +273,6 @@ fn parse_headroom(text: &str) -> Option<(u32, u64, u32)> {
     parts.next().is_none().then_some(parsed)
 }
 
-/// Whether a read came before its sound; not when the driver doesn't say.
-fn underran(stats: Option<(u32, u64, u32)>) -> bool {
-    stats.is_some_and(|(_, underruns, _)| underruns > 0)
-}
-
 impl Drop for Devices {
     fn drop(&mut self) {
         let _ = tap::set_text(self.plugin, ACTIVE, "");
@@ -451,27 +446,13 @@ unsafe extern "C" fn on_volume(
     0
 }
 
-/// Whether the device's rate differs from `target`; None (gone or unreadable) counts as off too.
-fn rate_off(rate: Option<u32>, target: u32) -> bool {
-    rate != Some(target)
-}
-
-/// The next `off_since`: set when `off` first turns true, kept while it stays true, cleared once fixed.
-fn off_since_next(since: Option<Instant>, off: bool, now: Instant) -> Option<Instant> {
-    off.then(|| since.unwrap_or(now))
-}
-
 /// Turns the advance off after an underrun, and asks for the latency to report until the output has it: the audio
 /// server may drop a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AdvanceGuard {
-    /// What the output reports without an advance.
     base_latency: u32,
-    /// How far ahead the loopback reads, 0 once it was turned off.
     advance: u32,
-    /// The output may not report `target` yet.
     pending: bool,
-    /// The last request that went through, and when.
     sent: Option<(u32, Instant)>,
 }
 
@@ -611,13 +592,12 @@ impl Route {
         Ok(())
     }
 
-    /// Gives up the advance once a read came before its sound, and sees to it that the output reports its latency.
     fn guard_advance(&self) {
         let mut guard = self.advance.get();
         guard.step(
             Instant::now(),
             // `set_advance` started the count over, so any underrun came with the advance
-            || underran(headroom(self.plugin)),
+            || headroom(self.plugin).is_some_and(|(_, underruns, _)| underruns > 0),
             || tap::set_text(self.plugin, ADVANCE, "0"),
             || self.reported_latency(),
             |frames| tap::set_text(self.plugin, ACTIVE, &frames.to_string()),
@@ -625,14 +605,12 @@ impl Route {
         self.advance.set(guard);
     }
 
-    /// Changes what the output reports without an advance; `sync` asks again until it does. Returns what
-    /// `reported_latency` will then be.
-    pub fn set_base_latency(&self, frames: u32) -> u32 {
+    /// Changes what the output reports without an advance; `sync` asks again until it does.
+    pub fn set_base_latency(&self, frames: u32) {
         let mut guard = self.advance.get();
         guard.set_base_latency(frames);
         self.advance.set(guard);
         self.guard_advance();
-        self.latency()
     }
 
     /// Frames from playing into the virtual output to the speaker, as the output reports them once it settled.
@@ -640,7 +618,7 @@ impl Route {
         self.advance.get().target()
     }
 
-    pub fn reported_latency(&self) -> Option<u32> {
+    fn reported_latency(&self) -> Option<u32> {
         get(self.virt, LATENCY, SCOPE_OUTPUT).ok()
     }
 
@@ -667,7 +645,7 @@ impl Route {
         let mut off = false;
         for device in [self.virt, self.loopback] {
             let rate = rate_of(device);
-            if rate_off(rate, self.rate) {
+            if rate != Some(self.rate) {
                 off = true;
                 if rate.is_some() {
                     let _ = set_nominal_rate(device, self.rate.into());
@@ -675,7 +653,7 @@ impl Route {
             }
         }
         self.off_since
-            .set(off_since_next(self.off_since.get(), off, now));
+            .set(off.then(|| self.off_since.get().unwrap_or(now)));
     }
 
     /// The two devices are silent while they run at different rates, and that didn't get fixed.
@@ -838,17 +816,6 @@ mod tests {
         for bad in ["", "on", "204,3", "204,3,132,1", "204,,132", "-1,0,0"] {
             assert_eq!(parse_headroom(bad), None, "{bad}");
         }
-    }
-
-    #[test]
-    fn only_an_underrun_ends_the_advance() {
-        assert!(!underran(None));
-        assert!(!underran(Some((u32::MAX, 0, 132))));
-        // no headroom left is still in time
-        assert!(!underran(Some((0, 0, 132))));
-        assert!(underran(Some((0, 1, 132))));
-        // the output started again since
-        assert!(underran(Some((u32::MAX, 2, 132))));
     }
 
     /// One `step` of a guard, with what the output reports and whether calls go through. Returns what it called.
@@ -1016,19 +983,7 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_driver_device_counts_as_off_and_keeps_the_grace_timer() {
-        assert!(!rate_off(Some(48000), 48000));
-        assert!(rate_off(Some(44100), 48000));
-        assert!(rate_off(None, 48000));
-        let t = Instant::now();
-        let since = off_since_next(None, rate_off(None, 48000), t);
-        assert_eq!(since, Some(t));
-        let later = t + Duration::from_secs(1);
-        assert_eq!(off_since_next(since, rate_off(None, 48000), later), Some(t));
-        assert_eq!(
-            off_since_next(since, rate_off(Some(48000), 48000), later),
-            None
-        );
+    fn levels_differ_for_a_volume_step_or_a_mute_change() {
         assert!(levels_differ(
             (Some(0.5), Some(0)),
             (Some(0.5 + SAME_VOLUME * 2.0), Some(0))

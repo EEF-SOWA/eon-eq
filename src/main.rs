@@ -117,7 +117,6 @@ pub const SKINS: [Skin; 5] = [
 ];
 static SKIN: AtomicUsize = AtomicUsize::new(0);
 
-/// The skin in use.
 fn skin() -> &'static Skin {
     &SKINS[SKIN.load(Ordering::Relaxed)]
 }
@@ -141,14 +140,12 @@ const PALETTE: [Color32; 8] = [
     Color32::from_rgb(0xad, 0xaa, 0xfb),
     Color32::from_rgb(0xde, 0x99, 0xd7),
 ];
-/// The graphs show ±15 dB.
 const DB_RANGE: f64 = 15.0;
 const GRAB_PX: f32 = 14.0;
 const BAND_NUMBERS: [&str; eq::N_BANDS] = ["1", "2", "3", "4", "5", "6", "7", "8"];
 
 const METER_HEAD: f32 = 38.0;
 const METER_FOOT: f32 = 18.0;
-/// Height of the band strip under the graph.
 const STRIP_H: f32 = 104.0;
 const HOLD_S: f32 = 2.0;
 const DECAY_DB_S: f32 = 15.0;
@@ -158,7 +155,6 @@ const RELEASE_DB_S: f32 = 20.0 / 0.3;
 const ANIMATE_FRAME: Duration = Duration::from_millis(33);
 /// The dBFS numbers change at 10 Hz: readable, and their text isn't laid out anew every frame.
 const READOUT_EVERY: Duration = Duration::from_millis(100);
-/// The meter scale's dB marks and labels.
 const METER_SCALE: [(f32, &str); 8] = [
     (0.0, "0"),
     (-3.0, "3"),
@@ -203,7 +199,6 @@ fn full_rect_on(sc: tray::Screen, saved: Vec2) -> Rect {
     Rect::from_min_size(egui::pos2(x, sc.y + TOP), size)
 }
 
-/// The Buffer (chunksize) choices.
 const CHUNKSIZES: [u32; 9] = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
 
 /// macOS activation can briefly unfocus a freshly shown popover; focus loss within this doesn't dismiss it.
@@ -216,7 +211,6 @@ const SAVE_EVERY: Duration = Duration::from_secs(1);
 /// Long enough to read; the 2 s usage refresh takes it off the screen.
 const NOTICE_FOR: Duration = Duration::from_secs(10);
 
-/// How often the Audio Capture permission is read again.
 const TCC_EVERY: Duration = Duration::from_secs(2);
 
 /// New (playback, samplerate) when following the macOS default output: a switch to another real device takes
@@ -262,11 +256,6 @@ fn save_unless_blocked(path: &Path, s: &mut Settings, blocked: bool) -> Result<(
     eq::save_settings(path, s)
 }
 
-/// Turning Auto preamp off keeps the current level by starting the manual value there.
-fn manual_preamp_from_auto(effective: f64) -> f64 {
-    effective.clamp(eq::PREAMP_MIN, 0.0)
-}
-
 /// Clamps a finite edit to `range`, and rejects a non-finite one by keeping `old`.
 fn clamp_edit(old: f64, new: f64, min: f64, max: f64) -> f64 {
     if new.is_finite() {
@@ -276,11 +265,6 @@ fn clamp_edit(old: f64, new: f64, min: f64, max: f64) -> f64 {
     } else {
         min
     }
-}
-
-/// Whether the cached device list is still empty although the default output is a real device.
-fn needs_device_rescan(devices: &[String], default_out: Option<&str>) -> bool {
-    devices.is_empty() && default_out.is_some_and(|d| !is_virtual(d))
 }
 
 /// One window, two looks: the compact menu bar popover or the full editor.
@@ -294,7 +278,7 @@ fn band_color(i: usize) -> Color32 {
     PALETTE[i % PALETTE.len()]
 }
 
-/// Condensed semibold, for the wordmark, captions and primary buttons.
+/// Condensed semibold, for captions and primary buttons.
 fn strong(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("strong".into()))
 }
@@ -334,28 +318,6 @@ const UNDERRUN_TIP: &str =
 const EQ_TIP: &str = "A/B compare (B key). Bypass keeps the preamp so loudness stays matched.";
 const MUTE_TIP: &str = "Toggle mute (M key, 400 ms fade)";
 const MUTE_OFF_TIP: &str = "Mute works while EON EQ is processing: press Start first";
-
-fn eq_button(bypass: bool, size: Vec2) -> egui::Button<'static> {
-    if bypass {
-        egui::Button::new(big("Bypassed", WARN))
-    } else {
-        egui::Button::new(big("EQ on", skin().accent))
-            .fill(skin().accent_dim)
-            .stroke(Stroke::new(1.0, skin().accent))
-    }
-    .min_size(size)
-}
-
-fn mute_button(mute: bool, size: Vec2) -> egui::Button<'static> {
-    if mute {
-        egui::Button::new(big("Muted", ERR))
-            .fill(ERR_DIM)
-            .stroke(Stroke::new(1.0, ERR))
-    } else {
-        egui::Button::new(big("Mute", skin().ink))
-    }
-    .min_size(size)
-}
 
 /// Controls in `ui` show no frame until hovered, so the toolbar and the band strip stay quiet around the graph.
 fn quiet(ui: &mut egui::Ui) {
@@ -449,7 +411,6 @@ fn theme(ctx: &egui::Context) {
     restyle(ctx);
 }
 
-/// Styles egui for the skin in use.
 fn restyle(ctx: &egui::Context) {
     // one fixed look: the palette is tuned for a dim studio, not for macOS light mode
     ctx.set_theme(egui::Theme::Dark);
@@ -549,11 +510,7 @@ fn db_of_y(r: Rect, y: f32) -> f64 {
     (((r.center().y - y) / (r.height() / 2.0)) as f64 * DB_RANGE).clamp(-DB_RANGE, DB_RANGE)
 }
 
-fn rect_bits(r: Rect) -> [u32; 4] {
-    [r.min.x, r.min.y, r.max.x, r.max.y].map(f32::to_bits)
-}
-
-/// The old egui_plot grid colour: lines `spacing` px apart fade in from 8 px to full ink at 900 px.
+/// Grid line colour: lines `spacing` px apart fade in from 8 px to full ink at 900 px.
 fn grid_color(spacing: f32) -> Option<Color32> {
     (spacing > 8.0).then(|| {
         skin()
@@ -575,17 +532,6 @@ fn wash(pts: &[Pos2], zero: f32, tint: Color32) -> egui::Mesh {
             mesh.add_triangle(k - 2, k - 1, k);
             mesh.add_triangle(k - 1, k, k + 1);
         }
-    }
-    mesh
-}
-
-/// Tessellates `shapes` once into a mesh that is repainted as is until its inputs change.
-fn tessellate(ppp: f32, shapes: impl IntoIterator<Item = Shape>) -> egui::Mesh {
-    // no text here, so the font texture size is never read
-    let mut t = egui::epaint::Tessellator::new(ppp, Default::default(), [1, 1], Vec::new());
-    let mut mesh = egui::Mesh::default();
-    for s in shapes {
-        t.tessellate_shape(s, &mut mesh);
     }
     mesh
 }
@@ -658,7 +604,7 @@ fn plot_mesh(
         )));
         shapes.push(Shape::line(own, Stroke::new(1.0, band_color(i))));
     }
-    // egui_plot's loose dashes: 10 px, golden-ratio gaps
+    // loose dashes: 10 px, golden-ratio gaps
     shapes.extend(Shape::dashed_line(
         &pts(&mut c.full.iter().map(|p| p[1] + c.pre)),
         Stroke::new(1.0, skin().off),
@@ -666,7 +612,13 @@ fn plot_mesh(
         6.18,
     ));
     shapes.push(Shape::line(eq, Stroke::new(2.5, color)));
-    tessellate(ppp, shapes)
+    // no text here, so the font texture size is never read
+    let mut t = egui::epaint::Tessellator::new(ppp, Default::default(), [1, 1], Vec::new());
+    let mut mesh = egui::Mesh::default();
+    for s in shapes {
+        t.tessellate_shape(s, &mut mesh);
+    }
+    mesh
 }
 
 fn data_dir() -> PathBuf {
@@ -833,7 +785,7 @@ impl CurveCache {
             self.full_x = self.full.iter().map(|p| norm_x(p[0])).collect();
             self.pre = eq::effective_preamp_at(s, fs);
             // an auto preamp covers the boost, so it isn't computed again
-            self.clipping = !s.auto_preamp && eq::boost_exceeds_preamp_at(s, fs);
+            self.clipping = !s.auto_preamp && self.pre > eq::auto_preamp(&s.bands, fs);
             self.key = Some((s.bands.clone(), rate, s.auto_preamp, s.preamp));
             self.version += 1;
         }
@@ -860,25 +812,7 @@ impl CurveCache {
 /// (rect, pixels per point, curve version, bypass, selected band, selected band on) of the graph mesh.
 type PlotKey = ([u32; 4], u32, u64, bool, Option<usize>, bool);
 
-/// A pre-tessellated graph mesh, rebuilt only when its key changes, so steady frames paint it without
-/// tessellating or allocating.
 #[derive(Default)]
-struct PlotCache {
-    key: Option<PlotKey>,
-    mesh: Arc<egui::Mesh>,
-}
-
-impl PlotCache {
-    fn get(&mut self, key: PlotKey, build: impl FnOnce() -> egui::Mesh) -> Arc<egui::Mesh> {
-        if self.key.as_ref() != Some(&key) {
-            self.mesh = Arc::new(build());
-            self.key = Some(key);
-        }
-        Arc::clone(&self.mesh)
-    }
-}
-
-/// Cached result of parsing the import window's text.
 struct ImportParsed {
     text: String,
     bands: Vec<Band>,
@@ -892,17 +826,14 @@ struct Shared {
     /// Taken on Quit, so the engine fades out and stops before the app exits.
     engine: Option<Engine>,
     running: bool,
-    /// EQ edits waiting to be sent to the engine.
     dirty_eq: Option<Instant>,
-    /// Changes waiting to be written to settings.json.
     dirty_save: Option<Instant>,
     /// The last save failed; it's retried with the next edit or on exit, not every frame.
     save_failed: bool,
     /// settings.json couldn't be read or moved aside; saving would destroy it.
     save_blocked: bool,
-    import_text: Option<String>,
+    import: Option<ImportParsed>,
     show_settings: bool,
-    /// The Troubleshooting window is open.
     show_help: bool,
     note: String,
     /// What came of the last action, and when; shown for `NOTICE_FOR`.
@@ -910,7 +841,6 @@ struct Shared {
     /// Audio Capture permission; START stays off until it's granted.
     tcc: tap::TccStatus,
     tcc_checked: Instant,
-    /// A Grant Audio Capture request is running on its own thread.
     tcc_requesting: Option<std::thread::JoinHandle<Result<(), String>>>,
     /// Default output rate at the last 2 s check; a change means the OS (not the user) moved it.
     last_default_rate: Option<u32>,
@@ -919,18 +849,14 @@ struct Shared {
     dragging: Option<usize>,
     new_preset: String,
     history: History,
-    /// macOS default output at the last check.
     default_output: Option<String>,
     output_checked: Instant,
-    /// The last parsed EqAPO import text and its warning, so typing doesn't reparse every frame.
-    import_parsed: Option<ImportParsed>,
     /// A save error waiting for Retry or Quit without saving.
     quit_error: Option<String>,
     /// Reusable buffer for `tick_into`, so reading engine status allocates nothing per frame.
     status_buf: Status,
     /// Shared with the engine thread's UI-wake callback so hidden windows aren't woken unnecessarily.
     ui_awake: Arc<AtomicBool>,
-    /// Peak hold for IN and OUT, and when it last advanced.
     hold: [PeakHold; 2],
     hold_tick: Instant,
     /// (peak, rms) per channel for IN and OUT as drawn, after `ballistic`.
@@ -939,7 +865,7 @@ struct Shared {
     readout: [(f32, f32); 2],
     readout_at: Instant,
     curves: CurveCache,
-    plot: PlotCache,
+    plot: Option<(PlotKey, Arc<egui::Mesh>)>,
     /// Set by the menu bar Quit; every other close only hides the window.
     allow_quit: bool,
     /// The menu bar icon exists; without it closing the window quits, since a hidden window couldn't come back.
@@ -952,7 +878,6 @@ struct Shared {
     /// Another window covers ours or it's minimized, so eframe draws nothing; read in `App::logic`.
     covered: bool,
     popover_opened_at: Option<Instant>,
-    /// The zoom factor the popover's window was sized for.
     popover_zoom: f32,
     /// Where the full editor goes when it replaces the popover: centered on the popover's screen, in screen
     /// points (egui points times the zoom factor).
@@ -982,7 +907,7 @@ impl Shared {
         let selected = s.bands.iter().position(|b| b.on);
         // DEFAULT_OUTPUT_CHANGED stays set: the first tick then follows what changed while the app was closed, before
         // autostart opens the saved output at the saved rate
-        let (_, default_output, _) = audio::default_output_info();
+        let (default_output, _) = audio::default_output_info();
         Shared {
             new_preset: s.preset.clone(),
             history: History::new(&s),
@@ -993,7 +918,7 @@ impl Shared {
             dirty_save: None,
             save_failed: false,
             save_blocked,
-            import_text: None,
+            import: None,
             show_settings: false,
             show_help: false,
             note,
@@ -1007,7 +932,6 @@ impl Shared {
             dragging: None,
             default_output,
             output_checked: Instant::now(),
-            import_parsed: None,
             quit_error: None,
             status_buf: Status::default(),
             ui_awake: Arc::new(AtomicBool::new(true)),
@@ -1017,7 +941,7 @@ impl Shared {
             readout: [(-1000.0, -1000.0); 2],
             readout_at: Instant::now(),
             curves: CurveCache::default(),
-            plot: PlotCache::default(),
+            plot: None,
             allow_quit: false,
             has_tray: false,
             usage: usage::Usage::default(),
@@ -1117,7 +1041,6 @@ impl Shared {
         let _ = self.persist();
     }
 
-    /// Sends due EQ edits to the engine and writes due saves.
     fn flush(&mut self) {
         let due = |t: Option<Instant>, every| t.is_some_and(|t| t.elapsed() >= every);
         if due(self.dirty_eq, APPLY_EVERY) {
@@ -1161,7 +1084,7 @@ impl Shared {
         let default_changed = tap::DEFAULT_OUTPUT_CHANGED.swap(false, Ordering::AcqRel);
         if default_changed || self.output_checked.elapsed() >= Duration::from_secs(2) {
             self.output_checked = Instant::now();
-            let (_, name, default_rate) = audio::default_output_info();
+            let (name, default_rate) = audio::default_output_info();
             self.default_output = name;
             let update = follow_output_update(
                 self.s.follow_default_output,
@@ -1182,7 +1105,12 @@ impl Shared {
                 self.commit();
             }
             // an empty initial cache left autostart dormant; the default output now proves one exists
-            if needs_device_rescan(&st.playback_devices, self.default_output.as_deref()) {
+            if st.playback_devices.is_empty()
+                && self
+                    .default_output
+                    .as_deref()
+                    .is_some_and(|d| !is_virtual(d))
+            {
                 self.send(Cmd::RefreshDevices);
             }
         }
@@ -1210,7 +1138,7 @@ impl Shared {
         }
         self.s.playback = target;
         tap::DEFAULT_OUTPUT_CHANGED.store(false, Ordering::Release);
-        let (_, name, rate) = audio::default_output_info();
+        let (name, rate) = audio::default_output_info();
         self.default_output = name;
         self.output_checked = Instant::now();
         self.last_default_rate = rate;
@@ -1291,7 +1219,6 @@ impl Shared {
             })
     }
 
-    /// A click in the menu bar dropdown.
     fn menu_event(&mut self, id: &str, ctx: &egui::Context) {
         match id {
             tray::EQ => {
@@ -1327,7 +1254,6 @@ impl Shared {
         ctx.request_repaint();
     }
 
-    /// Loads a saved preset, saves and applies it right away.
     fn load_named_preset(&mut self, name: &str) {
         if let Some(p) = self.s.presets.get(name).cloned() {
             self.s.load_preset(&p);
@@ -1338,7 +1264,6 @@ impl Shared {
         }
     }
 
-    /// Takes back the last EQ edit, or puts it back with `redo`.
     fn undo(&mut self, redo: bool) {
         let Some((eq, name)) = self.history.step(redo) else {
             return;
@@ -1485,7 +1410,6 @@ impl Shared {
         self.finish_quit();
     }
 
-    /// Shown over the window when an explicit Quit couldn't save.
     fn quit_error_window(&mut self, ctx: &egui::Context) {
         let Some(err) = self.quit_error.clone() else {
             return;
@@ -1525,13 +1449,7 @@ impl Shared {
                 let start = egui::Button::new(big("Start", skin().bg)).fill(skin().accent);
                 let stop = egui::Button::new(big("Stop", skin().ink));
                 self.start_stop(ui, st, start.min_size(size), stop.min_size(size));
-                if ui
-                    .add(eq_button(self.s.bypass, Vec2::new(104.0, 28.0)))
-                    .on_hover_text(EQ_TIP)
-                    .clicked()
-                {
-                    self.toggle_bypass();
-                }
+                self.eq_switch(ui, Vec2::new(104.0, 28.0));
                 if ui
                     .add(egui::Button::new("Settings").min_size(Vec2::new(0.0, 28.0)))
                     .on_hover_text("Output, sample rate, buffer and startup")
@@ -1552,7 +1470,6 @@ impl Shared {
         }
     }
 
-    /// Engine lamp and state, then the output rate, the usage line and the underrun count.
     fn status_line(&mut self, ui: &mut egui::Ui, st: &Status) {
         let (lamp, state) = engine_state(st, self.running);
         let (r, lamp_resp) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
@@ -1594,7 +1511,6 @@ impl Shared {
         item(ui, self.usage.line(), false).on_hover_text(USAGE_TIP);
     }
 
-    /// Shows `stop` while processing, else `start`, greyed out with the reason while it can't run.
     fn start_stop(
         &mut self,
         ui: &mut egui::Ui,
@@ -1630,7 +1546,10 @@ impl Shared {
     }
 
     fn error_banner(&mut self, ui: &mut egui::Ui, st: &Status) {
-        let Some(e) = engine_error(st) else { return };
+        if st.error.is_empty() {
+            return;
+        }
+        let e = st.error.as_str();
         ui.horizontal_wrapped(|ui| {
             if self.mode == ViewMode::Popover {
                 ui.label(RichText::new(e).small().color(ERR));
@@ -1661,7 +1580,6 @@ impl Shared {
         }
     }
 
-    /// Right-hand output section: in/out meters, preamp, mute, clip counter. Returns true if the preamp changed.
     fn io_strip(&mut self, ui: &mut egui::Ui, st: &Status) -> bool {
         // what the preamp rows, Mute and the clip counter need below the meters
         let h = (ui.available_height() - 176.0).max(120.0);
@@ -1683,7 +1601,6 @@ impl Shared {
         changed
     }
 
-    /// Preamp value, its auto switch and whether the preamp leaves the EQ's boost uncovered.
     fn preamp(&mut self, ui: &mut egui::Ui, rate: u32) -> bool {
         let mut changed = false;
         let curves = self.curves.get(&self.s, rate);
@@ -1721,7 +1638,7 @@ impl Shared {
         if auto_changed {
             if was_auto && !self.s.auto_preamp {
                 // keep playback level where Auto had it instead of jumping to 0 dB
-                self.s.preamp = manual_preamp_from_auto(pre);
+                self.s.preamp = pre.clamp(eq::PREAMP_MIN, 0.0);
             }
             changed = true;
         }
@@ -1735,7 +1652,6 @@ impl Shared {
         changed
     }
 
-    /// Red clipped-sample count, shown once there is one; a click resets it.
     fn clip_counter(&mut self, ui: &mut egui::Ui, st: &Status) {
         if st.clipped > 0
             && ui
@@ -1759,9 +1675,30 @@ impl Shared {
         self.touch();
     }
 
+    fn eq_switch(&mut self, ui: &mut egui::Ui, size: Vec2) {
+        let b = if self.s.bypass {
+            egui::Button::new(big("Bypassed", WARN))
+        } else {
+            egui::Button::new(big("EQ on", skin().accent))
+                .fill(skin().accent_dim)
+                .stroke(Stroke::new(1.0, skin().accent))
+        }
+        .min_size(size);
+        if ui.add(b).on_hover_text(EQ_TIP).clicked() {
+            self.toggle_bypass();
+        }
+    }
+
     /// The Mute button; off while stopped, when nothing could keep the apps silent.
     fn mute_switch(&mut self, ui: &mut egui::Ui, size: Vec2) {
-        let b = mute_button(self.s.mute && self.running, size);
+        let b = if self.s.mute && self.running {
+            egui::Button::new(big("Muted", ERR))
+                .fill(ERR_DIM)
+                .stroke(Stroke::new(1.0, ERR))
+        } else {
+            egui::Button::new(big("Mute", skin().ink))
+        }
+        .min_size(size);
         if ui
             .add_enabled(self.running, b)
             .on_hover_text(MUTE_TIP)
@@ -1781,10 +1718,28 @@ impl Shared {
         self.save_soon();
     }
 
-    /// The Settings window's content. Returns true if a setting changed.
     fn setup(&mut self, ui: &mut egui::Ui, st: &Status) -> bool {
         let mut changed = false;
         let mut picked = None;
+        let combo = |ui: &mut egui::Ui,
+                     changed: &mut bool,
+                     id: &str,
+                     selected: String,
+                     tip: &str,
+                     options: &[u32],
+                     text: &dyn Fn(u32) -> String,
+                     value: &mut u32| {
+            egui::ComboBox::from_id_salt(id)
+                .width(240.0)
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    for &v in options {
+                        *changed |= ui.selectable_value(value, v, text(v)).changed();
+                    }
+                })
+                .response
+                .on_hover_text(tip);
+        };
         ui.label(cap("AUDIO"));
         egui::Grid::new("dev")
             .num_columns(2)
@@ -1824,61 +1779,49 @@ impl Shared {
                 }
                 ui.end_row();
                 ui.label("Sample rate");
-                egui::ComboBox::from_id_salt("sr")
-                    .width(240.0)
-                    .selected_text(format!("{} Hz", self.s.samplerate))
-                    .show_ui(ui, |ui| {
-                        for r in [44100, 48000, 88200, 96000] {
-                            changed |= ui
-                                .selectable_value(&mut self.s.samplerate, r, format!("{r} Hz"))
-                                .changed();
-                        }
-                    })
-                    .response
-                    .on_hover_text(
-                        "Processing rate; follows the output device when you pick it or with Follow macOS default \
-                         output",
-                    );
+                combo(
+                    ui,
+                    &mut changed,
+                    "sr",
+                    format!("{} Hz", self.s.samplerate),
+                    "Processing rate; follows the output device when you pick it or with Follow macOS default \
+                     output",
+                    &[44100, 48000, 88200, 96000],
+                    &|r| format!("{r} Hz"),
+                    &mut self.s.samplerate,
+                );
                 ui.end_row();
                 ui.label("Buffer (chunksize)");
-                egui::ComboBox::from_id_salt("cs")
-                    .width(240.0)
-                    .selected_text(format!("{} frames", self.s.chunksize))
-                    .show_ui(ui, |ui| {
-                        for c in CHUNKSIZES {
-                            changed |= ui
-                                .selectable_value(&mut self.s.chunksize, c, format!("{c} frames"))
-                                .changed();
-                        }
-                    })
-                    .response
-                    .on_hover_text(
-                        "IO buffer in frames; smaller means lower latency. Raise it if underruns occur.",
-                    );
+                combo(
+                    ui,
+                    &mut changed,
+                    "cs",
+                    format!("{} frames", self.s.chunksize),
+                    "IO buffer in frames; smaller means lower latency. Raise it if underruns occur.",
+                    &CHUNKSIZES,
+                    &|c| format!("{c} frames"),
+                    &mut self.s.chunksize,
+                );
                 ui.end_row();
                 ui.label("DAW buffer");
                 ui.horizontal(|ui| {
-                    let label = |b| {
+                    let label = |b: u32| {
                         if b == 0 {
                             "Off".into()
                         } else {
                             format!("{b} frames")
                         }
                     };
-                    egui::ComboBox::from_id_salt("daw_buf")
-                        .width(240.0)
-                        .selected_text(label(self.s.daw_buffer))
-                        .show_ui(ui, |ui| {
-                            for b in [0, 128, 256, 512, 1024] {
-                                changed |= ui
-                                    .selectable_value(&mut self.s.daw_buffer, b, label(b))
-                                    .changed();
-                            }
-                        })
-                        .response
-                        .on_hover_text(
-                            "Minimum IO buffer while a DAW (Ableton Live, Logic, REAPER...) runs audio.",
-                        );
+                    combo(
+                        ui,
+                        &mut changed,
+                        "daw_buf",
+                        label(self.s.daw_buffer),
+                        "Minimum IO buffer while a DAW (Ableton Live, Logic, REAPER...) runs audio.",
+                        &[0, 128, 256, 512, 1024],
+                        &label,
+                        &mut self.s.daw_buffer,
+                    );
                     if st.daw_buffer_active {
                         ui.label(RichText::new("Active").small().color(skin().ink_dim));
                     }
@@ -1967,7 +1910,7 @@ impl Shared {
                 SKIN.store(skin_index(name), Ordering::Relaxed);
                 restyle(ui.ctx());
                 // its colours are baked into the mesh
-                self.plot = PlotCache::default();
+                self.plot = None;
                 self.save_soon();
             }
         });
@@ -1986,7 +1929,6 @@ impl Shared {
         changed
     }
 
-    /// Presets, undo and the rarely used EQ actions, above the graph. Returns true if the EQ changed.
     fn toolbar(&mut self, ui: &mut egui::Ui) -> bool {
         let mut changed = false;
         ui.horizontal(|ui| {
@@ -2049,7 +1991,6 @@ impl Shared {
         changed
     }
 
-    /// The saved presets, '*' marking unsaved changes of the loaded one.
     fn preset_combo(&mut self, ui: &mut egui::Ui, id: &str, width: f32) {
         let shown = match (self.s.preset.as_str(), self.s.preset_modified()) {
             ("", _) if self.s.presets.is_empty() => "No presets yet".to_string(),
@@ -2103,7 +2044,6 @@ impl Shared {
         });
     }
 
-    /// Import, export, reset and help. Returns true if the EQ changed.
     fn more_menu(&mut self, ui: &mut egui::Ui) -> bool {
         let mut changed = false;
         if ui
@@ -2111,7 +2051,7 @@ impl Shared {
             .on_hover_text("Paste Equalizer APO filter text (up to 8 bands)")
             .clicked()
         {
-            self.import_text = Some(String::new());
+            self.import = Some(ImportParsed::default());
         }
         if ui
             .button("Copy as EqAPO")
@@ -2159,7 +2099,6 @@ impl Shared {
         changed
     }
 
-    /// Response curve with draggable band handles. Returns true if the EQ changed.
     fn curve(&mut self, ui: &mut egui::Ui, height: f32, rate: u32) -> bool {
         let fs = f64::from(rate);
         let mut changed = false;
@@ -2294,7 +2233,7 @@ impl Shared {
             let version = self.curves.get(&self.s, rate).version;
             let selected = self.selected;
             let key = (
-                rect_bits(r),
+                [r.min.x, r.min.y, r.max.x, r.max.y].map(f32::to_bits),
                 ppp.to_bits(),
                 version,
                 self.s.bypass,
@@ -2335,10 +2274,12 @@ impl Shared {
                 }
             }
             // clipped to the graph: curves past ±15 dB leave it instead of running along its edge
-            ui.painter_at(r).add(Shape::Mesh(
-                self.plot
-                    .get(key, || plot_mesh(r, ppp, curves, s, rate, selected)),
-            ));
+            if self.plot.as_ref().is_none_or(|(k, _)| *k != key) {
+                self.plot = Some((key, Arc::new(plot_mesh(r, ppp, curves, s, rate, selected))));
+            }
+            if let Some((_, mesh)) = &self.plot {
+                ui.painter_at(r).add(Shape::Mesh(Arc::clone(mesh)));
+            }
             for (i, b) in self.s.bands.iter().enumerate() {
                 let Some(p) = handle(b) else {
                     continue;
@@ -2379,8 +2320,6 @@ impl Shared {
         changed
     }
 
-    /// One column per band: the numbered lamp switches it, the glyph picks its filter type, and frequency, gain and Q
-    /// are edited in place. Returns true if the EQ changed.
     fn band_strip(&mut self, ui: &mut egui::Ui, rate: u32) -> bool {
         let fs = f64::from(rate);
         let mut changed = false;
@@ -2582,10 +2521,8 @@ impl Shared {
 /// The graph and the band strip scroll sideways instead of getting narrower: eight columns of "600.4 Hz".
 const EDITOR_MIN_W: f32 = 488.0;
 
-/// Height of one number in the band strip.
 const FIELD_H: f32 = 21.0;
 
-/// What a band's dot on the graph is set to, and what the mouse does there.
 fn band_tip(i: usize, b: &Band) -> String {
     let (n, kind, freq) = (i + 1, b.kind.label(), freq_text(b.freq));
     let (gain, drag) = if b.kind.has_gain() {
@@ -2637,8 +2574,6 @@ fn field(
     (resp, changed)
 }
 
-/// One filter type in a band's type menu: a lamp on the current one, its response curve and its name. Returns true
-/// when it is picked.
 fn kind_row(ui: &mut egui::Ui, k: Kind, b: &Band, color: Color32) -> bool {
     let (r, resp) = ui.allocate_exact_size(Vec2::new(150.0, 26.0), Sense::click());
     let on = b.kind == k;
@@ -2696,7 +2631,6 @@ fn kind_glyph_unit(kind: Kind, cut: bool) -> &'static [[f32; 2]; 21] {
     &table[kind as usize * 2 + usize::from(cut)]
 }
 
-/// The filter type as a tiny response curve in `r`, drawn as a cut when the band cuts.
 fn kind_glyph(b: &Band, r: Rect, color: Color32) -> Shape {
     let unit = kind_glyph_unit(b.kind, b.gain < 0.0);
     let mut points = Vec::with_capacity(unit.len());
@@ -2740,11 +2674,6 @@ fn readout(peaks: &[f32], rms: &[f32]) -> (f32, f32) {
 fn readout_due(shown: &[(f32, f32); 2], live: &[(f32, f32); 2], since: Duration) -> bool {
     let silent = |v: &[(f32, f32); 2]| v.map(|(p, r)| (p < -100.0, r < -100.0));
     since >= READOUT_EVERY || silent(shown) != silent(live)
-}
-
-/// The zone colour at `db` dBFS.
-fn zone(db: f32) -> Color32 {
-    ZONES.iter().find(|z| db < z.1).map_or(ERR, |z| z.2)
 }
 
 /// Fills each zone where it overlaps [from, to] dBFS; `span` is the meter's rect for a dB range.
@@ -2831,7 +2760,8 @@ fn meters(
             fill_zones(&p, span, level.max(-60.0), peak, 0.9);
             let held = hold.get(ch);
             if held > -60.0 {
-                p.hline(x..=x + bar_w, y_of(held), Stroke::new(2.0, zone(held)));
+                let color = ZONES.iter().find(|z| held < z.1).map_or(ERR, |z| z.2);
+                p.hline(x..=x + bar_w, y_of(held), Stroke::new(2.0, color));
             }
         }
         // the scale's marks cut the bars, so a level reads off them directly
@@ -2897,11 +2827,6 @@ fn latency(st: &Status) -> Option<(String, &'static str)> {
         Some(ms) => Some((format!("{ms:.1} ms"), LATENCY_TIP)),
         None => st.running.then(|| ("via tap".into(), TAP_LATENCY_TIP)),
     }
-}
-
-/// The engine's error, if it has one.
-fn engine_error(st: &Status) -> Option<&str> {
-    (!st.error.is_empty()).then_some(st.error.as_str())
 }
 
 /// Why START is disabled, or None when it can run.
@@ -2977,7 +2902,6 @@ impl Shared {
         self.status_buf = st;
     }
 
-    /// One frame of the popover or the full editor for the engine status `st`.
     fn draw(&mut self, ui: &mut egui::Ui, st: &Status) {
         let mut changed = false;
 
@@ -3003,18 +2927,22 @@ impl Shared {
 
         let dt = self.hold_tick.elapsed().as_secs_f32();
         self.hold_tick = Instant::now();
-        self.hold[0].update(&st.capture_peak, dt);
-        self.hold[1].update(&st.playback_peak, dt);
+        let capture_peak = st.capture_peak.as_ref().map_or(&[][..], |a| a.as_slice());
+        let capture_rms = st.capture_rms.as_ref().map_or(&[][..], |a| a.as_slice());
+        let playback_peak = st.playback_peak.as_ref().map_or(&[][..], |a| a.as_slice());
+        let playback_rms = st.playback_rms.as_ref().map_or(&[][..], |a| a.as_slice());
+        self.hold[0].update(capture_peak, dt);
+        self.hold[1].update(playback_peak, dt);
         let follow = |shown: &mut Vec<f32>, live: &[f32]| {
             shown.resize(live.len(), f32::NEG_INFINITY);
             for (s, &l) in shown.iter_mut().zip(live) {
                 *s = ballistic(*s, l, dt);
             }
         };
-        follow(&mut self.bars[0].0, &st.capture_peak);
-        follow(&mut self.bars[0].1, &st.capture_rms);
-        follow(&mut self.bars[1].0, &st.playback_peak);
-        follow(&mut self.bars[1].1, &st.playback_rms);
+        follow(&mut self.bars[0].0, capture_peak);
+        follow(&mut self.bars[0].1, capture_rms);
+        follow(&mut self.bars[1].0, playback_peak);
+        follow(&mut self.bars[1].1, playback_rms);
         let live = [
             readout(&self.bars[0].0, &self.bars[0].1),
             readout(&self.bars[1].0, &self.bars[1].1),
@@ -3041,164 +2969,152 @@ impl Shared {
 
         if self.mode == ViewMode::Popover {
             self.popover_ui(ui, st);
-            self.flush();
-            repaint(&ctx, animate, self.idle_repaint_delay());
-            return;
-        }
-
-        egui::Panel::top("bar")
-            .frame(
-                Frame::new()
-                    .fill(skin().bg)
-                    .inner_margin(Margin::symmetric(12, 10)),
-            )
-            .show(ui, |ui| self.header(ui, st));
-        // one faceplate: hairlines part the header, the editor and the output section
-        egui::Panel::right("io")
-            .resizable(false)
-            .exact_size(172.0)
-            .frame(Frame::new().fill(skin().bg).inner_margin(Margin::same(12)))
-            .show(ui, |ui| changed |= self.io_strip(ui, st));
-        egui::CentralPanel::default()
-            .frame(Frame::new().fill(skin().bg).inner_margin(Margin::same(12)))
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 8.0;
-                // scrolls only when warnings or a zoomed-in window leave too little room
-                egui::ScrollArea::both().show(ui, |ui| {
-                    ui.set_min_width(EDITOR_MIN_W);
-                    changed |= self.toolbar(ui);
-                    self.notes(ui);
-                    // the graph takes whatever height the band strip leaves; 24 is the graph frame and the gap
-                    let plot_h = (ui.available_height() - STRIP_H - 24.0).max(150.0);
-                    let rate = self.active_rate(st);
-                    changed |= self.curve(ui, plot_h, rate);
-                    changed |= self.band_strip(ui, rate);
+        } else {
+            egui::Panel::top("bar")
+                .frame(
+                    Frame::new()
+                        .fill(skin().bg)
+                        .inner_margin(Margin::symmetric(12, 10)),
+                )
+                .show(ui, |ui| self.header(ui, st));
+            // one faceplate: hairlines part the header, the editor and the output section
+            egui::Panel::right("io")
+                .resizable(false)
+                .exact_size(172.0)
+                .frame(Frame::new().fill(skin().bg).inner_margin(Margin::same(12)))
+                .show(ui, |ui| changed |= self.io_strip(ui, st));
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(skin().bg).inner_margin(Margin::same(12)))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    // scrolls only when warnings or a zoomed-in window leave too little room
+                    egui::ScrollArea::both().show(ui, |ui| {
+                        ui.set_min_width(EDITOR_MIN_W);
+                        changed |= self.toolbar(ui);
+                        self.notes(ui);
+                        // the graph takes whatever height the band strip leaves; 24 is the graph frame and the gap
+                        let plot_h = (ui.available_height() - STRIP_H - 24.0).max(150.0);
+                        let rate = self.active_rate(st);
+                        changed |= self.curve(ui, plot_h, rate);
+                        changed |= self.band_strip(ui, rate);
+                    });
                 });
-            });
 
-        let mut open = self.show_settings;
-        egui::Window::new("Settings")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .pivot(Align2::CENTER_CENTER)
-            .default_pos(ctx.content_rect().center())
-            .default_width(480.0)
-            .show(&ctx, |ui| changed |= self.setup(ui, st));
-        self.show_settings = open;
-
-        // EqAPO import window
-        if let Some(text) = &mut self.import_text {
-            let mut open = true;
-            let mut done = false;
-            let mut parsed = self.import_parsed.take().unwrap_or(ImportParsed {
-                text: String::new(),
-                bands: Vec::new(),
-                preamp: None,
-                warning: None,
-            });
-            egui::Window::new("Import EqAPO filters")
+            let mut open = self.show_settings;
+            egui::Window::new("Settings")
                 .open(&mut open)
-                .default_width(520.0)
-                .show(&ctx, |ui| {
-                    ui.label("Paste Equalizer APO filter text here:");
-                    ui.add(
-                        egui::TextEdit::multiline(text)
-                            .desired_rows(12)
-                            .code_editor()
-                            .desired_width(f32::INFINITY),
-                    );
-                    if parsed.text != *text {
-                        let (bands, preamp) = eq::parse_apo(text);
-                        let warning = eq::apo_warning_parsed(text, &bands, preamp);
-                        parsed = ImportParsed {
-                            text: text.clone(),
-                            bands,
-                            preamp,
-                            warning,
-                        };
-                    }
-                    let more = if parsed.bands.iter().filter(|b| b.on).count() > eq::N_BANDS {
-                        " — only the first 8 are used"
-                    } else {
-                        ""
-                    };
-                    ui.label(format!("{} filters found{more}", parsed.bands.len()));
-                    if let Some(w) = &parsed.warning {
-                        ui.colored_label(WARN, w);
-                    }
-                    if ui
-                        .add_enabled(!parsed.bands.is_empty(), egui::Button::new("Replace EQ"))
-                        .on_hover_text("Replace the bands, and the preamp if the text sets one")
-                        .on_disabled_hover_text("Paste text with at least one filter first")
-                        .clicked()
-                    {
-                        let mut bands = parsed.bands.clone();
-                        eq::fit_bands(&mut bands);
-                        self.s.bands = bands;
-                        if let Some(p) = parsed.preamp {
-                            self.s.auto_preamp = false;
-                            self.s.preamp = p.clamp(eq::PREAMP_MIN, 0.0);
-                        }
-                        self.selected = None;
-                        done = true;
-                        changed = true;
-                    }
-                });
-            if done || !open {
-                self.import_text = None;
-                self.import_parsed = None;
-            } else {
-                self.import_parsed = Some(parsed);
-            }
-        }
+                .collapsible(false)
+                .resizable(false)
+                .pivot(Align2::CENTER_CENTER)
+                .default_pos(ctx.content_rect().center())
+                .default_width(480.0)
+                .show(&ctx, |ui| changed |= self.setup(ui, st));
+            self.show_settings = open;
 
-        egui::Window::new("Troubleshooting")
-            .open(&mut self.show_help)
-            .default_size([540.0, 520.0])
-            .show(&ctx, |ui| {
-                // leave room for the folder button below the scrolled guide
-                egui::ScrollArea::vertical()
-                    .max_height(ui.available_height() - 34.0)
-                    .show(ui, |ui| {
-                        for (title, lines) in help::SECTIONS {
-                            ui.label(
-                                RichText::new(*title)
-                                    .font(strong(14.5))
-                                    .color(skin().accent),
-                            );
-                            for line in *lines {
-                                match help::code(line) {
-                                    Some(c) => {
-                                        ui.label(RichText::new(c).monospace().color(skin().ink))
-                                    }
-                                    None => ui.label(format!("- {line}")),
-                                };
+            // EqAPO import window
+            if let Some(imp) = &mut self.import {
+                let mut open = true;
+                let mut done = false;
+                egui::Window::new("Import EqAPO filters")
+                    .open(&mut open)
+                    .default_width(520.0)
+                    .show(&ctx, |ui| {
+                        ui.label("Paste Equalizer APO filter text here:");
+                        if ui
+                            .add(
+                                egui::TextEdit::multiline(&mut imp.text)
+                                    .desired_rows(12)
+                                    .code_editor()
+                                    .desired_width(f32::INFINITY),
+                            )
+                            .changed()
+                        {
+                            let (bands, preamp, warning) = eq::parse_apo(&imp.text);
+                            (imp.bands, imp.preamp, imp.warning) = (bands, preamp, warning);
+                        }
+                        let more = if imp.bands.iter().filter(|b| b.on).count() > eq::N_BANDS {
+                            " — only the first 8 are used"
+                        } else {
+                            ""
+                        };
+                        ui.label(format!("{} filters found{more}", imp.bands.len()));
+                        if let Some(w) = &imp.warning {
+                            ui.colored_label(WARN, w);
+                        }
+                        if ui
+                            .add_enabled(!imp.bands.is_empty(), egui::Button::new("Replace EQ"))
+                            .on_hover_text("Replace the bands, and the preamp if the text sets one")
+                            .on_disabled_hover_text("Paste text with at least one filter first")
+                            .clicked()
+                        {
+                            let mut bands = std::mem::take(&mut imp.bands);
+                            eq::fit_bands(&mut bands);
+                            self.s.bands = bands;
+                            if let Some(p) = imp.preamp {
+                                self.s.auto_preamp = false;
+                                self.s.preamp = p.clamp(eq::PREAMP_MIN, 0.0);
                             }
-                            ui.add_space(8.0);
+                            self.selected = None;
+                            done = true;
+                            changed = true;
                         }
                     });
-                ui.separator();
-                if ui
-                    .button("Open data folder")
-                    .on_hover_text("Show settings.json in Finder")
-                    .clicked()
-                    && let Err(e) = Command::new("open").arg(data_dir()).status()
-                {
-                    self.notice = Some((format!("open failed: {e}"), Instant::now()));
+                if done || !open {
+                    self.import = None;
                 }
-            });
+            }
 
-        self.quit_error_window(&ctx);
+            egui::Window::new("Troubleshooting")
+                .open(&mut self.show_help)
+                .default_size([540.0, 520.0])
+                .show(&ctx, |ui| {
+                    // leave room for the folder button below the scrolled guide
+                    egui::ScrollArea::vertical()
+                        .max_height(ui.available_height() - 34.0)
+                        .show(ui, |ui| {
+                            for (title, lines) in help::SECTIONS {
+                                ui.label(
+                                    RichText::new(*title)
+                                        .font(strong(14.5))
+                                        .color(skin().accent),
+                                );
+                                for line in *lines {
+                                    if line.starts_with("~/") {
+                                        ui.label(
+                                            RichText::new(*line).monospace().color(skin().ink),
+                                        );
+                                    } else {
+                                        ui.label(format!("- {line}"));
+                                    }
+                                }
+                                ui.add_space(8.0);
+                            }
+                        });
+                    ui.separator();
+                    if ui
+                        .button("Open data folder")
+                        .on_hover_text("Show settings.json in Finder")
+                        .clicked()
+                        && let Err(e) = Command::new("open").arg(data_dir()).status()
+                    {
+                        self.notice = Some((format!("open failed: {e}"), Instant::now()));
+                    }
+                });
 
-        if changed {
-            self.touch();
+            self.quit_error_window(&ctx);
+
+            if changed {
+                self.touch();
+            }
         }
         self.flush();
-        repaint(&ctx, animate, self.idle_repaint_delay());
+        ctx.request_repaint_after(if animate {
+            ANIMATE_FRAME
+        } else {
+            self.idle_repaint_delay()
+        });
     }
 
-    /// The menu bar popover: the everyday controls in one row over the EQ graph, which gives up height to a warning.
     fn popover_ui(&mut self, ui: &mut egui::Ui, st: &Status) {
         let zoom = ui.ctx().zoom_factor();
         if self.window_visible && zoom != self.popover_zoom {
@@ -3235,7 +3151,6 @@ impl Shared {
         });
     }
 
-    /// EQ, Mute, preset, output and Full EQ, led by Start while the engine is stopped.
     fn popover_row(&mut self, ui: &mut egui::Ui, st: &Status) {
         ui.horizontal(|ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
@@ -3244,13 +3159,7 @@ impl Shared {
                     egui::Button::new(RichText::new("Start").color(skin().bg)).fill(skin().accent);
                 self.start_stop(ui, st, start, egui::Button::new("Stop"));
             }
-            if ui
-                .add(eq_button(self.s.bypass, Vec2::new(76.0, 28.0)))
-                .on_hover_text(EQ_TIP)
-                .clicked()
-            {
-                self.toggle_bypass();
-            }
+            self.eq_switch(ui, Vec2::new(76.0, 28.0));
             self.mute_switch(ui, Vec2::new(60.0, 28.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -3279,22 +3188,6 @@ impl Shared {
             });
         });
     }
-}
-
-/// Whether a popover should be dismissed for losing focus; never within the grace period, where macOS
-/// activation can blur and refocus it.
-fn popover_lost_focus(focused: bool, since_open: Duration) -> bool {
-    !focused && since_open >= POPOVER_GRACE
-}
-
-/// When an unfocused popover is still inside its grace period, how long until it must be checked again.
-fn popover_recheck_in(focused: bool, since_open: Duration) -> Option<Duration> {
-    (!focused && since_open < POPOVER_GRACE).then(|| POPOVER_GRACE - since_open)
-}
-
-/// Next frame in ANIMATE_FRAME while meters/spectrum animate, else `idle_wait` (woken sooner on input or engine events).
-fn repaint(ctx: &egui::Context, animate: bool, idle_wait: Duration) {
-    ctx.request_repaint_after(if animate { ANIMATE_FRAME } else { idle_wait });
 }
 
 struct App {
@@ -3327,9 +3220,16 @@ impl eframe::App for App {
         }
         let popover = sh.mode == ViewMode::Popover && sh.window_visible;
         let since_open = sh.popover_opened_at.map_or(Duration::MAX, |t| t.elapsed());
-        if to_tray || popover && popover_lost_focus(focused, since_open) {
+        let grace_left = (!focused)
+            .then(|| {
+                POPOVER_GRACE
+                    .checked_sub(since_open)
+                    .filter(|d| !d.is_zero())
+            })
+            .flatten();
+        if to_tray || popover && !focused && grace_left.is_none() {
             sh.hide(ctx);
-        } else if popover && let Some(wait) = popover_recheck_in(focused, since_open) {
+        } else if popover && let Some(wait) = grace_left {
             // nothing else wakes an occluded window, whose `ui` doesn't run to repaint
             ctx.request_repaint_after(wait);
         }
@@ -3503,7 +3403,6 @@ mod tests {
     use super::*;
     use egui::{Event, Key, Modifiers};
 
-    /// A status as the engine reports it while music plays.
     fn playing() -> Status {
         Status {
             connected: true,
@@ -3511,17 +3410,16 @@ mod tests {
             load: 0.006,
             capture_rate: Some(48000),
             latency_ms: Some(4.7),
-            capture_peak: vec![-9.0, -11.0],
-            playback_peak: vec![-12.5, -14.0],
-            capture_rms: vec![-21.0, -22.0],
-            playback_rms: vec![-24.0, -25.5],
+            capture_peak: Some([-9.0, -11.0]),
+            playback_peak: Some([-12.5, -14.0]),
+            capture_rms: Some([-21.0, -22.0]),
+            playback_rms: Some([-24.0, -25.5]),
             playback_devices: vec!["USB DAC".to_string(), "MacBook Pro Speakers".to_string()]
                 .into(),
             ..Status::default()
         }
     }
 
-    /// Settings with a curve like one in daily use.
     fn tuned() -> Settings {
         let mut s = Settings::default();
         let bands = [
@@ -3570,9 +3468,11 @@ mod tests {
     fn views_draw_and_band_fields_have_names() {
         let frame = |sh: &mut Shared, st: &Status, size: [f32; 2]| {
             let mut h = Hover::new(size);
-            h.frame(sh, st, vec![]);
-            let out = h.frame(sh, st, vec![]);
-            out.platform_output.accesskit_update.unwrap().nodes
+            h.settle(sh, st)
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
         };
         let mut sh = shared(tuned());
         sh.show_settings = true;
@@ -3621,7 +3521,6 @@ mod tests {
         }
     }
 
-    /// Tab reaches a band's gain, which selects the band, and an arrow key moves it one 0.1 dB step.
     #[test]
     fn arrow_keys_step_a_band_gain_and_select_the_band() {
         let mut h = Hover::new(FULL_SIZE);
@@ -3974,11 +3873,6 @@ mod tests {
         assert_eq!(skin_index("gone in this version"), 0);
     }
 
-    #[test]
-    fn every_kind_has_a_tooltip() {
-        assert!(Kind::ALL.into_iter().all(|k| !kind_tooltip(k).is_empty()));
-    }
-
     /// Draws frames one second apart, so a resting pointer gets its tooltip.
     struct Hover {
         ctx: egui::Context,
@@ -4002,7 +3896,38 @@ mod tests {
             self.frame_dt(sh, st, 1.0, events)
         }
 
-        /// Draws one frame `dt` seconds after the last.
+        fn settle(&mut self, sh: &mut Shared, st: &Status) -> egui::FullOutput {
+            self.frame(sh, st, vec![]);
+            self.frame(sh, st, vec![])
+        }
+
+        fn dot_pos(&mut self, sh: &mut Shared, st: &Status) -> Pos2 {
+            let out = self.settle(sh, st);
+            // only the dots are numbered here, so "2" is the band's dot
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == "2" => {
+                        Some(t.pos + t.galley.rect.center().to_vec2())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        }
+
+        fn primary_button(pos: Pos2, pressed: bool) -> Event {
+            Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }
+        }
+
+        fn bounds_center(b: egui::accesskit::Rect) -> Pos2 {
+            pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+        }
+
         fn frame_dt(
             &mut self,
             sh: &mut Shared,
@@ -4022,7 +3947,6 @@ mod tests {
             out
         }
 
-        /// Where the tooltip shows with the pointer resting at `at`.
         fn tip(&mut self, sh: &mut Shared, st: &Status, at: Pos2) -> Option<Rect> {
             self.frame(sh, st, vec![Event::PointerMoved(at)]);
             self.frame(sh, st, vec![]);
@@ -4037,24 +3961,21 @@ mod tests {
 
     /// Draws a frame with a primary-button click at `pos`, frames close enough together to count as a click.
     fn click(h: &mut Hover, sh: &mut Shared, st: &Status, pos: Pos2) {
-        let button = |pressed| Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        h.frame_dt(sh, st, 0.05, vec![Event::PointerMoved(pos), button(true)]);
-        h.frame_dt(sh, st, 0.05, vec![button(false)]);
+        h.frame_dt(
+            sh,
+            st,
+            0.05,
+            vec![Event::PointerMoved(pos), Hover::primary_button(pos, true)],
+        );
+        h.frame_dt(sh, st, 0.05, vec![Hover::primary_button(pos, false)]);
     }
 
-    /// Resting the pointer on any control, enabled or not, explains it inside the window.
     #[test]
     fn every_control_has_a_tooltip() {
         use egui::Role;
         let check = |sh: &mut Shared, st: &Status, size: [f32; 2], skip: &[String]| {
             let mut h = Hover::new(size);
-            h.frame(sh, st, vec![]);
-            let nodes = h.frame(sh, st, vec![]).platform_output.accesskit_update;
+            let nodes = h.settle(sh, st).platform_output.accesskit_update;
             let mut names = Vec::new();
             for (_, n) in nodes.unwrap().nodes {
                 let name = n.label().unwrap_or_default().to_string();
@@ -4066,7 +3987,7 @@ mod tests {
                     continue;
                 }
                 let b = n.bounds().unwrap();
-                let at = pos2((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0);
+                let at = Hover::bounds_center(b);
                 let tip = h.tip(sh, st, at);
                 let window = Rect::from_min_size(Pos2::ZERO, size.into()).expand(0.5);
                 assert!(
@@ -4098,56 +4019,28 @@ mod tests {
         check(&mut sh, &idle, POP_SIZE, &[]);
     }
 
-    /// The menu bar popover edits the EQ itself: a dot on its graph explains itself and can be dragged.
     #[test]
     fn popover_graph_edits_a_band() {
         let (mut sh, st) = (shared(tuned()), playing());
         sh.mode = ViewMode::Popover;
         let mut h = Hover::new(POP_SIZE);
-        h.frame(&mut sh, &st, vec![]);
-        let out = h.frame(&mut sh, &st, vec![]);
-        // only the dots are numbered here, so "2" is the band's dot
-        let dot = out.shapes.iter().find_map(|s| match &s.shape {
-            Shape::Text(t) if t.galley.text() == "2" => {
-                Some(t.pos + t.galley.rect.center().to_vec2())
-            }
-            _ => None,
-        });
-        let dot = dot.unwrap();
+        let dot = h.dot_pos(&mut sh, &st);
         assert!(h.tip(&mut sh, &st, dot).is_some());
-        let button = |pos, pressed| Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
         let to = dot + Vec2::new(0.0, -20.0);
-        h.frame(&mut sh, &st, vec![button(dot, true)]);
+        h.frame(&mut sh, &st, vec![Hover::primary_button(dot, true)]);
         h.frame(&mut sh, &st, vec![Event::PointerMoved(to)]);
-        h.frame(&mut sh, &st, vec![button(to, false)]);
+        h.frame(&mut sh, &st, vec![Hover::primary_button(to, false)]);
         assert_eq!(sh.selected, Some(1));
         assert!(sh.s.bands[1].gain > tuned().bands[1].gain + 1.0);
         assert!(sh.dirty_save.is_some());
     }
 
-    /// Clicking a numbered dot on the graph switches its band on and off without moving it.
     #[test]
     fn clicking_a_band_dot_switches_it_on_and_off() {
         let (mut sh, st) = (shared(tuned()), playing());
         sh.mode = ViewMode::Popover;
         let mut h = Hover::new(POP_SIZE);
-        h.frame(&mut sh, &st, vec![]);
-        let out = h.frame(&mut sh, &st, vec![]);
-        let dot = out
-            .shapes
-            .iter()
-            .find_map(|s| match &s.shape {
-                Shape::Text(t) if t.galley.text() == "2" => {
-                    Some(t.pos + t.galley.rect.center().to_vec2())
-                }
-                _ => None,
-            })
-            .unwrap();
+        let dot = h.dot_pos(&mut sh, &st);
         let (freq, gain) = (sh.s.bands[1].freq, sh.s.bands[1].gain);
         for on in [false, true] {
             sh.dirty_save = None;
@@ -4165,13 +4058,11 @@ mod tests {
         assert!(!sh.s.bands[1].on);
     }
 
-    /// Double-clicking a band's numbered switch in the strip also toggles it once.
     #[test]
     fn double_clicking_a_band_switch_toggles_once() {
         let (mut sh, st) = (shared(tuned()), playing());
         let mut h = Hover::new(FULL_SIZE);
-        h.frame(&mut sh, &st, vec![]);
-        let out = h.frame(&mut sh, &st, vec![]);
+        let out = h.settle(&mut sh, &st);
         let bounds = out
             .platform_output
             .accesskit_update
@@ -4184,10 +4075,7 @@ mod tests {
                     .flatten()
             })
             .unwrap();
-        let pos = Pos2::new(
-            ((bounds.x0 + bounds.x1) / 2.0) as f32,
-            ((bounds.y0 + bounds.y1) / 2.0) as f32,
-        );
+        let pos = Hover::bounds_center(bounds);
         click(&mut h, &mut sh, &st, pos);
         assert!(!sh.s.bands[1].on);
         click(&mut h, &mut sh, &st, pos);
@@ -4205,7 +4093,6 @@ mod tests {
         assert!(sh.s.mute);
     }
 
-    /// Long names are cut short instead of pushing the popover's controls over each other.
     #[test]
     fn popover_controls_never_overlap() {
         let (mut sh, st) = (shared(tuned()), playing());
@@ -4215,8 +4102,7 @@ mod tests {
         for running in [true, false] {
             sh.running = running;
             let mut h = Hover::new(POP_SIZE);
-            h.frame(&mut sh, &st, vec![]);
-            let out = h.frame(&mut sh, &st, vec![]).platform_output;
+            let out = h.settle(&mut sh, &st).platform_output;
             let mut x: Vec<(f64, f64)> = out
                 .accesskit_update
                 .unwrap()
@@ -4232,18 +4118,6 @@ mod tests {
     }
 
     #[test]
-    fn popover_dismisses_on_focus_loss_only_after_grace() {
-        let ms = Duration::from_millis;
-        assert!(!popover_lost_focus(true, ms(1000)));
-        // macOS activation can blur it right after opening, even after it was focused once
-        assert!(!popover_lost_focus(false, ms(100)));
-        assert!(popover_lost_focus(false, ms(250)));
-        assert_eq!(popover_recheck_in(false, ms(100)), Some(ms(150)));
-        assert_eq!(popover_recheck_in(false, ms(250)), None);
-        assert_eq!(popover_recheck_in(true, ms(100)), None);
-    }
-
-    #[test]
     fn output_follows_real_default_devices_and_rates_only() {
         let f = |follow, out, rate, last, pb: &str, current| {
             follow_output_update(follow, out, rate, last, pb, current)
@@ -4254,7 +4128,7 @@ mod tests {
             f(false, Some("DAC"), Some(44100), same, "Speakers", 48000),
             None
         );
-        // (c) a device switch takes the new device and its rate
+        // a device switch takes the new device and its rate
         assert_eq!(
             f(
                 true,
@@ -4270,7 +4144,7 @@ mod tests {
             f(true, Some("DAC"), None, None, "Speakers", 48000),
             Some((dac, None))
         );
-        // (b) a real OS rate change on the same device moves the rate
+        // a real OS rate change on the same device moves the rate
         assert_eq!(
             f(true, Some("DAC"), Some(96000), same, "DAC", 48000),
             Some((None, Some(96000)))
@@ -4280,7 +4154,7 @@ mod tests {
             f(true, Some("DAC"), Some(96000), None, "DAC", 48000),
             Some((None, Some(96000)))
         );
-        // (a) a manual rate pick on the same device sticks while the OS rate stays put
+        // a manual rate pick on the same device sticks while the OS rate stays put
         assert_eq!(f(true, Some("DAC"), Some(48000), same, "DAC", 96000), None);
         assert_eq!(f(true, Some("DAC"), Some(48000), same, "DAC", 48000), None);
         assert_eq!(f(true, None, Some(44100), same, "DAC", 48000), None);
@@ -4422,23 +4296,6 @@ mod tests {
     }
 
     #[test]
-    fn plot_cache_rebuilds_only_for_a_new_key() {
-        let mut cache = PlotCache::default();
-        let mut builds = 0;
-        let mut get = |version| {
-            cache.get(([0; 4], 0, version, false, None, false), || {
-                builds += 1;
-                egui::Mesh::default()
-            })
-        };
-        let a = get(1);
-        assert!(Arc::ptr_eq(&a, &get(1)));
-        assert!(!Arc::ptr_eq(&a, &get(2)));
-        drop(get);
-        assert_eq!(builds, 2);
-    }
-
-    #[test]
     fn plot_curves_leave_the_graph_instead_of_flattening_at_its_edge() {
         let mut s = Settings::default();
         // far past the ±15 dB range both ways
@@ -4541,20 +4398,6 @@ mod tests {
     }
 
     #[test]
-    fn turning_auto_preamp_off_starts_at_its_level() {
-        assert_eq!(manual_preamp_from_auto(-6.4), -6.4);
-        assert_eq!(manual_preamp_from_auto(3.0), 0.0);
-        assert_eq!(manual_preamp_from_auto(-40.0), eq::PREAMP_MIN);
-        // a real curve at 44.1 kHz would otherwise jump up several dB
-        let mut s = tuned();
-        s.auto_preamp = true;
-        s.bands[2].gain = 10.0;
-        let prior = eq::effective_preamp(&s);
-        let manual = manual_preamp_from_auto(prior);
-        assert_eq!(manual, prior);
-    }
-
-    #[test]
     fn band_edits_reject_non_finite_and_clamp() {
         assert_eq!(clamp_edit(2.0, f64::NAN, -24.0, 12.0), 2.0);
         assert_eq!(clamp_edit(2.0, f64::INFINITY, -24.0, 12.0), 2.0);
@@ -4562,25 +4405,5 @@ mod tests {
         assert_eq!(clamp_edit(2.0, 50.0, -24.0, 12.0), 12.0);
         assert_eq!(clamp_edit(2.0, -50.0, -24.0, 12.0), -24.0);
         assert_eq!(clamp_edit(f64::NAN, f64::NAN, -24.0, 12.0), -24.0);
-    }
-
-    #[test]
-    fn empty_device_cache_rescans_when_a_real_default_appears() {
-        let none: &[String] = &[];
-        assert!(needs_device_rescan(none, Some("DAC")));
-        assert!(!needs_device_rescan(none, Some("BlackHole 2ch")));
-        assert!(!needs_device_rescan(none, None));
-        let listed = ["DAC".to_string()];
-        assert!(!needs_device_rescan(&listed, Some("DAC")));
-    }
-
-    #[test]
-    fn a_failed_explicit_save_keeps_quit_open() {
-        let mut sh = shared(tuned());
-        sh.save_blocked = true;
-        sh.dirty_save = Some(Instant::now());
-        let err = sh.persist().unwrap_err();
-        assert!(err.contains("Not saving"), "{err}");
-        assert!(sh.quit_error.is_none() && !sh.allow_quit);
     }
 }

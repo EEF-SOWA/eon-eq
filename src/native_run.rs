@@ -4,16 +4,16 @@ use crate::audio;
 use crate::driver;
 use crate::dsp::Params;
 use crate::engine::{
-    CALL_APP_SCAN, Cmd, FAST_POLL_MS, NativeConfig, SILENT_AFTER, Status, TCC_REQUIRED, WakeUi,
-    call_apps, drop_stale_applies, filter_playback_devices, poll_sleep,
+    CALL_APP_SCAN, Cmd, FAST_POLL_MS, NativeConfig, SILENT_AFTER, Status, TCC_REQUIRED, call_apps,
+    drop_stale_applies, filter_playback_devices, poll_sleep,
 };
 use crate::eq::auto_preamp;
-use crate::native::{ASLEEP, Health, MONO, Meters, NativeIo, VOICE_ISOLATION};
+use crate::native::{ASLEEP, Health, MONO, NativeIo, VOICE_ISOLATION};
 use crate::spectrum::Ring;
 use crate::tap::{self, ObjectId, TccStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -37,19 +37,17 @@ const REST_AFTER: Duration = Duration::from_secs(300);
 /// How often a resting engine looks for an app that plays again.
 const REST_POLL: Duration = Duration::from_millis(250);
 
-/// What the UI's `Engine` and the control thread both hold.
-#[derive(Clone)]
 pub struct Shared {
-    pub status: Arc<Mutex<Status>>,
-    pub stop: Arc<AtomicBool>,
+    pub status: Mutex<Status>,
+    pub stop: AtomicBool,
     /// Levels at ~30 Hz while the window shows active audio; ~1 Hz while hidden/stopped.
-    pub fast_poll: Arc<AtomicBool>,
-    pub analyze: Arc<AtomicBool>,
+    pub fast_poll: AtomicBool,
+    pub analyze: AtomicBool,
     /// The tapped audio for the spectrum analyzer, filled while `analyze` is set and the engine runs.
     pub spectrum: Arc<Ring>,
     /// Wakes the UI when engine state or audio activity changes while the UI is sleeping.
-    pub wake_ui: WakeUi,
-    pub gap_mutes: Arc<Mutex<driver::GapMutes>>,
+    pub wake_ui: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    pub gap_mutes: Mutex<driver::GapMutes>,
 }
 
 impl Shared {
@@ -83,13 +81,6 @@ struct DeferredApply {
     force_rate: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-enum UnmutePlan {
-    Route(DeferredApply),
-    SyncSource,
-    Unmute,
-}
-
 /// Whether replacing `old` with `new` has to wait until the app is unmuted, so closing the route never leaks direct
 /// playback in the gap. `health` is the live route's. One that is broken, or plays to another output than the
 /// wanted one, mutes nothing worth keeping: waiting would leave the new output unmuted.
@@ -103,12 +94,11 @@ fn apply_deferred(
 }
 
 struct Runner {
-    sh: Shared,
+    sh: Arc<Shared>,
     mute: bool,
-    /// When `mute` was last switched on.
     muted_at: Instant,
     exclude_call_apps: bool,
-    /// What should be playing; None after Stop.
+    /// None after Stop.
     wanted: Option<NativeConfig>,
     live: Option<Live>,
     last_try: Instant,
@@ -117,29 +107,22 @@ struct Runner {
     /// `rate` was picked but hasn't played yet, so a retry sets it instead of following the device.
     force_rate: bool,
     retry: Duration,
-    /// Clips counted before the last reset.
     clipped_base: u64,
-    /// When the driver may be tried next, and the wait after its next failure.
     driver_after: Instant,
     driver_retry: Duration,
     /// The last try through the driver ended with `ASLEEP`.
     asleep_before: bool,
     /// Both sources need the input hidden by Voice Isolation.
     waiting_for_standard: bool,
-    /// When a call app was last seen recording; None once the call is over.
     last_call_active: Option<Instant>,
-    /// When a DAW was last seen running audio IO; None once idle.
     last_daw_active: Option<Instant>,
     last_call_scan: Instant,
-    /// A route replacement requested while muted, waiting to be applied on unmute.
     pending_apply: Option<DeferredApply>,
     /// A source change (driver/tap) requested while muted, applied on unmute.
     source_pending: bool,
     /// When to try again to take back a mute of an output.
     gap_retry: Instant,
-    /// The route is closed because nothing plays.
     resting: bool,
-    /// When another app was last seen playing, and when that was last looked up.
     last_playing: Instant,
     last_play_scan: Instant,
 }
@@ -196,7 +179,7 @@ fn retry_rate(force_rate: bool, remembered: u32, device_rate: Option<u32>) -> u3
 }
 
 impl Runner {
-    fn new(sh: Shared, mute: bool, exclude_call_apps: bool) -> Runner {
+    fn new(sh: Arc<Shared>, mute: bool, exclude_call_apps: bool) -> Runner {
         Runner {
             sh,
             mute,
@@ -258,16 +241,22 @@ impl Runner {
         // the callback only sees it at its next buffer, and that one still has to play
         let buffers = 2 * u64::from(l.io.buffer()) * 1000 / u64::from(l.rate.max(1));
         let fade = FADE + Duration::from_millis(buffers);
-        thread::sleep(fade_left(fade, self.mute.then(|| self.muted_at.elapsed())));
+        let ago = if self.mute {
+            self.muted_at.elapsed()
+        } else {
+            Duration::ZERO
+        };
+        thread::sleep(fade.saturating_sub(ago));
     }
 
     /// Fades out and lets the tapped apps play straight to the output again.
     fn close(&mut self) {
         let restarted = tap::COREAUDIO_RESTARTED.load(Ordering::SeqCst);
+        // After a rate change the sound already broke off, and a fade would only play longer with the wrong coefficients.
         let fades = self
             .live
             .as_ref()
-            .is_some_and(|l| fades_on_close(restarted, l.io.health()));
+            .is_some_and(|l| !restarted && l.io.health() == Health::Running);
         if fades && !self.mute {
             self.fade_out();
         }
@@ -305,9 +294,9 @@ impl Runner {
     /// sound would be heard until then.
     fn rest_when_idle(&mut self) {
         self.last_play_scan = Instant::now();
-        if keeps_awake(self.mute, tap::others_playing) {
+        if self.mute || tap::others_playing() {
             self.last_playing = Instant::now();
-        } else if rest_due(self.last_playing.elapsed()) {
+        } else if self.last_playing.elapsed() >= REST_AFTER {
             self.close();
             self.retry = RETRY;
             self.resting = true;
@@ -341,12 +330,12 @@ impl Runner {
         ready
     }
 
-    fn driver_failed(&mut self) {
-        let ran = match &self.live {
-            Some(_) => self.last_try.elapsed(),
-            None => Duration::ZERO,
+    fn driver_failed(&mut self, ran: Duration) {
+        let wait = if ran >= DRIVER_PROVEN {
+            LOW_LATENCY_RETRY
+        } else {
+            self.driver_retry
         };
-        let wait = driver_wait(self.driver_retry, ran);
         self.driver_after = Instant::now() + wait;
         self.driver_retry = (wait * 4).min(LOW_LATENCY_RETRY_MAX);
     }
@@ -421,7 +410,7 @@ impl Runner {
                         self.open_failed(&e);
                         return Err(e);
                     }
-                    self.driver_failed();
+                    self.driver_failed(Duration::ZERO);
                     // `driver_ready` on the next try will say this too; don't evaluate it twice here
                     self.sh.status.lock().unwrap().low_latency =
                         "The driver failed; trying again later. Using the tap.";
@@ -560,24 +549,14 @@ impl Runner {
         self.open(rate)
     }
 
-    /// Applies any route transition deferred while muted before fading the new route in.
-    fn take_unmute_plan(&mut self) -> UnmutePlan {
-        if let Some(deferred) = self.pending_apply.take() {
-            self.source_pending = false;
-            UnmutePlan::Route(deferred)
-        } else if std::mem::take(&mut self.source_pending) {
-            UnmutePlan::SyncSource
-        } else {
-            UnmutePlan::Unmute
-        }
-    }
-
     fn unmute(&mut self) -> Result<(), String> {
-        let plan = self.take_unmute_plan();
-        let result = match plan {
-            UnmutePlan::Route(d) => self.start_route(d.config, d.rate, d.force_rate),
-            UnmutePlan::SyncSource => self.sync_source_impl(false),
-            UnmutePlan::Unmute => Ok(()),
+        let result = if let Some(deferred) = self.pending_apply.take() {
+            self.source_pending = false;
+            self.start_route(deferred.config, deferred.rate, deferred.force_rate)
+        } else if std::mem::take(&mut self.source_pending) {
+            self.sync_source_impl(false)
+        } else {
+            Ok(())
         };
         // apply params at the new (muted) route before fading in, so unmuting never leaks direct sound
         self.mute = false;
@@ -653,7 +632,7 @@ impl Runner {
         if health == Some(Health::Running) {
             return Ok(false);
         }
-        if self.resting && !keeps_awake(self.mute, tap::others_playing) {
+        if self.resting && !self.mute && !tap::others_playing() {
             return Ok(false);
         }
         self.promote_pending();
@@ -676,7 +655,7 @@ impl Runner {
                 Health::RateChanged(r) => retry_rate(self.force_rate, self.rate, Some(r)),
                 bad => {
                     if bad == Health::Stalled && l.io.low_latency() {
-                        self.driver_failed();
+                        self.driver_failed(self.last_try.elapsed());
                     }
                     // it mutes the Mac as long as it's open, so give the plain sound back before trying again
                     self.retry = next_retry(self.retry, self.last_try.elapsed());
@@ -729,17 +708,23 @@ impl Runner {
             changed = true;
         }
         let Some((m, clipped, rate, latency)) = live else {
-            st.capture_peak.clear();
-            st.capture_rms.clear();
-            st.playback_peak.clear();
-            st.playback_rms.clear();
+            (
+                st.capture_peak,
+                st.capture_rms,
+                st.playback_peak,
+                st.playback_rms,
+            ) = (None, None, None, None);
             (st.load, st.capture_rate, st.latency_ms) = (0.0, None, None);
             (st.clipped, st.underruns) = (0, 0);
             return (changed, false);
         };
         let Some(m) = m else {
             // a buffer longer than the poll: the last levels still stand
-            return (changed, st.capture_peak.iter().any(|&p| p > AUDIBLE_DBFS));
+            return (
+                changed,
+                st.capture_peak
+                    .is_some_and(|p| p.iter().any(|&p| p > AUDIBLE_DBFS)),
+            );
         };
         let clipped = clipped.saturating_sub(self.clipped_base);
         let latency_ms = latency.map(|frames| frames as f32 * 1000.0 / rate as f32);
@@ -749,38 +734,11 @@ impl Runner {
             (clipped, m.overloads, Some(rate), latency_ms);
         // Status carries percent
         st.load = m.load * 100.0;
-        set_levels(&mut st, &m);
+        st.capture_peak = Some(m.in_peak.map(dbfs));
+        st.capture_rms = Some(m.in_rms.map(dbfs));
+        st.playback_peak = Some(m.out_peak.map(dbfs));
+        st.playback_rms = Some(m.out_rms.map(dbfs));
         (changed, m.in_peak.iter().any(|&p| dbfs(p) > AUDIBLE_DBFS))
-    }
-}
-
-/// Whether closing a live route fades it out first. After a rate change the sound already broke off, and a fade would
-/// only play longer with the wrong coefficients.
-fn fades_on_close(restarted: bool, health: Health) -> bool {
-    !restarted && health == Health::Running
-}
-
-/// What is left of a `fade` that began `ago`; all of it when it begins now.
-fn fade_left(fade: Duration, ago: Option<Duration>) -> Duration {
-    fade.saturating_sub(ago.unwrap_or_default())
-}
-
-/// Whether the route has to stay open, or open again when it rests.
-fn keeps_awake(mute: bool, playing: impl FnOnce() -> bool) -> bool {
-    mute || playing()
-}
-
-/// Whether a route may close after nothing played for `quiet`.
-fn rest_due(quiet: Duration) -> bool {
-    quiet >= REST_AFTER
-}
-
-/// The wait after a driver that ran for `ran` failed; `next` is what the last failure left.
-fn driver_wait(next: Duration, ran: Duration) -> Duration {
-    if ran >= DRIVER_PROVEN {
-        LOW_LATENCY_RETRY
-    } else {
-        next
     }
 }
 
@@ -793,19 +751,7 @@ fn next_retry(last: Duration, ran: Duration) -> Duration {
     }
 }
 
-fn set_levels(st: &mut Status, m: &Meters) {
-    for (dst, src) in [
-        (&mut st.capture_peak, m.in_peak),
-        (&mut st.capture_rms, m.in_rms),
-        (&mut st.playback_peak, m.out_peak),
-        (&mut st.playback_rms, m.out_rms),
-    ] {
-        dst.clear();
-        dst.extend(src.map(dbfs));
-    }
-}
-
-pub fn run(rx: Receiver<Cmd>, sh: Shared, mute: bool, exclude_call_apps: bool) {
+pub fn run(rx: Receiver<Cmd>, sh: Arc<Shared>, mute: bool, exclude_call_apps: bool) {
     let mut r = Runner::new(sh, mute, exclude_call_apps);
     let mut last_audible = Instant::now();
     let mut was_audible = false;
@@ -956,28 +902,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_running_route_fades_before_it_closes() {
-        assert!(fades_on_close(false, Health::Running));
-        assert!(!fades_on_close(true, Health::Running));
-        for bad in [
-            Health::RateChanged(44100),
-            Health::Stalled,
-            Health::OutputGone,
-        ] {
-            assert!(!fades_on_close(false, bad));
-        }
-    }
-
-    #[test]
-    fn a_route_rests_only_after_a_long_quiet_and_never_while_muted() {
-        assert!(!rest_due(REST_AFTER - Duration::from_secs(1)));
-        assert!(rest_due(REST_AFTER));
-        assert!(keeps_awake(true, || false));
-        assert!(keeps_awake(false, || true));
-        assert!(!keeps_awake(false, || false));
-    }
-
-    #[test]
     fn an_edit_while_resting_waits_and_keeps_the_followed_rate() {
         let mut r = stopped_runner();
         let config = NativeConfig {
@@ -1000,14 +924,6 @@ mod tests {
         };
         assert!(r.apply(buffer).is_err());
         assert!(!r.resting && r.rate == 96_000 && !r.force_rate);
-    }
-
-    #[test]
-    fn a_mute_that_is_over_needs_no_wait() {
-        assert_eq!(fade_left(FADE, None), FADE);
-        let part = Duration::from_millis(100);
-        assert_eq!(fade_left(FADE, Some(part)), FADE - part);
-        assert_eq!(fade_left(FADE, Some(FADE * 2)), Duration::ZERO);
     }
 
     #[test]
@@ -1186,33 +1102,11 @@ mod tests {
             assert_eq!((r.rate, r.force_rate), (96000, force_rate));
             assert!(r.pending_apply.is_none() && !r.source_pending);
             assert_eq!(retry_rate(r.force_rate, r.rate, Some(44100)), opened);
-            assert_eq!(r.take_unmute_plan(), UnmutePlan::Unmute);
         }
     }
 
-    #[test]
-    fn unmuting_applies_what_was_deferred() {
-        let mut r = stopped_runner();
-        r.mute = true;
-        let deferred = DeferredApply {
-            config: NativeConfig {
-                output: "Other".into(),
-                buffer: 64,
-                ..Default::default()
-            },
-            rate: 44100,
-            force_rate: true,
-        };
-        r.pending_apply = Some(deferred.clone());
-        assert_eq!(r.take_unmute_plan(), UnmutePlan::Route(deferred));
-        assert!(r.pending_apply.is_none());
-        r.source_pending = true;
-        assert_eq!(r.take_unmute_plan(), UnmutePlan::SyncSource);
-        assert_eq!(r.take_unmute_plan(), UnmutePlan::Unmute);
-    }
-
     fn stopped_runner() -> Runner {
-        Runner::new(Shared::new(), false, false)
+        Runner::new(Arc::new(Shared::new()), false, false)
     }
 
     #[test]
@@ -1270,24 +1164,40 @@ mod tests {
     }
 
     #[test]
+    fn unmute_applies_deferred_route_before_clearing_mute() {
+        let mut r = stopped_runner();
+        r.mute = true;
+        let deferred = NativeConfig {
+            output: "No such output".into(),
+            rate: 44100,
+            buffer: 64,
+            ..Default::default()
+        };
+        r.pending_apply = Some(DeferredApply {
+            config: deferred.clone(),
+            rate: 44100,
+            force_rate: true,
+        });
+        r.source_pending = true;
+        assert!(r.unmute().is_err());
+        assert_eq!(r.wanted, Some(deferred));
+        assert_eq!((r.rate, r.force_rate), (44100, true));
+        assert!(r.pending_apply.is_none() && !r.source_pending && !r.mute);
+    }
+
+    #[test]
     fn a_driver_that_keeps_failing_is_tried_less_often() {
         let mut r = stopped_runner();
         for minutes in [1, 4, 16, 60, 60] {
             let before = Instant::now();
-            r.driver_failed();
+            r.driver_failed(Duration::ZERO);
             let wait = r.driver_after - before;
             assert_eq!(wait.as_secs(), minutes * 60);
         }
         // one that ran well starts over
-        let quick = Duration::from_secs(3);
-        assert_eq!(
-            driver_wait(LOW_LATENCY_RETRY_MAX, quick),
-            LOW_LATENCY_RETRY_MAX
-        );
-        assert_eq!(
-            driver_wait(LOW_LATENCY_RETRY_MAX, DRIVER_PROVEN),
-            LOW_LATENCY_RETRY
-        );
+        let before = Instant::now();
+        r.driver_failed(DRIVER_PROVEN);
+        assert_eq!((r.driver_after - before).as_secs(), 60);
     }
 
     #[test]

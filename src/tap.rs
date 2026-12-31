@@ -475,24 +475,7 @@ pub fn get<T>(id: ObjectId, selector: u32, scope: u32) -> Result<T, i32> {
     get_q::<T, ()>(id, selector, scope, None)
 }
 
-/// A variable-size property and its size in bytes, read into u64 words so struct data inside is 8-byte aligned.
-pub fn get_bytes(id: ObjectId, selector: u32, scope: u32) -> Option<(Vec<u64>, usize)> {
-    let addr = address(selector, scope);
-    let mut size = 0u32;
-    // SAFETY: only writes the u32 size
-    if unsafe { AudioObjectGetPropertyDataSize(id, &addr, 0, null(), &mut size) } != 0 {
-        return None;
-    }
-    let mut buf = vec![0u64; (size as usize).div_ceil(8)];
-    // SAFETY: `buf` holds at least `size` bytes
-    let status = unsafe {
-        AudioObjectGetPropertyData(id, &addr, 0, null(), &mut size, buf.as_mut_ptr().cast())
-    };
-    (status == 0).then_some((buf, size as usize))
-}
-
-/// A property holding packed AudioObjectIDs; the CoreAudio status when it can't be read.
-pub fn get_ids_result(id: ObjectId, selector: u32, scope: u32) -> Result<Vec<ObjectId>, i32> {
+fn get_bytes_result(id: ObjectId, selector: u32, scope: u32) -> Result<(Vec<u64>, usize), i32> {
     let addr = address(selector, scope);
     let mut size = 0u32;
     // SAFETY: only writes the u32 size
@@ -508,15 +491,20 @@ pub fn get_ids_result(id: ObjectId, selector: u32, scope: u32) -> Result<Vec<Obj
     if status != 0 {
         return Err(status);
     }
-    // SAFETY: the u64 words hold `size` bytes of packed u32 ids
-    let ids =
-        unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<ObjectId>(), size as usize / 4) };
-    Ok(ids.to_vec())
+    Ok((buf, size as usize))
 }
 
-/// A property holding packed AudioObjectIDs; None when it can't be read.
-fn try_get_ids(id: ObjectId, selector: u32, scope: u32) -> Option<Vec<ObjectId>> {
-    get_ids_result(id, selector, scope).ok()
+/// A variable-size property and its size in bytes, read into u64 words so struct data inside is 8-byte aligned.
+pub fn get_bytes(id: ObjectId, selector: u32, scope: u32) -> Option<(Vec<u64>, usize)> {
+    get_bytes_result(id, selector, scope).ok()
+}
+
+/// A property holding packed AudioObjectIDs; the CoreAudio status when it can't be read.
+pub fn get_ids_result(id: ObjectId, selector: u32, scope: u32) -> Result<Vec<ObjectId>, i32> {
+    let (buf, size) = get_bytes_result(id, selector, scope)?;
+    // SAFETY: the u64 words hold `size` bytes of packed u32 ids
+    let ids = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<ObjectId>(), size / 4) };
+    Ok(ids.to_vec())
 }
 
 /// A property holding packed AudioObjectIDs; empty when it can't be read.
@@ -576,10 +564,6 @@ pub fn set_default_output(id: ObjectId) -> Result<(), String> {
     )
 }
 
-pub fn tap_uid(tap: ObjectId) -> Option<String> {
-    get_string(tap, TAP_UID)
-}
-
 pub fn nominal_rate(id: ObjectId) -> Option<f64> {
     get(id, NOMINAL_RATE, SCOPE_GLOBAL).ok()
 }
@@ -589,13 +573,17 @@ pub fn set_nominal_rate(id: ObjectId, rate: f64) -> Result<(), String> {
     set(id, NOMINAL_RATE, &rate, "set the nominal sample rate")
 }
 
-/// 'uidd': the qualifier is the address of the CFStringRef, sized as a pointer.
-pub fn device_by_uid(uid: &str) -> Option<ObjectId> {
-    let cf = Cf::string(uid);
+fn object_by_string(selector: u32, value: &str) -> Option<ObjectId> {
+    let cf = Cf::string(value);
     let qualifier: CFStringRef = cf.0;
-    get_q::<ObjectId, CFStringRef>(SYSTEM_OBJECT, UID_TO_DEVICE, SCOPE_GLOBAL, Some(&qualifier))
+    get_q::<ObjectId, CFStringRef>(SYSTEM_OBJECT, selector, SCOPE_GLOBAL, Some(&qualifier))
         .ok()
         .filter(|&id| id != 0)
+}
+
+/// 'uidd': the qualifier is the address of the CFStringRef, sized as a pointer.
+pub fn device_by_uid(uid: &str) -> Option<ObjectId> {
+    object_by_string(UID_TO_DEVICE, uid)
 }
 
 /// 'id2p': CoreAudio's process object for `pid`, None while the process hasn't touched CoreAudio.
@@ -618,7 +606,7 @@ pub fn matches_bundle_id(bundle: &str, targets: &[&str]) -> bool {
 /// CoreAudio process objects ('prs#') whose bundle ID ('pbid') matches one of `bundle_ids`; None when the
 /// list can't be read.
 pub fn process_objects_by_bundle_ids(bundle_ids: &[&str]) -> Option<Vec<ObjectId>> {
-    let mut ids = try_get_ids(SYSTEM_OBJECT, PROCESS_LIST, SCOPE_GLOBAL)?;
+    let mut ids = get_ids_result(SYSTEM_OBJECT, PROCESS_LIST, SCOPE_GLOBAL).ok()?;
     ids.retain(|&p| {
         get_string(p, PROCESS_BUNDLE_ID).is_some_and(|b| matches_bundle_id(&b, bundle_ids))
     });
@@ -644,7 +632,8 @@ pub fn daw_running() -> Option<bool> {
 pub fn others_playing() -> bool {
     let own = process_object(std::process::id() as i32);
     let playing = |p| get::<u32>(p, PROCESS_RUNNING_OUTPUT, SCOPE_GLOBAL).is_ok_and(|v| v != 0);
-    try_get_ids(SYSTEM_OBJECT, PROCESS_LIST, SCOPE_GLOBAL)
+    get_ids_result(SYSTEM_OBJECT, PROCESS_LIST, SCOPE_GLOBAL)
+        .ok()
         .is_none_or(|ids| ids.into_iter().any(|p| Some(p) != own && playing(p)))
 }
 
@@ -670,20 +659,18 @@ unsafe extern "C" fn on_service_restarted(
 /// Keeps `COREAUDIO_RESTARTED` working: a new coreaudiod doesn't know the listener, so it's registered again after
 /// each restart. Call it regularly; a failed registration is tried again by the next call.
 pub fn ensure_coreaudio_restart_watch() {
-    if RESTART_WATCH_NEEDED.swap(false, Ordering::AcqRel) && watch_coreaudio_restarts().is_err() {
+    if RESTART_WATCH_NEEDED.swap(false, Ordering::AcqRel)
+        && ListenerGuard::new(
+            SYSTEM_OBJECT,
+            SERVICE_RESTARTED,
+            SCOPE_GLOBAL,
+            on_service_restarted,
+        )
+        .map(std::mem::forget)
+        .is_err()
+    {
         RESTART_WATCH_NEEDED.store(true, Ordering::Release);
     }
-}
-
-/// Sets `COREAUDIO_RESTARTED` when coreaudiod restarts ('srst').
-fn watch_coreaudio_restarts() -> Result<(), String> {
-    ListenerGuard::new(
-        SYSTEM_OBJECT,
-        SERVICE_RESTARTED,
-        SCOPE_GLOBAL,
-        on_service_restarted,
-    )
-    .map(std::mem::forget)
 }
 
 /// Calls `listener`, without client data, when a property changes, until dropped.
@@ -740,16 +727,7 @@ pub unsafe extern "C" fn on_overload(
 
 /// The audio server plug-in with this bundle id, None when it isn't installed.
 pub fn plugin_by_bundle_id(id: &str) -> Option<ObjectId> {
-    let cf = Cf::string(id);
-    let qualifier: CFStringRef = cf.0;
-    get_q::<ObjectId, CFStringRef>(
-        SYSTEM_OBJECT,
-        BUNDLE_ID_TO_PLUGIN,
-        SCOPE_GLOBAL,
-        Some(&qualifier),
-    )
-    .ok()
-    .filter(|&id| id != 0)
+    object_by_string(BUNDLE_ID_TO_PLUGIN, id)
 }
 
 /// Sets a CFString property.
@@ -997,7 +975,7 @@ impl TapDevice {
     pub fn create(desc: &TapDescription, spec: &AggregateSpec) -> Result<Self, String> {
         let tap = TapGuard::create(desc)?;
         // CoreAudio's 'tuid' is authoritative for the aggregate's tap list and later 'tdsc' edits
-        let tap_uid = tap_uid(tap.id).ok_or("tap has no UID")?;
+        let tap_uid = get_string(tap.id, TAP_UID).ok_or("tap has no UID")?;
         let aggregate = AggregateGuard::create(spec, AggregateInput::Tap(&tap_uid))?;
         Ok(Self {
             aggregate,

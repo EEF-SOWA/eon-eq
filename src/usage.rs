@@ -8,20 +8,9 @@ use std::time::{Duration, Instant};
 pub const EVERY: Duration = Duration::from_secs(2);
 
 pub struct Usage {
-    /// Percent of one core, as Activity Monitor counts it.
-    cpu: f32,
-    /// Physical footprint in bytes: Activity Monitor's Memory column.
-    ram: u64,
-    /// The engine's processing load in percent, while it runs.
-    dsp: Option<f32>,
     /// CPU ns since the start at the last sample.
     seen: Option<u64>,
     at: Option<Instant>,
-    /// Percent of the whole Mac.
-    sys_cpu: f32,
-    /// Bytes, as Activity Monitor's Memory Used.
-    mem_used: u64,
-    mem_total: u64,
     /// Host CPU ticks at the last sample.
     ticks: Option<[u32; 4]>,
     // Pre-formatted outputs updated only once per EVERY, avoiding per-frame allocations.
@@ -32,22 +21,15 @@ pub struct Usage {
 
 impl Default for Usage {
     fn default() -> Self {
-        let mut u = Self {
-            cpu: 0.0,
-            ram: 0,
-            dsp: None,
+        let (fills, line, app_line) = format_metrics(0.0, 0, None, 0.0, 0, 0);
+        Self {
             seen: None,
             at: None,
-            sys_cpu: 0.0,
-            mem_used: 0,
-            mem_total: 0,
             ticks: None,
-            fills: [0.0; 3],
-            line: String::new(),
-            app_line: String::new(),
-        };
-        u.refresh_cache();
-        u
+            fills,
+            line,
+            app_line,
+        }
     }
 }
 
@@ -59,11 +41,10 @@ impl Usage {
             return;
         }
         self.at = Some(Instant::now());
-        self.dsp = dsp;
         let used = process_usage(std::process::id() as i32);
-        self.ram = used.map_or(0, |(_, bytes)| bytes);
+        let ram = used.map_or(0, |(_, bytes)| bytes);
         let now = used.map(|(ns, _)| ns);
-        self.cpu = match (self.seen, now, elapsed) {
+        let cpu = match (self.seen, now, elapsed) {
             (Some(old), Some(now), Some(e)) => {
                 (now.saturating_sub(old) as f64 / e.as_nanos() as f64 * 100.0) as f32
             }
@@ -71,43 +52,19 @@ impl Usage {
         };
         self.seen = now;
         let ticks = host_cpu_ticks();
-        self.sys_cpu = self
+        let sys_cpu = self
             .ticks
             .zip(ticks)
             .map_or(0.0, |(before, now)| host_cpu_percent(before, now));
         self.ticks = ticks;
-        (self.mem_used, self.mem_total) = memory();
-        self.refresh_cache();
+        let (mem_used, mem_total) = memory();
+        (self.fills, self.line, self.app_line) =
+            format_metrics(cpu, ram, dsp, sys_cpu, mem_used, mem_total);
     }
 
     pub fn next_sample_in(&self) -> Duration {
         self.at
             .map_or(Duration::ZERO, |t| EVERY.saturating_sub(t.elapsed()))
-    }
-
-    fn refresh_cache(&mut self) {
-        const GIB: f64 = (1u64 << 30) as f64;
-        let fill = |f: f32| {
-            if f.is_finite() {
-                f.clamp(0.0, 1.0)
-            } else {
-                0.0
-            }
-        };
-        let cpu_s = format!("{:.0}%", self.sys_cpu);
-        let ram_s = format!(
-            "{:.1}/{:.0} GB",
-            self.mem_used as f64 / GIB,
-            self.mem_total as f64 / GIB
-        );
-        let dsp_s = self.dsp.map_or_else(|| "–".into(), |d| format!("{d:.1}%"));
-        self.line = format!("CPU {cpu_s} · RAM {ram_s} · DSP {dsp_s}");
-        self.app_line = format!("EON EQ CPU {:.1}% · {} MB", self.cpu, self.ram >> 20);
-        self.fills = [
-            fill(self.sys_cpu / 100.0),
-            fill((self.mem_used as f64 / self.mem_total as f64) as f32),
-            fill(self.dsp.unwrap_or(0.0) / 100.0),
-        ];
     }
 
     /// 0..=1 for the whole Mac's CPU and RAM and the DSP load.
@@ -123,6 +80,38 @@ impl Usage {
     pub fn app_line(&self) -> &str {
         &self.app_line
     }
+}
+
+fn format_metrics(
+    cpu: f32,
+    ram: u64,
+    dsp: Option<f32>,
+    sys_cpu: f32,
+    mem_used: u64,
+    mem_total: u64,
+) -> ([f32; 3], String, String) {
+    const GIB: f64 = (1u64 << 30) as f64;
+    let fill = |f: f32| {
+        if f.is_finite() {
+            f.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    let dsp_s = dsp.map_or_else(|| "–".into(), |d| format!("{d:.1}%"));
+    (
+        [
+            fill(sys_cpu / 100.0),
+            fill((mem_used as f64 / mem_total as f64) as f32),
+            fill(dsp.unwrap_or(0.0) / 100.0),
+        ],
+        format!(
+            "CPU {sys_cpu:.0}% · RAM {:.1}/{:.0} GB · DSP {dsp_s}",
+            mem_used as f64 / GIB,
+            mem_total as f64 / GIB
+        ),
+        format!("EON EQ CPU {cpu:.1}% · {} MB", ram >> 20),
+    )
 }
 
 /// Busy share of all cores between two tick readings (user, system, idle, nice).
@@ -324,23 +313,14 @@ mod tests {
 
     #[test]
     fn text_shows_a_dash_while_the_dsp_is_stopped() {
-        let mut u = Usage {
-            cpu: 2.84,
-            ram: 92 << 20,
-            dsp: Some(1.26),
-            sys_cpu: 23.4,
-            mem_used: 11 << 30,
-            mem_total: 16 << 30,
-            ..Usage::default()
-        };
-        u.refresh_cache();
-        assert_eq!(u.line(), "CPU 23% · RAM 11.0/16 GB · DSP 1.3%");
-        assert_eq!(u.app_line(), "EON EQ CPU 2.8% · 92 MB");
-        assert_eq!(u.fills()[1], 0.6875);
-        u.dsp = None;
-        u.refresh_cache();
-        assert_eq!(u.line(), "CPU 23% · RAM 11.0/16 GB · DSP –");
-        assert_eq!(u.fills()[2], 0.0);
+        let (fills, line, app_line) =
+            format_metrics(2.84, 92 << 20, Some(1.26), 23.4, 11 << 30, 16 << 30);
+        assert_eq!(line, "CPU 23% · RAM 11.0/16 GB · DSP 1.3%");
+        assert_eq!(app_line, "EON EQ CPU 2.8% · 92 MB");
+        assert_eq!(fills[1], 0.6875);
+        let (fills, line, _) = format_metrics(2.84, 92 << 20, None, 23.4, 11 << 30, 16 << 30);
+        assert_eq!(line, "CPU 23% · RAM 11.0/16 GB · DSP –");
+        assert_eq!(fills[2], 0.0);
         assert_eq!(Usage::default().fills()[1], 0.0);
     }
 }

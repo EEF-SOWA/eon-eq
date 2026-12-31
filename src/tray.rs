@@ -4,7 +4,7 @@ use crate::engine::Status;
 use crate::eq::Settings;
 use crate::tap::{MsgId, MsgSetBool, MsgSetId, class, msg, sel};
 use crate::usage::Usage;
-use crate::{ERR, db_text, engine_error, engine_state, start_disabled_reason};
+use crate::{ERR, db_text, engine_state, start_disabled_reason};
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex};
@@ -42,8 +42,8 @@ pub fn icon_state(
 }
 
 pub fn status_line(st: &Status, running: bool) -> String {
-    if let Some(e) = engine_error(st) {
-        return format!("Error: {e}");
+    if !st.error.is_empty() {
+        return format!("Error: {}", st.error);
     }
     let mut line = engine_state(st, running).1.to_string();
     if st.connected && st.running {
@@ -58,11 +58,11 @@ pub fn status_line(st: &Status, running: bool) -> String {
 }
 
 pub fn dbfs_line(st: &Status) -> String {
-    let max = |v: &[f32]| v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let max = |v: Option<[f32; 2]>| v.into_iter().flatten().fold(f32::NEG_INFINITY, f32::max);
     format!(
         "IN {} / OUT {} dBFS",
-        db_text(max(&st.capture_peak)),
-        db_text(max(&st.playback_peak))
+        db_text(max(st.capture_peak)),
+        db_text(max(st.playback_peak))
     )
 }
 
@@ -191,8 +191,6 @@ pub struct Tray {
     icon: TrayIcon,
     shown: (IconState, [u8; 3]),
     tooltip: String,
-    /// Preset names: the menu is rebuilt when they change.
-    layout: Vec<String>,
     items: Items,
     cache: MenuCache,
 }
@@ -222,13 +220,12 @@ impl Tray {
             let item = &*item as *const _ as *mut c_void;
             redirect_ax_press(item);
         }
-        let (menu, items) = build_menu(&[]);
+        let (menu, items) = build_menu(std::iter::empty::<&String>());
         icon.set_menu(Some(Box::new(menu)));
         Ok(Tray {
             icon,
             shown,
             tooltip: String::new(),
-            layout: Vec::new(),
             items,
             cache: MenuCache::default(),
         })
@@ -242,17 +239,16 @@ impl Tray {
         running: bool,
         tcc_ok: bool,
     ) {
-        let presets_changed = self.layout.len() != s.presets.len()
-            || self
-                .layout
-                .iter()
-                .zip(s.presets.keys())
-                .any(|(a, b)| a != b);
-        if presets_changed {
-            let names: Vec<String> = s.presets.keys().cloned().collect();
-            let (menu, items) = build_menu(&names);
+        if self
+            .items
+            .presets
+            .iter()
+            .map(|(n, _)| n)
+            .ne(s.presets.keys())
+        {
+            let (menu, items) = build_menu(s.presets.keys());
             self.icon.set_menu(Some(Box::new(menu)));
-            (self.items, self.layout) = (items, names);
+            self.items = items;
             self.cache = MenuCache::default();
         }
         let state = icon_state(
@@ -384,14 +380,14 @@ fn preset_item(name: &str) -> CheckMenuItem {
     CheckMenuItem::with_id(id, escape_label(name), true, false, None)
 }
 
-fn build_menu(presets: &[String]) -> (Menu, Items) {
+fn build_menu<'a>(presets: impl IntoIterator<Item = &'a String>) -> (Menu, Items) {
     let items = Items {
         status: MenuItem::new("Starting…", false, None),
         usage: MenuItem::new(Usage::default().line(), false, None),
         app: MenuItem::new(Usage::default().app_line(), false, None),
         dbfs: MenuItem::new(dbfs_line(&Status::default()), false, None),
         presets: presets
-            .iter()
+            .into_iter()
             .map(|n| (n.clone(), preset_item(n)))
             .collect(),
         eq: CheckMenuItem::with_id(EQ, "EQ Active", true, false, None),
@@ -868,7 +864,6 @@ mod tests {
         st.resting = false;
         assert_eq!(status_line(&st, false), "Stopped");
         st.running = true;
-        assert_eq!(engine_error(&st), None);
         st.error = "no output device".into();
         assert_eq!(status_line(&st, true), "Error: no output device");
         assert_eq!(status_line(&Status::default(), false), "Starting…");
@@ -877,14 +872,14 @@ mod tests {
     #[test]
     fn dbfs_line_uses_the_louder_channel() {
         let st = Status {
-            capture_peak: vec![-18.24, -30.0],
-            playback_peak: vec![-40.0, -22.4],
+            capture_peak: Some([-18.24, -30.0]),
+            playback_peak: Some([-40.0, -22.4]),
             ..Status::default()
         };
         assert_eq!(dbfs_line(&st), "IN -18.2 / OUT -22.4 dBFS");
         assert_eq!(dbfs_line(&Status::default()), "IN -inf / OUT -inf dBFS");
         let silent = Status {
-            capture_peak: vec![-1000.0; 2],
+            capture_peak: Some([-1000.0; 2]),
             ..Status::default()
         };
         assert_eq!(dbfs_line(&silent), "IN -inf / OUT -inf dBFS");

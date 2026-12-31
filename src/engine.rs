@@ -4,9 +4,9 @@ use crate::native_run::{self, Shared};
 use crate::tap::{self, ObjectId};
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,8 +26,6 @@ pub struct NativeConfig {
     /// Through EON EQ.driver when it can be used.
     pub low_latency: bool,
 }
-
-pub type WakeUi = Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>;
 
 /// Makes this the only running EON EQ, through `tap.lock` in `dir`. Held until the file is dropped; the kernel
 /// releases it on a crash.
@@ -60,10 +58,10 @@ pub struct Status {
     /// Milliseconds from an app playing a sound to the speaker on the low latency path; None on the tap, whose
     /// delay macOS doesn't report.
     pub latency_ms: Option<f32>,
-    pub capture_peak: Vec<f32>,
-    pub playback_peak: Vec<f32>,
-    pub capture_rms: Vec<f32>,
-    pub playback_rms: Vec<f32>,
+    pub capture_peak: Option<[f32; 2]>,
+    pub playback_peak: Option<[f32; 2]>,
+    pub capture_rms: Option<[f32; 2]>,
+    pub playback_rms: Option<[f32; 2]>,
     pub clipped: u64,
     /// IO cycles missed since the engine started.
     pub underruns: u64,
@@ -78,7 +76,7 @@ pub struct Status {
 
 pub struct Engine {
     pub tx: Sender<Cmd>,
-    pub sh: Shared,
+    pub sh: Arc<Shared>,
     thread: thread::JoinHandle<()>,
 }
 
@@ -164,9 +162,9 @@ impl Engine {
     pub fn start(mute: bool, exclude_call_apps: bool, gap_file: PathBuf) -> Engine {
         let (tx, rx) = channel();
         tx.send(Cmd::RefreshDevices).ok();
-        let sh = Shared::new();
+        let sh = Arc::new(Shared::new());
         *sh.gap_mutes.lock().unwrap() = driver::GapMutes::load(gap_file);
-        let shared = sh.clone();
+        let shared = Arc::clone(&sh);
         let thread = thread::spawn(move || native_run::run(rx, shared, mute, exclude_call_apps));
         Engine { tx, sh, thread }
     }

@@ -517,17 +517,6 @@ pub fn effective_preamp_at(s: &Settings, fs: f64) -> f64 {
     }
 }
 
-/// The bands boost more than the preamp takes away, so peaks above 0 dBFS clip and distort.
-#[cfg(test)]
-pub fn boost_exceeds_preamp(s: &Settings) -> bool {
-    boost_exceeds_preamp_at(s, s.samplerate as f64)
-}
-
-/// `boost_exceeds_preamp` for the sample rate the engine actually runs at.
-pub fn boost_exceeds_preamp_at(s: &Settings, fs: f64) -> bool {
-    effective_preamp_at(s, fs) > auto_preamp(&s.bands, fs)
-}
-
 /// The EQ as Equalizer APO text, which `parse_apo` reads back.
 pub fn to_apo(s: &Settings) -> String {
     let mut text = format!(
@@ -656,53 +645,40 @@ fn apo_filter(t: &[&str], pos: usize) -> Option<Band> {
 }
 
 /// Parses Equalizer APO lines.
-/// Returns the bands and the sum of the preamp lines if present, not yet held to the editor's ranges.
-pub fn parse_apo(text: &str) -> (Vec<Band>, Option<f64>) {
+/// Returns the bands, the sum of the preamp lines if present (not yet held to the editor's ranges), and what the
+/// import loses as a sentence for the import window; None if the sound is unaffected.
+pub fn parse_apo(text: &str) -> (Vec<Band>, Option<f64>, Option<String>) {
     let mut bands = Vec::new();
     let mut preamp: Option<f64> = None;
-    for line in text.lines() {
-        let t: Vec<&str> = line.split_whitespace().collect();
-        if t.first().is_some_and(|w| w.eq_ignore_ascii_case("preamp:")) {
-            if let Some(v) = t
-                .get(1)
-                .and_then(|v| v.parse::<f64>().ok())
-                .filter(|v| v.is_finite())
-            {
-                // huge values can add up to inf, which would be saved as null
-                preamp = Some((preamp.unwrap_or(0.0) + v).clamp(f64::MIN, f64::MAX));
-            }
-            continue;
-        }
-        if let Some(band) = apo_state(&t).and_then(|pos| apo_filter(&t, pos)) {
-            bands.push(band);
-        }
-    }
-    (bands, preamp)
-}
-
-/// What `parse_apo` loses from `text`, as a sentence for the import window; None if the sound is unaffected.
-#[cfg(test)]
-pub fn apo_warning(text: &str) -> Option<String> {
-    let (bands, preamp) = parse_apo(text);
-    apo_warning_parsed(text, &bands, preamp)
-}
-
-/// `apo_warning` for a caller that already parsed `text` once.
-pub fn apo_warning_parsed(text: &str, bands: &[Band], preamp: Option<f64>) -> Option<String> {
     let mut skipped = 0;
     let mut per_channel = false;
     let mut per_device = false;
     for line in text.lines() {
         let t: Vec<&str> = line.split_whitespace().collect();
+        if t.first().is_some_and(|w| w.eq_ignore_ascii_case("preamp:")) {
+            match t
+                .get(1)
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+            {
+                Some(v) => {
+                    // huge values can add up to inf, which would be saved as null
+                    preamp = Some((preamp.unwrap_or(0.0) + v).clamp(f64::MIN, f64::MAX));
+                }
+                None => skipped += 1,
+            }
+            continue;
+        }
         if let Some(pos) = apo_state(&t) {
-            // REW exports its empty slots as "ON None"
-            let empty = t.get(pos + 1) == Some(&"None");
-            if t[pos] == "ON" && !empty && apo_filter(&t, pos).is_none() {
-                skipped += 1;
+            match apo_filter(&t, pos) {
+                Some(band) => bands.push(band),
+                // REW exports its empty slots as "ON None"
+                None if t[pos] == "ON" && t.get(pos + 1) != Some(&"None") => skipped += 1,
+                None => {}
             }
         } else if let Some((command, args)) = line.split_once(':') {
             match command.trim().to_ascii_lowercase().as_str() {
-                "preamp" if parse_apo(line).1.is_none() => skipped += 1,
+                "preamp" => skipped += 1,
                 "graphiceq" | "convolution" | "delay" | "copy" | "include"
                 | "loudnesscorrection" | "vstplugin" => skipped += 1,
                 "channel" => {
@@ -744,7 +720,8 @@ pub fn apo_warning_parsed(text: &str, bands: &[Band], preamp: Option<f64>) -> Op
         )
     });
     let all: Vec<String> = lost.into_iter().chain(devices).chain(limits).collect();
-    (!all.is_empty()).then(|| all.join(" "))
+    let warning = (!all.is_empty()).then(|| all.join(" "));
+    (bands, preamp, warning)
 }
 
 #[cfg(test)]
@@ -830,7 +807,7 @@ mod tests {
                    Filter  2: OFF LS       Fc   105 Hz  Gain   2.0 dB\nFilter  3: ON  None\n\
                    Preamp: -6.2 dB\nFilter 4: ON HPQ Fc 25 Hz Q 0.5\nFilter 6: ON PEQ Fc 100 Hz Gain 1.0 dB BW Oct 1.0\nFilter 5: ON PK Fc x Hz Gain 1 dB Q 1\n\
                    Filter 7: ON  Modal    Fc     100 Hz  Gain   3.0 dB  Q  5.41  T60 target   100 ms";
-        let (b, pre) = parse_apo(txt);
+        let (b, pre, _) = parse_apo(txt);
         assert_eq!(pre, Some(-6.2));
         assert_eq!(b.len(), 5);
         assert_eq!((b[4].kind, b[4].q), (Kind::Peaking, 5.41));
@@ -860,7 +837,7 @@ mod tests {
     }
 
     fn apo_band(filter: &str) -> Band {
-        let (mut b, _) = parse_apo(&format!("Filter 1: ON {filter}"));
+        let (mut b, _, _) = parse_apo(&format!("Filter 1: ON {filter}"));
         assert_eq!(b.len(), 1, "{filter}");
         b.remove(0)
     }
@@ -1081,7 +1058,7 @@ mod tests {
             ),
             "{text}"
         );
-        let (bands, preamp) = parse_apo(&text);
+        let (bands, preamp, _) = parse_apo(&text);
         assert_eq!(bands, s.bands);
         assert_eq!(preamp, Some(effective_preamp(&s)));
     }
@@ -1089,7 +1066,7 @@ mod tests {
     #[test]
     fn apo_warning_names_what_the_import_loses() {
         let warns = |text: &str, want: &str| {
-            assert_eq!(apo_warning(text).as_deref(), Some(want), "{text}");
+            assert_eq!(parse_apo(text).2.as_deref(), Some(want), "{text}");
         };
         let (l, r) = (
             "Channel: L\nFilter 1: ON PK Fc 100 Hz Gain -3 dB Q 1\n",
@@ -1166,13 +1143,13 @@ mod tests {
             "Preamp: -6.4 dB\nFilter 1: ON LSC Fc 105 Hz Gain 5.5 dB Q 0.70\n\
              Filter 2: ON PK Fc 2100 Hz Gain -3.1 dB Q 1.41\nFilter 3: ON HSC Fc 10000 Hz Gain 2 dB Q 0.70",
         ] {
-            assert_eq!(apo_warning(text), None, "{text}");
+            assert_eq!(parse_apo(text).2, None, "{text}");
         }
         let mut s = Settings::default();
         for (b, kind) in s.bands.iter_mut().zip(Kind::ALL) {
             (b.on, b.kind) = (true, kind);
         }
-        assert_eq!(apo_warning(&to_apo(&s)), None);
+        assert_eq!(parse_apo(&to_apo(&s)).2, None);
     }
 
     #[test]
@@ -1295,14 +1272,15 @@ mod tests {
     /// JSON has no infinity: it saves as null, and settings.json with a null number doesn't load again.
     #[test]
     fn import_drops_infinite_numbers() {
-        let (b, pre) = parse_apo("Preamp: -inf dB\nFilter 1: ON PK Fc 100 Hz Gain 3 dB BW Oct 0");
+        let (b, pre, _) =
+            parse_apo("Preamp: -inf dB\nFilter 1: ON PK Fc 100 Hz Gain 3 dB BW Oct 0");
         assert_eq!((b[0].q, pre), (0.707, None));
     }
 
     #[test]
     fn import_rejects_an_unreadable_bandwidth() {
         for bw in ["BW Oct 1,5", "BW Oct", "BW Oct inf"] {
-            let (b, _) = parse_apo(&format!("Filter 1: ON PK Fc 100 Hz Gain 3 dB {bw}"));
+            let (b, _, _) = parse_apo(&format!("Filter 1: ON PK Fc 100 Hz Gain 3 dB {bw}"));
             assert!(b.is_empty(), "{bw}");
         }
     }
@@ -1315,61 +1293,48 @@ mod tests {
         for (v, want) in [("-1e308", f64::MIN), ("1e308", f64::MAX)] {
             let text = format!("Preamp: {v} dB\nPreamp: {v} dB");
             assert_eq!(parse_apo(&text).1, Some(want));
-            assert!(apo_warning(&text).is_some_and(|w| w.starts_with("Values are limited")));
+            assert!(
+                parse_apo(&text)
+                    .2
+                    .is_some_and(|w| w.starts_with("Values are limited"))
+            );
         }
     }
 
-    #[test]
-    fn loaded_preamps_are_held_to_the_range() {
-        let dir = std::env::temp_dir().join(format!("eoneq-preamp-{}", std::process::id()));
+    fn with_temp_settings(tag: &str, f: impl FnOnce(&Path)) {
+        let dir = std::env::temp_dir().join(format!("eoneq-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.json");
-        for (raw, want) in [(-50.0, PREAMP_MIN), (6.0, 0.0), (-7.0, -7.0)] {
-            let mut s = Settings {
-                auto_preamp: false,
-                preamp: raw,
-                preset: "Desk".into(),
-                ..Settings::default()
-            };
-            let p = s.to_preset();
-            s.presets.insert("Desk".into(), p.clone());
-            s.presets.insert("Inactive".into(), p.clone());
-            save_settings(&path, &mut s).unwrap();
-            let (mut loaded, ..) = load_settings(&path);
-            assert_eq!(loaded.preamp, want);
-            assert_eq!(loaded.presets["Inactive"].preamp, want);
-            assert!(!loaded.preset_modified());
-            // loading the preset again changes nothing, so it adds no undo step
-            let (before, desk) = (loaded.to_preset(), loaded.presets["Desk"].clone());
-            loaded.load_preset(&desk);
-            assert!(before.matches(&loaded) && !loaded.preset_modified());
-            s.load_preset(&p);
-            assert_eq!(s.preamp, want);
-        }
+        f(&dir);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn boost_exceeds_only_a_small_manual_preamp() {
-        let mut s = Settings {
-            auto_preamp: false,
-            ..Settings::default()
-        };
-        s.bands[7] = Band {
-            kind: Kind::Highshelf,
-            freq: 4000.0,
-            gain: 8.0,
-            q: 0.7,
-            on: true,
-        };
-        assert!(boost_exceeds_preamp(&s));
-        s.preamp = -9.0;
-        assert!(!boost_exceeds_preamp(&s));
-        (s.preamp, s.auto_preamp) = (0.0, true);
-        assert!(!boost_exceeds_preamp(&s));
-        s.auto_preamp = false;
-        s.bands[7].gain = -8.0;
-        assert!(!boost_exceeds_preamp(&s));
+    fn loaded_preamps_are_held_to_the_range() {
+        with_temp_settings("preamp", |dir| {
+            let path = dir.join("settings.json");
+            for (raw, want) in [(-50.0, PREAMP_MIN), (6.0, 0.0), (-7.0, -7.0)] {
+                let mut s = Settings {
+                    auto_preamp: false,
+                    preamp: raw,
+                    preset: "Desk".into(),
+                    ..Settings::default()
+                };
+                let p = s.to_preset();
+                s.presets.insert("Desk".into(), p.clone());
+                s.presets.insert("Inactive".into(), p.clone());
+                save_settings(&path, &mut s).unwrap();
+                let (mut loaded, ..) = load_settings(&path);
+                assert_eq!(loaded.preamp, want);
+                assert_eq!(loaded.presets["Inactive"].preamp, want);
+                assert!(!loaded.preset_modified());
+                // loading the preset again changes nothing, so it adds no undo step
+                let (before, desk) = (loaded.to_preset(), loaded.presets["Desk"].clone());
+                loaded.load_preset(&desk);
+                assert!(before.matches(&loaded) && !loaded.preset_modified());
+                s.load_preset(&p);
+                assert_eq!(s.preamp, want);
+            }
+        });
     }
 
     #[test]
@@ -1392,110 +1357,107 @@ mod tests {
     #[test]
     fn settings_with_removed_volume_and_resampler_load_and_save() {
         use serde_json::{Value, json};
-        let dir = std::env::temp_dir().join(format!("eoneq-legacy-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.json");
-        let mut s = Settings {
-            preset: "Custom".into(),
-            mute: true,
-            ..Settings::default()
-        };
-        s.presets.insert(s.preset.clone(), s.to_preset());
-        s.bands[2].on = true;
-        for resampler in [json!("AsyncSincBalanced"), Value::Null, json!({})] {
-            let mut legacy = serde_json::to_value(&s).unwrap();
-            legacy["volume"] = json!(-12.0);
-            legacy["resampler"] = resampler;
-            legacy["native_engine"] = json!(false);
-            std::fs::write(&path, legacy.to_string()).unwrap();
-            let (loaded, note, blocked) = load_settings(&path);
-            assert!(note.is_empty() && !blocked, "{note}");
-            assert!(path.exists());
-            assert_eq!(
-                (loaded.mute, &loaded.preset, &loaded.presets, &loaded.bands),
-                (s.mute, &s.preset, &s.presets, &s.bands)
-            );
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
+        with_temp_settings("legacy", |dir| {
+            let path = dir.join("settings.json");
+            let mut s = Settings {
+                preset: "Custom".into(),
+                mute: true,
+                ..Settings::default()
+            };
+            s.presets.insert(s.preset.clone(), s.to_preset());
+            s.bands[2].on = true;
+            for resampler in [json!("AsyncSincBalanced"), Value::Null, json!({})] {
+                let mut legacy = serde_json::to_value(&s).unwrap();
+                legacy["volume"] = json!(-12.0);
+                legacy["resampler"] = resampler;
+                legacy["native_engine"] = json!(false);
+                std::fs::write(&path, legacy.to_string()).unwrap();
+                let (loaded, note, blocked) = load_settings(&path);
+                assert!(note.is_empty() && !blocked, "{note}");
+                assert!(path.exists());
+                assert_eq!(
+                    (loaded.mute, &loaded.preset, &loaded.presets, &loaded.bands),
+                    (s.mute, &s.preset, &s.presets, &s.bands)
+                );
+            }
+        });
     }
 
     #[test]
     fn unreadable_settings_are_moved_aside() {
-        let dir = std::env::temp_dir().join(format!("eoneq-settings-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.json");
-        let broken = br#"{"presets": {"Genelec": {"bands": ["#;
-        std::fs::write(&path, broken).unwrap();
-        let (s, note, blocked) = load_settings(&path);
-        assert!(
-            s.presets.is_empty() && note.contains("settings.json.bad") && !blocked,
-            "{note}"
-        );
-        assert!(!path.exists());
-        assert_eq!(
-            std::fs::read(dir.join("settings.json.bad")).unwrap(),
-            broken
-        );
-        // a missing file is a first run: defaults, nothing to report
-        assert_eq!(load_settings(&path).1, "");
-        assert!(!load_settings(&path).2);
-        // a second broken file keeps the first backup
-        std::fs::write(&path, b"{").unwrap();
-        let (_, note, _) = load_settings(&path);
-        assert!(note.contains("settings.json.bad.1"), "{note}");
-        assert_eq!(
-            std::fs::read(dir.join("settings.json.bad")).unwrap(),
-            broken
-        );
-        assert_eq!(
-            std::fs::read(dir.join("settings.json.bad.1")).unwrap(),
-            b"{"
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
+        with_temp_settings("settings", |dir| {
+            let path = dir.join("settings.json");
+            let broken = br#"{"presets": {"Genelec": {"bands": ["#;
+            std::fs::write(&path, broken).unwrap();
+            let (s, note, blocked) = load_settings(&path);
+            assert!(
+                s.presets.is_empty() && note.contains("settings.json.bad") && !blocked,
+                "{note}"
+            );
+            assert!(!path.exists());
+            assert_eq!(
+                std::fs::read(dir.join("settings.json.bad")).unwrap(),
+                broken
+            );
+            // a missing file is a first run: defaults, nothing to report
+            assert_eq!(load_settings(&path).1, "");
+            assert!(!load_settings(&path).2);
+            // a second broken file keeps the first backup
+            std::fs::write(&path, b"{").unwrap();
+            let (_, note, _) = load_settings(&path);
+            assert!(note.contains("settings.json.bad.1"), "{note}");
+            assert_eq!(
+                std::fs::read(dir.join("settings.json.bad")).unwrap(),
+                broken
+            );
+            assert_eq!(
+                std::fs::read(dir.join("settings.json.bad.1")).unwrap(),
+                b"{"
+            );
+        });
     }
 
     #[test]
     fn settings_that_cant_be_read_or_moved_block_saving() {
-        let dir = std::env::temp_dir().join(format!("eoneq-blocked-{}", std::process::id()));
-        let path = dir.join("settings.json");
-        // a directory: read fails with something other than NotFound
-        std::fs::create_dir_all(&path).unwrap();
-        let (_, note, blocked) = load_settings(&path);
-        assert!(blocked && note.contains("won't save"), "{note}");
-        std::fs::remove_dir(&path).unwrap();
-        // broken file in a read-only directory, so it can be read but not moved aside
-        std::fs::write(&path, b"{").unwrap();
-        let perms = |mode| std::os::unix::fs::PermissionsExt::from_mode(mode);
-        std::fs::set_permissions(&dir, perms(0o555)).unwrap();
-        let (_, note, blocked) = load_settings(&path);
-        std::fs::set_permissions(&dir, perms(0o755)).unwrap();
-        assert!(blocked && note.contains("move it aside"), "{note}");
-        assert_eq!(std::fs::read(&path).unwrap(), b"{");
-        std::fs::remove_dir_all(&dir).unwrap();
+        with_temp_settings("blocked", |dir| {
+            let path = dir.join("settings.json");
+            // a directory: read fails with something other than NotFound
+            std::fs::create_dir_all(&path).unwrap();
+            let (_, note, blocked) = load_settings(&path);
+            assert!(blocked && note.contains("won't save"), "{note}");
+            std::fs::remove_dir(&path).unwrap();
+            // broken file in a read-only directory, so it can be read but not moved aside
+            std::fs::write(&path, b"{").unwrap();
+            let perms = |mode| std::os::unix::fs::PermissionsExt::from_mode(mode);
+            std::fs::set_permissions(dir, perms(0o555)).unwrap();
+            let (_, note, blocked) = load_settings(&path);
+            std::fs::set_permissions(dir, perms(0o755)).unwrap();
+            assert!(blocked && note.contains("move it aside"), "{note}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"{");
+        });
     }
 
     #[test]
     fn settings_save_round_trips_without_temp_files() {
-        let dir = std::env::temp_dir().join(format!("eoneq-save-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.json");
-        std::fs::write(&path, b"old").unwrap();
-        let mut s = Settings {
-            start_hidden: true,
-            preset: "Desk".into(),
-            ..Settings::default()
-        };
-        s.presets.insert("Desk".into(), s.to_preset());
-        save_settings(&path, &mut s).unwrap();
-        let (loaded, note, blocked) = load_settings(&path);
-        assert!(note.is_empty() && !blocked, "{note}");
-        assert_eq!(
-            (loaded.start_hidden, &loaded.presets),
-            (s.start_hidden, &s.presets)
-        );
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        assert!(save_settings(&dir.join("missing/settings.json"), &mut s).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
+        with_temp_settings("save", |dir| {
+            let path = dir.join("settings.json");
+            std::fs::write(&path, b"old").unwrap();
+            let mut s = Settings {
+                start_hidden: true,
+                preset: "Desk".into(),
+                ..Settings::default()
+            };
+            s.presets.insert("Desk".into(), s.to_preset());
+            save_settings(&path, &mut s).unwrap();
+            let (loaded, note, blocked) = load_settings(&path);
+            assert!(note.is_empty() && !blocked, "{note}");
+            assert_eq!(
+                (loaded.start_hidden, &loaded.presets),
+                (s.start_hidden, &s.presets)
+            );
+            assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+            assert!(save_settings(&dir.join("missing/settings.json"), &mut s).is_err());
+        });
     }
 
     #[test]
@@ -1516,48 +1478,47 @@ mod tests {
 
     #[test]
     fn loading_more_than_eight_bands_backs_up_the_original() {
-        let dir = std::env::temp_dir().join(format!("eoneq-bands-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.json");
-        let mut s = Settings {
-            preset: "Big".into(),
-            ..Settings::default()
-        };
-        s.bands = vec![
-            Band {
-                on: true,
-                gain: 1.0,
-                ..Band::default()
+        with_temp_settings("bands", |dir| {
+            let path = dir.join("settings.json");
+            let mut s = Settings {
+                preset: "Big".into(),
+                ..Settings::default()
             };
-            9
-        ];
-        s.presets.insert("Big".into(), s.to_preset());
-        let original = serde_json::to_vec_pretty(&s).unwrap();
-        std::fs::write(&path, &original).unwrap();
-        let backup = dir.join("settings.json.before-8-bands");
-        // loading twice without saving only records the flag, no backup files yet
-        let (mut loaded, note, blocked) = load_settings(&path);
-        assert!(!blocked && note.contains("more than 8 bands"), "{note}");
-        assert!(loaded.needs_lossy_backup);
-        assert_eq!(loaded.bands.len(), 9);
-        assert_eq!(loaded.presets["Big"].bands.len(), 9);
-        let (again, _, _) = load_settings(&path);
-        assert!(again.needs_lossy_backup);
-        assert!(!backup.exists());
-        fit_bands(&mut loaded.bands);
-        loaded
-            .presets
-            .values_mut()
-            .for_each(|p| fit_bands(&mut p.bands));
-        save_settings(&path, &mut loaded).unwrap();
-        assert_eq!(std::fs::read(&backup).unwrap(), original);
-        assert!(!loaded.needs_lossy_backup);
-        // one backup before the first overwrite, and none on later saves
-        save_settings(&path, &mut loaded).unwrap();
-        assert!(!dir.join("settings.json.before-8-bands.1").exists());
-        let (_, note, blocked) = load_settings(&path);
-        assert!(note.is_empty() && !blocked, "{note}");
-        std::fs::remove_dir_all(&dir).unwrap();
+            s.bands = vec![
+                Band {
+                    on: true,
+                    gain: 1.0,
+                    ..Band::default()
+                };
+                9
+            ];
+            s.presets.insert("Big".into(), s.to_preset());
+            let original = serde_json::to_vec_pretty(&s).unwrap();
+            std::fs::write(&path, &original).unwrap();
+            let backup = dir.join("settings.json.before-8-bands");
+            // loading twice without saving only records the flag, no backup files yet
+            let (mut loaded, note, blocked) = load_settings(&path);
+            assert!(!blocked && note.contains("more than 8 bands"), "{note}");
+            assert!(loaded.needs_lossy_backup);
+            assert_eq!(loaded.bands.len(), 9);
+            assert_eq!(loaded.presets["Big"].bands.len(), 9);
+            let (again, _, _) = load_settings(&path);
+            assert!(again.needs_lossy_backup);
+            assert!(!backup.exists());
+            fit_bands(&mut loaded.bands);
+            loaded
+                .presets
+                .values_mut()
+                .for_each(|p| fit_bands(&mut p.bands));
+            save_settings(&path, &mut loaded).unwrap();
+            assert_eq!(std::fs::read(&backup).unwrap(), original);
+            assert!(!loaded.needs_lossy_backup);
+            // one backup before the first overwrite, and none on later saves
+            save_settings(&path, &mut loaded).unwrap();
+            assert!(!dir.join("settings.json.before-8-bands.1").exists());
+            let (_, note, blocked) = load_settings(&path);
+            assert!(note.is_empty() && !blocked, "{note}");
+        });
     }
 
     #[test]
