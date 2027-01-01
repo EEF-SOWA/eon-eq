@@ -619,13 +619,26 @@ pub fn any_process_running_input(ids: &[ObjectId]) -> bool {
         .any(|&p| get::<u32>(p, PROCESS_RUNNING_INPUT, SCOPE_GLOBAL).is_ok_and(|v| v != 0))
 }
 
-/// Whether any DAW runs audio IO now; None when the process list can't be read.
+/// Whether any DAW runs audio IO now; None when the list or a matched process
+/// cannot be read and no other matched process is known to be running.
 pub fn daw_running() -> Option<bool> {
     let ids = process_objects_by_bundle_ids(DAW_APP_BUNDLE_IDS)?;
-    Some(
-        ids.iter()
-            .any(|&p| get::<u32>(p, PROCESS_RUNNING, SCOPE_GLOBAL).is_ok_and(|v| v != 0)),
+    daw_running_from(
+        ids.into_iter()
+            .map(|p| get::<u32>(p, PROCESS_RUNNING, SCOPE_GLOBAL)),
     )
+}
+
+fn daw_running_from(states: impl IntoIterator<Item = Result<u32, i32>>) -> Option<bool> {
+    let mut result = Some(false);
+    for state in states {
+        match state {
+            Ok(0) => {}
+            Ok(_) => return Some(true),
+            Err(_) => result = None,
+        }
+    }
+    result
 }
 
 /// Whether another process than ours plays to an output now, silence included; true when the list can't be read.
@@ -1214,6 +1227,19 @@ mod tests {
         assert!(!IoProcGuard::teardown_ok(true, -50, 0));
         assert!(!IoProcGuard::teardown_ok(true, 0, -50));
         assert!(!IoProcGuard::teardown_ok(false, 0, -50));
+    }
+
+    #[test]
+    fn daw_running_preserves_unknown_unless_a_process_is_running() {
+        const BAD_OBJECT: i32 = 0x216f_626a;
+        assert_eq!(daw_running_from([]), Some(false));
+        assert_eq!(daw_running_from([Ok(0), Ok(0)]), Some(false));
+        assert_eq!(daw_running_from([Ok(1)]), Some(true));
+        assert_eq!(daw_running_from([Err(BAD_OBJECT)]), None);
+        assert_eq!(daw_running_from([Ok(0), Err(BAD_OBJECT)]), None);
+        assert_eq!(daw_running_from([Err(BAD_OBJECT), Ok(0)]), None);
+        assert_eq!(daw_running_from([Err(BAD_OBJECT), Ok(1)]), Some(true));
+        assert_eq!(daw_running_from([Ok(2), Err(BAD_OBJECT)]), Some(true));
     }
 
     #[test]

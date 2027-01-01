@@ -1201,6 +1201,55 @@ mod tests {
     }
 
     #[test]
+    fn daw_buffer_keeps_route_on_unknown_even_after_return_delay() {
+        let mut r = stopped_runner();
+        let cfg = NativeConfig {
+            output: "DAC".into(),
+            rate: 48000,
+            buffer: 64,
+            daw_buffer: 256,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        r.last_daw_active = call_active_update(None, true, Some(true), start);
+        assert_eq!(r.effective_buffer(&cfg), 256);
+        let restart = |r: &Runner| needs_restart(&cfg, &cfg, 48000, 256, r.effective_buffer(&cfg));
+
+        for seconds in [2, 4, 6, 8, 60] {
+            r.last_daw_active = call_active_update(
+                r.last_daw_active,
+                true,
+                None,
+                start + Duration::from_secs(seconds),
+            );
+            assert_eq!(r.last_daw_active, Some(start));
+            assert!(!restart(&r));
+        }
+
+        // A successful idle scan is allowed to release the old active state.
+        r.last_daw_active = call_active_update(
+            r.last_daw_active,
+            true,
+            Some(false),
+            start + Duration::from_secs(62),
+        );
+        assert_eq!(r.effective_buffer(&cfg), 64);
+        assert!(restart(&r));
+
+        // A new positive scan raises it again; disabling overrides the latch.
+        r.last_daw_active =
+            call_active_update(None, true, Some(true), start + Duration::from_secs(64));
+        assert_eq!(r.effective_buffer(&cfg), 256);
+        r.wanted = Some(NativeConfig {
+            daw_buffer: 0,
+            ..cfg.clone()
+        });
+        r.scan_daw();
+        assert_eq!(r.last_daw_active, None);
+        assert_eq!(r.effective_buffer(r.wanted.as_ref().unwrap()), 64);
+    }
+
+    #[test]
     fn daw_buffer_raises_when_active_and_only_restarts_when_effective_buffer_changes() {
         let mut r = stopped_runner();
         let cfg = |buffer, daw_buffer| NativeConfig {
