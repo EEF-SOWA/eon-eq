@@ -24,6 +24,8 @@ const RETRY_MAX: Duration = Duration::from_secs(60);
 const PROVEN: Duration = Duration::from_secs(10);
 /// How long the tap stays after a call app stopped recording, so a mic mute doesn't switch back and forth.
 const CALL_RETURN_DELAY: Duration = Duration::from_secs(6);
+/// How long a raised DAW buffer stays when the DAW state keeps reading as unknown.
+const DAW_UNKNOWN_KEEP: Duration = Duration::from_secs(60);
 /// The first and the longest wait before the driver gets another chance after it failed.
 const LOW_LATENCY_RETRY: Duration = Duration::from_secs(60);
 const LOW_LATENCY_RETRY_MAX: Duration = Duration::from_secs(3600);
@@ -116,6 +118,8 @@ struct Runner {
     waiting_for_standard: bool,
     last_call_active: Option<Instant>,
     last_daw_active: Option<Instant>,
+    /// When the DAW state first became unreadable while active; gives up after `DAW_UNKNOWN_KEEP`.
+    daw_unknown_since: Option<Instant>,
     last_call_scan: Instant,
     pending_apply: Option<DeferredApply>,
     /// A source change (driver/tap) requested while muted, applied on unmute.
@@ -169,6 +173,28 @@ fn call_active_update(
     }
 }
 
+/// The next `last_daw_active` and `daw_unknown_since`. Unknown scans keep the raised buffer past the return delay,
+/// but only for `DAW_UNKNOWN_KEEP` so a stale process object can't pin it forever.
+fn daw_active_update(
+    last: Option<Instant>,
+    mut unknown_since: Option<Instant>,
+    active: Option<bool>,
+    now: Instant,
+) -> (Option<Instant>, Option<Instant>) {
+    let last = call_active_update(last, true, active, now);
+    match (active, last) {
+        (None, Some(_)) => {
+            let since = *unknown_since.get_or_insert(now);
+            if now.duration_since(since) >= DAW_UNKNOWN_KEEP {
+                (None, None)
+            } else {
+                (last, Some(since))
+            }
+        }
+        _ => (last, None),
+    }
+}
+
 /// The rate for another try: the one the device has now, which may have changed while nothing played, unless
 /// `force_rate` asks for the `remembered` one.
 fn retry_rate(force_rate: bool, remembered: u32, device_rate: Option<u32>) -> u32 {
@@ -198,6 +224,7 @@ impl Runner {
             waiting_for_standard: false,
             last_call_active: None,
             last_daw_active: None,
+            daw_unknown_since: None,
             last_call_scan: Instant::now(),
             pending_apply: None,
             source_pending: false,
@@ -591,12 +618,16 @@ impl Runner {
             .as_ref()
             .is_some_and(|c| c.daw_buffer > c.buffer)
         {
-            self.last_daw_active = None;
+            (self.last_daw_active, self.daw_unknown_since) = (None, None);
             return;
         }
         let active = tap::daw_running();
-        self.last_daw_active =
-            call_active_update(self.last_daw_active, true, active, Instant::now());
+        (self.last_daw_active, self.daw_unknown_since) = daw_active_update(
+            self.last_daw_active,
+            self.daw_unknown_since,
+            active,
+            Instant::now(),
+        );
     }
 
     /// Leaves the call apps that run now out of the tap. When that fails it keeps the last ones, and the next scan
@@ -781,6 +812,7 @@ pub fn run(rx: Receiver<Cmd>, sh: Arc<Shared>, mute: bool, exclude_call_apps: bo
                     r.asleep_before = false;
                     r.last_call_active = None;
                     r.last_daw_active = None;
+                    r.daw_unknown_since = None;
                     r.pending_apply = None;
                     r.source_pending = false;
                     error = Some(String::new());
@@ -1201,7 +1233,7 @@ mod tests {
     }
 
     #[test]
-    fn daw_buffer_keeps_route_on_unknown_even_after_return_delay() {
+    fn daw_buffer_keeps_route_on_unknown_until_the_keep_runs_out() {
         let mut r = stopped_runner();
         let cfg = NativeConfig {
             output: "DAC".into(),
@@ -1211,41 +1243,48 @@ mod tests {
             ..Default::default()
         };
         let start = Instant::now();
-        r.last_daw_active = call_active_update(None, true, Some(true), start);
+        let update = |r: &mut Runner, active, seconds| {
+            (r.last_daw_active, r.daw_unknown_since) = daw_active_update(
+                r.last_daw_active,
+                r.daw_unknown_since,
+                active,
+                start + Duration::from_secs(seconds),
+            );
+        };
+        update(&mut r, Some(true), 0);
         assert_eq!(r.effective_buffer(&cfg), 256);
         let restart = |r: &Runner| needs_restart(&cfg, &cfg, 48000, 256, r.effective_buffer(&cfg));
 
+        // Unknown keeps the route past the return delay, but only until the keep runs out.
         for seconds in [2, 4, 6, 8, 60] {
-            r.last_daw_active = call_active_update(
-                r.last_daw_active,
-                true,
-                None,
-                start + Duration::from_secs(seconds),
-            );
+            update(&mut r, None, seconds);
             assert_eq!(r.last_daw_active, Some(start));
+            assert_eq!(r.daw_unknown_since, Some(start + Duration::from_secs(2)));
             assert!(!restart(&r));
         }
-
-        // A successful idle scan is allowed to release the old active state.
-        r.last_daw_active = call_active_update(
-            r.last_daw_active,
-            true,
-            Some(false),
-            start + Duration::from_secs(62),
-        );
+        update(&mut r, None, 62);
+        assert_eq!(r.last_daw_active, None);
+        assert_eq!(r.daw_unknown_since, None);
         assert_eq!(r.effective_buffer(&cfg), 64);
         assert!(restart(&r));
 
-        // A new positive scan raises it again; disabling overrides the latch.
-        r.last_daw_active =
-            call_active_update(None, true, Some(true), start + Duration::from_secs(64));
+        // A readable scan restarts the keep; a new positive scan raises it again; disabling overrides the latch.
+        update(&mut r, Some(true), 64);
         assert_eq!(r.effective_buffer(&cfg), 256);
+        update(&mut r, None, 66);
+        update(&mut r, Some(true), 120);
+        assert_eq!(r.daw_unknown_since, None);
+        update(&mut r, None, 122);
+        assert_eq!(r.daw_unknown_since, Some(start + Duration::from_secs(122)));
+        update(&mut r, Some(false), 190);
+        assert_eq!(r.effective_buffer(&cfg), 64);
+        update(&mut r, Some(true), 192);
         r.wanted = Some(NativeConfig {
             daw_buffer: 0,
             ..cfg.clone()
         });
         r.scan_daw();
-        assert_eq!(r.last_daw_active, None);
+        assert_eq!((r.last_daw_active, r.daw_unknown_since), (None, None));
         assert_eq!(r.effective_buffer(r.wanted.as_ref().unwrap()), 64);
     }
 
